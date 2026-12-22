@@ -127,6 +127,7 @@ add_executable(wxl-patch-test
 target_include_directories(wxl-patch-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(wxl-patch-test PRIVATE wxl_common WarcraftXL::sdk)
 target_compile_definitions(wxl-patch-test PRIVATE ${WXL_DEFS})
+wxl_as_invoker(wxl-patch-test)
 add_test(NAME patch COMMAND wxl-patch-test)
 
 # --- device hooks: put back after the runtime writes the device's vtable back (BeginStateBlock); real device -----
@@ -176,6 +177,7 @@ add_test(NAME folder-index COMMAND wxl-folder-index-test)
 add_executable(wxl-patch-archive-limit-test PatchArchiveLimitTest.cpp)
 target_include_directories(wxl-patch-archive-limit-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_compile_definitions(wxl-patch-archive-limit-test PRIVATE ${WXL_DEFS})
+wxl_as_invoker(wxl-patch-archive-limit-test)
 add_test(NAME patch-archive-limit COMMAND wxl-patch-archive-limit-test)
 
 # --- bench: dispatch through the bus, hook chains, interceptors, signals, the settings walk; no allocation ---

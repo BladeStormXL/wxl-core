@@ -8,4 +8,5 @@ set_target_properties(wxl-patcher PROPERTIES OUTPUT_NAME "wxl-patcher")
 target_link_libraries(wxl-patcher PRIVATE wxl_common)
 target_compile_definitions(wxl-patcher PRIVATE ${WXL_DEFS})
 
+wxl_as_invoker(wxl-patcher)
 wxl_deploy(wxl-patcher wxl-patcher.exe)
