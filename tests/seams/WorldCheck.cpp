@@ -39,17 +39,9 @@ namespace harness
         }
         void __cdecl FakeFrameTime(float, uint32_t) {}
 
-        /// The client's data range, as Wow.exe holds it: this test is linked at the client's image base
-        /// without relocation (tests/CMakeLists.txt), so this array covers the client globals the seams read.
-        alignas(4096) char g_clientData[0x00800000];
-
-        bool InClientData(uintptr_t address)
-        {
-            const auto begin = reinterpret_cast<uintptr_t>(g_clientData);
-            return address >= begin && address + sizeof(int32_t) <= begin + sizeof g_clientData;
-        }
-
-        const bool g_globalsMade = InClientData(off::s_mapId) && InClientData(off::s_gameInitialized);
+        /// The client globals the world seam reads, inside the harness's stand-in for the client's image.
+        const bool g_globalsMade = InClientImage(off::s_mapId, sizeof(int32_t)) &&
+                                   InClientImage(off::s_gameInitialized, sizeof(int32_t));
 
         bool SetGlobal(uintptr_t address, int32_t value)
         {
@@ -66,7 +58,7 @@ namespace harness
         if (!g_globalsMade)
         {
             std::printf("FAIL the client globals are outside this test's image (%p): world not checked\n",
-                        static_cast<void*>(g_clientData));
+                        static_cast<void*>(g_clientImage));
             ++harness::g_failures;
             return;
         }

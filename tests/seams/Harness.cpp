@@ -19,6 +19,13 @@ namespace harness
     FakeSource                       g_source;
     obj::Table                       g_table(g_source);
     std::map<std::string, Attached>  g_points;
+    alignas(4096) char               g_clientImage[0x00A00000];
+
+    bool InClientImage(uintptr_t address, size_t size)
+    {
+        const auto begin = reinterpret_cast<uintptr_t>(g_clientImage);
+        return address >= begin && address + size <= begin + sizeof g_clientImage;
+    }
 
     namespace
     {
@@ -124,6 +131,7 @@ int main()
     harness::CheckDamage();
     harness::CheckUnitAndChat();
     harness::CheckWorld();
+    harness::CheckScriptTaint();
     std::printf("%d failure(s)\n", harness::g_failures);
     return harness::g_failures == 0 ? 0 : 1;
 }

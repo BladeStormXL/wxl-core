@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// FrameXML_CreateFrames runs before every interface load (glue, game, each /reload): the functions go in first.
+// FrameXML_CreateFrames runs before every interface load (glue, game, each /reload, each addon): the functions go in
+// first. LoadAddOn (0x005F80B0) calls it under the addon's taint, and FrameScript_RegisterFunction (0x00817F90) gives
+// the function it pushes the taint of that moment (lua_tainted 0x00D4139C): written so, each of these globals would
+// taint the client's own code that reads it. What the core writes and runs here is its own (taint::Own).
 
 #include "engine/script/LuaRegistry.hpp"
 
 #include "common/Log.hpp"
 #include "engine/script/Profiles.hpp"
+#include "engine/script/Taint.hpp"
 #include "runtime/HookPoints.hpp"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/free/F.hpp"
@@ -62,14 +66,19 @@ namespace
         wxl::script::profiles::LoadStartupOnce();
         if (g_count && gs::Context())
         {
+            const wxl::script::taint::Own own;
             for (int i = 0; i < g_count; ++i)
                 gs::Register(g_entries[i].name, reinterpret_cast<gs::Function>(g_entries[i].fn));
             WLOG_INFO_ONCE("lua: %d extension function(s) registered ahead of the interface load (%s)", g_count,
                            tocPath ? tocPath : "?");
         }
+        // The load itself runs under the taint its caller set.
         const int loaded = g_origLoad(tocPath, addOnName, md5Context, status);
-        if (gs::Context())
+        if (g_chunkCount && gs::Context())
+        {
+            const wxl::script::taint::Own own;
             for (int i = 0; i < g_chunkCount; ++i) gs::Execute(g_chunks[i].source, g_chunks[i].name);
+        }
         return loaded;
     }
 }
@@ -101,7 +110,11 @@ namespace wxl::script
         }
         e->fn = fn;
         // A live context gets it now; every later load gets it again.
-        if (gs::Context()) gs::Register(e->name, reinterpret_cast<gs::Function>(fn));
+        if (gs::Context())
+        {
+            const taint::Own own;
+            gs::Register(e->name, reinterpret_cast<gs::Function>(fn));
+        }
         WLOG_INFO("lua: %s registered", e->name);
         return true;
     }
@@ -110,7 +123,11 @@ namespace wxl::script
     {
         if (!g_hooked || !name || !source || g_chunkCount == kMaxChunks) return false;
         g_chunks[g_chunkCount++] = Chunk{ name, source };
-        if (gs::Context()) gs::Execute(source, name);
+        if (gs::Context())
+        {
+            const taint::Own own;
+            gs::Execute(source, name);
+        }
         return true;
     }
 }
