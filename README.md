@@ -15,19 +15,7 @@ WarcraftXL core is the runtime (`WarcraftXL.dll`) that the 3.3.5a client loads t
 
 ## Build and test
 
-Windows (Visual Studio 2022):
-
-```sh
-cmake -S . -B build -A Win32 -DWXL_SDK_DIR=../wxl-sdk
-cmake --build build --config Release
-ctest --test-dir build -C Release
-```
-
-```sh
-build.ps1 [-ClientPath <client>] [-Test] [-AutoPatch]
-```
-
-Linux (llvm-mingw, tests under wine):
+With clang for mingw-w64 (llvm-mingw) and Ninja, from Linux (tests under wine) or from Git for Windows bash:
 
 ```sh
 ./build.sh [--sdk ../wxl-sdk] [--client <client>] [--test] [--autopatch]

@@ -232,9 +232,5 @@ target_link_libraries(wxl-seams-test PRIVATE wxl_common WarcraftXL::game)
 target_compile_definitions(wxl-seams-test PRIVATE ${WXL_DEFS})
 # Loaded at the client's image base, unrelocated: its data then covers the client globals the world seam
 # reads (seams/WorldCheck.cpp), which nothing else of the process can take.
-if(MSVC)
-    target_link_options(wxl-seams-test PRIVATE /BASE:0x400000 /FIXED /DYNAMICBASE:NO)
-else()
-    target_link_options(wxl-seams-test PRIVATE -Wl,--image-base,0x400000 -Wl,--disable-dynamicbase)
-endif()
+target_link_options(wxl-seams-test PRIVATE -Wl,--image-base,0x400000 -Wl,--disable-dynamicbase)
 add_test(NAME seams COMMAND wxl-seams-test)

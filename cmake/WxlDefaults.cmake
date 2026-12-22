@@ -5,10 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Static CRT: the DLL lives in the player's Wow.exe, which carries no VC++ redistributable.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-# mingw-w64: the MSVC keywords the code uses (__try, __declspec, conventions on pointers), and the C++
-# runtime linked in statically.
+# mingw-w64: Microsoft's keywords the code uses (__declspec, conventions on pointers), and the C++ runtime
+# linked in statically: the DLL lives in the player's Wow.exe, which ships none of its DLLs.
 if(MINGW)
     add_compile_options(-fms-extensions)
     add_link_options(-static)
@@ -16,7 +14,7 @@ endif()
 
 set(WXL_DEFS WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 
-# Every binary at the build root (build/<Config>/ under Visual Studio).
+# Every binary at the build root.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
