@@ -2,7 +2,10 @@
 // FrameXML_CreateFrames runs before every interface load (glue, game, each /reload, each addon): the functions go in
 // first. LoadAddOn (0x005F80B0) calls it under the addon's taint, and FrameScript_RegisterFunction (0x00817F90) gives
 // the function it pushes the taint of that moment (lua_tainted 0x00D4139C): written so, each of these globals would
-// taint the client's own code that reads it. What the core writes and runs here is its own (taint::Own).
+// taint the client's own code that reads it. What the core writes and runs here is its own (taint::Own). The write
+// is raw (lua_rawset 0x0084E970 on the globals table): no __newindex of an addon runs in it. The push may run a
+// collection step first (lua_pushcclosure 0x0084E400), and with it an addon's __gc: each registration and each chunk
+// has its own scope, so what one leaves behind does not reach the next.
 
 #include "engine/script/LuaRegistry.hpp"
 
@@ -66,9 +69,11 @@ namespace
         wxl::script::profiles::LoadStartupOnce();
         if (g_count && gs::Context())
         {
-            const wxl::script::taint::Own own;
             for (int i = 0; i < g_count; ++i)
+            {
+                const wxl::script::taint::Own own;
                 gs::Register(g_entries[i].name, reinterpret_cast<gs::Function>(g_entries[i].fn));
+            }
             WLOG_INFO_ONCE("lua: %d extension function(s) registered ahead of the interface load (%s)", g_count,
                            tocPath ? tocPath : "?");
         }
@@ -76,8 +81,11 @@ namespace
         const int loaded = g_origLoad(tocPath, addOnName, md5Context, status);
         if (g_chunkCount && gs::Context())
         {
-            const wxl::script::taint::Own own;
-            for (int i = 0; i < g_chunkCount; ++i) gs::Execute(g_chunks[i].source, g_chunks[i].name);
+            for (int i = 0; i < g_chunkCount; ++i)
+            {
+                const wxl::script::taint::Own own;
+                gs::Execute(g_chunks[i].source, g_chunks[i].name);
+            }
         }
         return loaded;
     }

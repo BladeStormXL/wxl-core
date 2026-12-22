@@ -5,6 +5,8 @@
 // The client's Lua is not here. The three client functions the registry calls are stand-ins put at their addresses:
 // FrameScript_RegisterFunction (0x00817F90) keeps the lua_tainted it was called under, which is the taint the client
 // gives the function it pushes; FrameScript_Execute (0x00819210) opens and closes its scope as the client's does.
+// A registration may leave a taint set, as an addon's __gc run by the push's collection step does, and the load
+// may load another .toc inside itself.
 
 #include "tests/seams/Harness.hpp"
 
@@ -63,13 +65,21 @@ namespace harness
         std::vector<Taint>   g_loadsSaw;
         int                  g_context = 0;
         bool                 g_chunkLeavesScopeOpen = false;
+        bool                 g_registrationLeavesTaint = false;
+
+        /// The detour, for a load asked from inside the load, and whether that load gave its caller its state back.
+        off::FrameXML_CreateFramesFn g_load       = nullptr;
+        bool                         g_loadInside = false;
+        bool                         g_insideKept = false;
 
         void* __cdecl FakeGetContext() { return &g_context; }
 
-        /// lua_pushcclosure gives the function lua_tainted as its taint, and lua_setfield writes it with that taint.
+        /// lua_pushcclosure (0x0084E400) gives the function lua_tainted as its taint, and lua_rawset (0x0084E970) on
+        /// the globals table writes it with that taint: a raw write, in which no __newindex runs.
         void __cdecl FakeRegisterFunction(const char* name, void* function)
         {
             g_written.push_back(Written{ name, function, Tainted() });
+            if (g_registrationLeavesTaint) Tainted() = "LeftByAFinalizer";
         }
 
         /// The scope of the client's FrameScript_Execute(source, name, taint). The chunk may be one whose error left a
@@ -92,6 +102,17 @@ namespace harness
         int __cdecl FakeCreateFrames(const char*, const char*, void*, void*)
         {
             g_loadsSaw.push_back(Now());
+            if (g_loadInside)
+            {
+                // LoadAddOn (0x005F80B0) asked from the files being loaded: another addon's taint, one more scope.
+                g_loadInside = false;
+                const Taint outer  = Now();
+                const Taint inside = { "AnotherAddOn", outer.expected + 1, 0 };
+                Set(inside);
+                g_load("Interface\\AddOns\\AnotherAddOn\\AnotherAddOn.toc", "AnotherAddOn", nullptr, nullptr);
+                g_insideKept = Now() == inside;
+                Set(outer);
+            }
             return 1;
         }
 
@@ -128,13 +149,14 @@ namespace harness
                           Put(off::FrameScript_Execute, &FakeExecute);
         if (!made)
         {
-            std::printf("FAIL the client's script functions and taint globals are outside this test's image: script taint "
-                        "not checked\n");
+            std::printf("FAIL the client's script functions and taint globals are outside this test's image: script "
+                        "taint not checked\n");
             ++g_failures;
             return;
         }
         CHECK(wxl::script::InstallSeams());
         auto load = Detour("FrameXML_CreateFrames", static_cast<off::FrameXML_CreateFramesFn>(&FakeCreateFrames));
+        g_load    = load;
 
         const char* const addon   = "AnAddOn";
         const Taint       clean   = { nullptr, 0, 0 };
@@ -187,6 +209,35 @@ namespace harness
         CHECK(load("Interface\\AddOns\\AnAddOn\\AnAddOn.toc", addon, nullptr, nullptr) == 1);
         CHECK(Now() == loading);
         g_chunkLeavesScopeOpen = false;
+
+        // A registration that leaves a taint set: the next one is still written with none.
+        g_written.clear();
+        g_registrationLeavesTaint = true;
+        Set(loading);
+        CHECK(load("Interface\\AddOns\\AnAddOn\\AnAddOn.toc", addon, nullptr, nullptr) == 1);
+        CHECK(g_written.size() == 2 && AllUntainted());
+        CHECK(Now() == loading);
+        g_registrationLeavesTaint = false;
+
+        // A load inside the load: both loads see the state their caller set, the functions written before each and
+        // the chunk run after each are untainted, and each caller finds its state again.
+        for (const Taint& found : { loading, marked })
+        {
+            g_written.clear();
+            g_chunksRan.clear();
+            g_loadsSaw.clear();
+            g_loadInside = true;
+            g_insideKept = false;
+            Set(found);
+            CHECK(load("Interface\\AddOns\\AnAddOn\\AnAddOn.toc", addon, nullptr, nullptr) == 1);
+            CHECK(g_insideKept);
+            CHECK(g_written.size() == 4 && AllUntainted());
+            CHECK(g_loadsSaw.size() == 2 && g_loadsSaw[0] == found && g_loadsSaw[1].expected == found.expected + 1 &&
+                  g_loadsSaw[1].closure == 0 && std::string(g_loadsSaw[1].tainted) == "AnotherAddOn");
+            CHECK(g_chunksRan.size() == 2 && g_chunksRan[0] == (Taint{ nullptr, found.expected + 2, 0 }) &&
+                  g_chunksRan[1] == (Taint{ nullptr, found.expected + 1, 0 }));
+            CHECK(Now() == found);
+        }
         Set(clean);
     }
 }
