@@ -4,9 +4,9 @@
 //
 // The client's Lua is not here. The three client functions the registry calls are stand-ins put at their addresses:
 // FrameScript_RegisterFunction (0x00817F90) keeps the lua_tainted it was called under, which is the taint the client
-// gives the function it pushes; FrameScript_Execute (0x00819210) opens and closes its scope as the client's does.
-// A registration may leave a taint set, as an addon's __gc run by the push's collection step does, and the load
-// may load another .toc inside itself.
+// gives the function it pushes; FrameScript_Execute (0x00819210) opens and closes its scope as the client's does;
+// lua_gc (0x0084ED50) runs the collection steps due. A registration may find a step due that runs an addon's __gc,
+// which leaves that addon's taint set before the function is made, and the load may load another .toc inside itself.
 
 #include "tests/seams/Harness.hpp"
 
@@ -15,6 +15,7 @@
 #include "wxl/offsets/free/F.hpp"
 #include "wxl/offsets/free/FrameScript.hpp"
 #include "wxl/offsets/free/L.hpp"
+#include "wxl/offsets/free/lua.hpp"
 
 #include <windows.h>
 
@@ -65,7 +66,8 @@ namespace harness
         std::vector<Taint>   g_loadsSaw;
         int                  g_context = 0;
         bool                 g_chunkLeavesScopeOpen = false;
-        bool                 g_registrationLeavesTaint = false;
+        int                  g_finalizersDue = 0; ///< collection steps due, each of which runs an addon's __gc
+        int                  g_stepsAsked    = 0; ///< lua_gc calls
 
         /// The detour, for a load asked from inside the load, and whether that load gave its caller its state back.
         off::FrameXML_CreateFramesFn g_load       = nullptr;
@@ -74,12 +76,29 @@ namespace harness
 
         void* __cdecl FakeGetContext() { return &g_context; }
 
-        /// lua_pushcclosure (0x0084E400) gives the function lua_tainted as its taint, and lua_rawset (0x0084E970) on
-        /// the globals table writes it with that taint: a raw write, in which no __newindex runs.
+        /// lua_pushcclosure (0x0084E400) runs the collection step due, then gives the function lua_tainted as its
+        /// taint, and lua_rawset (0x0084E970) on the globals table writes it with that taint: a raw write, in which no
+        /// __newindex runs. A step that runs an addon's __gc leaves lua_tainted set (GCTM 0x0085B300).
         void __cdecl FakeRegisterFunction(const char* name, void* function)
         {
+            if (g_finalizersDue > 0)
+            {
+                --g_finalizersDue;
+                Tainted() = "AFinalizer";
+            }
             g_written.push_back(Written{ name, function, Tainted() });
-            if (g_registrationLeavesTaint) Tainted() = "LeftByAFinalizer";
+        }
+
+        /// lua_gc (0x0084ED50) asked for a step with 0: every step due runs before it returns.
+        int __cdecl FakeGc(void*, int what, int data)
+        {
+            ++g_stepsAsked;
+            if (what == 5 && data == 0 && g_finalizersDue > 0)
+            {
+                g_finalizersDue = 0;
+                Tainted()       = "AFinalizer";
+            }
+            return 0;
         }
 
         /// The scope of the client's FrameScript_Execute(source, name, taint). The chunk may be one whose error left a
@@ -140,12 +159,21 @@ namespace harness
                 if (w.taint) return false;
             return true;
         }
+
+        /// The value each name holds in the end is the one written last.
+        bool LastUntainted(const char* name)
+        {
+            const char* taint = "never written";
+            for (const Written& w : g_written)
+                if (w.name == name) taint = w.taint;
+            return taint == nullptr;
+        }
     }
 
     void CheckScriptTaint()
     {
         const bool made = InClientImage(off::lua_tainted, 12) && Put(off::FrameScript_GetContext, &FakeGetContext) &&
-                          Put(off::FrameScript_RegisterFunction, &FakeRegisterFunction) &&
+                          Put(off::FrameScript_RegisterFunction, &FakeRegisterFunction) && Put(off::lua_gc, &FakeGc) &&
                           Put(off::FrameScript_Execute, &FakeExecute);
         if (!made)
         {
@@ -210,14 +238,29 @@ namespace harness
         CHECK(Now() == loading);
         g_chunkLeavesScopeOpen = false;
 
-        // A registration that leaves a taint set: the next one is still written with none.
+        // No collection step was asked for so far: no finalizer ran in a registration.
+        CHECK(g_stepsAsked == 0);
+
+        // A collection step due at a registration runs an addon's __gc before the function is made: the steps due
+        // are run, the function is written again with no taint, and the next one is written with none.
         g_written.clear();
-        g_registrationLeavesTaint = true;
+        g_finalizersDue = 2;
         Set(loading);
         CHECK(load("Interface\\AddOns\\AnAddOn\\AnAddOn.toc", addon, nullptr, nullptr) == 1);
-        CHECK(g_written.size() == 2 && AllUntainted());
+        CHECK(g_written.size() == 3 && g_written[0].taint != nullptr);
+        CHECK(LastUntainted("WXL_Check_A") && LastUntainted("WXL_Check_B"));
+        CHECK(g_stepsAsked == 1 && g_finalizersDue == 0);
         CHECK(Now() == loading);
-        g_registrationLeavesTaint = false;
+
+        // The same for a function added while an addon's code runs.
+        g_written.clear();
+        g_finalizersDue = 1;
+        Set(marked);
+        CHECK(wxl::script::AddFunction("WXL_Check_B", reinterpret_cast<WXL_LuaFunction>(&ScriptFunctionB)));
+        CHECK(g_written.size() == 2 && LastUntainted("WXL_Check_B"));
+        CHECK(g_stepsAsked == 2);
+        CHECK(Now() == marked);
+        g_stepsAsked = 0;
 
         // A load inside the load: both loads see the state their caller set, the functions written before each and
         // the chunk run after each are untainted, and each caller finds its state again.
