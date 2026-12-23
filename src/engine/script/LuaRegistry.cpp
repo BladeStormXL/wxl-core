@@ -6,6 +6,9 @@
 // is raw (lua_rawset 0x0084E970 on the globals table): no __newindex of an addon runs in it. Each registration and
 // each chunk has its own scope, so what one leaves behind does not reach the next.
 //
+// What extensions registered for a load (runtime/script/Interface.hpp) runs around it too: before the load once the
+// functions are written, after it once the core's chunks have run; each time the handlers, then the scripts.
+//
 // The push runs a collection step before it makes the function when one is due (lua_pushcclosure 0x0084E400:
 // luaC_step 0x0085B950, then luaF_newCclosure), and the step may run an addon's __gc, after which the collector does
 // not put lua_tainted back (GCTM 0x0085B300): the function would be made under that addon's taint, inside the
@@ -20,6 +23,7 @@
 #include "engine/script/Profiles.hpp"
 #include "engine/script/Taint.hpp"
 #include "runtime/HookPoints.hpp"
+#include "runtime/script/Interface.hpp"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/free/F.hpp"
 #include "wxl/offsets/free/O.hpp"
@@ -34,6 +38,7 @@ namespace
 
     constexpr int kMaxFunctions = 256;
     constexpr int kMaxChunks    = 16;
+    constexpr int kMaxCallbacks = 8;
 
     struct Entry
     {
@@ -51,6 +56,10 @@ namespace
     };
     Chunk g_chunks[kMaxChunks];
     int   g_chunkCount = 0;
+
+    /// The core's own script callbacks: they pass the client's check, and no global names them.
+    uintptr_t g_callbacks[kMaxCallbacks];
+    int       g_callbackCount = 0;
 
     off::OsValidateFunctionPointerFn g_origValidate = nullptr;
     off::FrameXML_CreateFramesFn    g_origLoad     = nullptr;
@@ -81,6 +90,8 @@ namespace
     {
         for (int i = 0; i < g_count; ++i)
             if (reinterpret_cast<uintptr_t>(g_entries[i].fn) == fn) return true;
+        for (int i = 0; i < g_callbackCount; ++i)
+            if (g_callbacks[i] == fn) return true;
         return false;
     }
 
@@ -92,9 +103,23 @@ namespace
         g_origValidate(function);
     }
 
+    /// Which interface a load is of. The client loads Interface\GlueXML\GlueXML.toc (CGlueMgr::Resume 0x004DA5F0) and
+    /// Interface\FrameXML\FrameXML.toc (CGGameUI::InitializeFrameXML 0x0052A980) with no addon name, and an addon's
+    /// .toc with its name (LoadAddOn 0x005F80B0).
+    uint32_t InterfaceOf(const char* tocPath, const char* addOnName)
+    {
+        if (addOnName) return WXL_INTERFACE_ADDON;
+        const char* file = tocPath ? tocPath : "";
+        for (const char* at = file; *at; ++at)
+            if (*at == '\\' || *at == '/') file = at + 1;
+        return _stricmp(file, "GlueXML.toc") == 0 ? WXL_INTERFACE_GLUE : WXL_INTERFACE_GAME;
+    }
+
     /// WXL_PROFILE loads here: every extension has registered its settings by the first interface load.
     int __cdecl InterfaceLoadDetour(const char* tocPath, const char* addOnName, void* md5Context, void* status)
     {
+        namespace iface      = wxl::runtime::iface;
+        const uint32_t where = InterfaceOf(tocPath, addOnName);
         wxl::script::profiles::LoadStartupOnce();
         if (g_count && gs::Context())
         {
@@ -102,6 +127,8 @@ namespace
             WLOG_INFO_ONCE("lua: %d extension function(s) registered ahead of the interface load (%s)", g_count,
                            tocPath ? tocPath : "?");
         }
+        // What the extensions run before the load: the functions above are there for it.
+        iface::Load(where, WXL_INTERFACE_BEFORE_LOAD, tocPath, addOnName);
         // The load itself runs under the taint its caller set.
         const int loaded = g_origLoad(tocPath, addOnName, md5Context, status);
         if (g_chunkCount && gs::Context())
@@ -112,6 +139,7 @@ namespace
                 gs::Execute(g_chunks[i].source, g_chunks[i].name);
             }
         }
+        iface::Load(where, WXL_INTERFACE_AFTER_LOAD, tocPath, addOnName);
         return loaded;
     }
 }
@@ -145,6 +173,15 @@ namespace wxl::script
         // A live context gets it now; every later load gets it again.
         if (gs::Context()) Write(*e);
         WLOG_INFO("lua: %s registered", e->name);
+        return true;
+    }
+
+    bool AllowCallback(WXL_LuaFunction fn)
+    {
+        if (!g_hooked || !fn) return false;
+        if (Registered(reinterpret_cast<uintptr_t>(fn))) return true;
+        if (g_callbackCount == kMaxCallbacks) return false;
+        g_callbacks[g_callbackCount++] = reinterpret_cast<uintptr_t>(fn);
         return true;
     }
 

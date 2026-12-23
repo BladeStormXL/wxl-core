@@ -132,6 +132,7 @@ int main()
     harness::CheckUnitAndChat();
     harness::CheckWorld();
     harness::CheckScriptTaint();
+    harness::CheckInterface();
     std::printf("%d failure(s)\n", harness::g_failures);
     return harness::g_failures == 0 ? 0 : 1;
 }

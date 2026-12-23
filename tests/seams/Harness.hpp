@@ -93,6 +93,7 @@ namespace harness
     void CheckUnitAndChat();
     void CheckWorld();
     void CheckScriptTaint();
+    void CheckInterface();
 
     /// The client's image, as Wow.exe holds it: this test is linked at the client's image base without relocation
     /// (tests/CMakeLists.txt), so this array covers the client globals the seams read and the addresses of the

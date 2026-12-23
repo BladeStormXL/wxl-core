@@ -271,8 +271,8 @@ if(WXL_SDK_DIR AND WXL_LUAJIT AND EXISTS "${WXL_SDK_DIR}/tools/offsets/gen.lua" 
                      --core "${PROJECT_SOURCE_DIR}" --check)
 endif()
 
-# --- the seams: lifetimes, damage, death, names, chat and the script registry's taint over fake hook points and
-# object manager ---
+# --- the seams: lifetimes, damage, death, names, chat, the script registry's taint and the interface service over
+# fake hook points and object manager ---
 add_executable(wxl-seams-test
     seams/Harness.cpp
     seams/LifetimeCheck.cpp
@@ -281,6 +281,7 @@ add_executable(wxl-seams-test
     seams/UnitAndChatCheck.cpp
     seams/WorldCheck.cpp
     seams/ScriptTaintCheck.cpp
+    seams/InterfaceCheck.cpp
     "${PROJECT_SOURCE_DIR}/src/client/CGObject_C/Lifetime.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGObject_C/LifetimeThunks.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGUnit_C/Damage.cpp"
@@ -290,6 +291,8 @@ add_executable(wxl-seams-test
     "${PROJECT_SOURCE_DIR}/src/client/CWorldScene/World.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/events/Event.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/script/InterfaceSeams.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/objects/Objects.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/objects/Lifetime.cpp")
