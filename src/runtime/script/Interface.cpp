@@ -306,6 +306,8 @@ namespace wxl::runtime::iface
         }
     }
 
+    bool IsMainThread() { return !g_thread || GetCurrentThreadId() == g_thread; }
+
     uint32_t Declared(uint32_t where)
     {
         uint32_t n = 0;

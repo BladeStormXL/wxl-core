@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Reading. The walk uses lua_type, lua_toboolean, lua_tonumber on a number, lua_tolstring on a string, lua_rawgeti,
+// lua_next, lua_pushnil, lua_settop and lua_checkstack, and none of them raises a script error here:
+//  - lua_tolstring converts, allocates and may collect only for a value that is not a string, and it is asked of
+//    strings only. A number key is read as a number: converted where it stands it would no longer be the key
+//    lua_next was given, and lua_next raises "invalid key to 'next'" for a key the table does not hold. The key it
+//    is given back is always the one it pushed, untouched, and nothing runs between two of its calls that could
+//    change the table: no metamethod, no script, no allocation in the state, so no collection either.
+//  - lua_rawgeti and lua_next read the table without a metamethod and allocate nothing.
+//  - lua_checkstack answers zero above the stack's limit; under it, it may grow the stack, and the one error on that
+//    path is the memory error of an allocator that answers null. That is the host's to rule out or to accept: see
+//    the host's file.
+// So the read runs unprotected, and the top is put back on every path.
+//
+// Pushing. Everything that can be refused is refused by a walk of the list alone, before the state is touched: the
+// shape (exactly one value), the types, the keys, the depth. The pushes then allocate (strings, tables, their
+// growth), so they run inside the host's protected call: an error there leaves nothing pushed and comes back as a
+// status. The frames between the protected call and the pushes hold plain values only.
+
+#include "runtime/script/LuaValues.hpp"
+
+#include "common/Log.hpp"
+#include "runtime/Owners.hpp"
+#include "runtime/script/Interface.hpp"
+
+#include <climits>
+#include <cmath>
+#include <new>
+#include <vector>
+
+namespace wxl::runtime::luavalues
+{
+    namespace
+    {
+        constexpr int32_t kNil     = 0;
+        constexpr int32_t kBoolean = 1;
+        constexpr int32_t kNumber  = 3;
+        constexpr int32_t kString  = 4;
+        constexpr int32_t kTable   = 5;
+
+        /// Slots a table's walk takes above the table: a key and its value, and one of margin.
+        constexpr int kSlotsPerTable = 3;
+        /// The largest size hint given for a new table; a larger table grows as it is filled.
+        constexpr uint32_t kMaxHint = 1u << 20;
+
+        const Host*               g_host = nullptr;
+        std::vector<WXL_LuaValue> g_list;  ///< what ReadValue hands out, until the next call
+        std::vector<uint32_t>     g_array; ///< for the list being pushed: at a table's place, its pairs 1 to n in order
+
+        /// Whether the call may go on: the main thread, and an extension that still runs.
+        bool Allowed(const char* what)
+        {
+            if (!g_host) return false;
+            if (!iface::IsMainThread())
+            {
+                WLOG_WARN("lua-values: %s called by '%s' off the main thread: refused", what, owners::Name(owners::Current()));
+                return false;
+            }
+            return owners::Running(owners::Current());
+        }
+
+        // --- reading ------------------------------------------------------------------------------
+        struct Reading
+        {
+            void*    state;
+            uint32_t maxValues;
+            uint32_t maxDepth;
+            int      answer; ///< why the walk stopped
+        };
+
+        bool ReadTable(Reading& r, int table, size_t slot, uint32_t depth);
+
+        /// Appends the value at `index` (absolute); a table lies at `depth`.
+        bool Read(Reading& r, int index, uint32_t depth)
+        {
+            if (r.maxValues && g_list.size() >= r.maxValues)
+            {
+                r.answer = WXL_E_DENIED;
+                return false;
+            }
+            WXL_LuaValue v{};
+            v.type = g_host->type(r.state, index);
+            switch (v.type)
+            {
+                case kBoolean: v.boolean = g_host->toBoolean(r.state, index) ? 1 : 0; break;
+                case kNumber: v.number = g_host->toNumber(r.state, index); break;
+                case kString:
+                {
+                    size_t size = 0;
+                    v.bytes     = g_host->toLString(r.state, index, &size);
+                    v.size      = static_cast<uint32_t>(size);
+                    break;
+                }
+                default: break;
+            }
+            const size_t slot = g_list.size();
+            g_list.push_back(v);
+            if (v.type != kTable) return true;
+            if (depth > r.maxDepth)
+            {
+                g_list[slot].cut = 1;
+                return true;
+            }
+            return ReadTable(r, index, slot, depth);
+        }
+
+        /// The pairs of the table at `table` (absolute), whose own entry is g_list[slot]: keys 1 to n in order,
+        /// then every other key as lua_next gives it.
+        bool ReadTable(Reading& r, int table, size_t slot, uint32_t depth)
+        {
+            if (!g_host->checkStack(r.state, kSlotsPerTable))
+            {
+                r.answer = WXL_E_DENIED;
+                return false;
+            }
+            uint32_t pairs = 0;
+            int      last  = 0; // n
+            for (int i = 1; i < INT_MAX; ++i)
+            {
+                g_host->rawGetI(r.state, table, i);
+                const int value = g_host->top(r.state);
+                if (g_host->type(r.state, value) == kNil)
+                {
+                    g_host->setTop(r.state, -2);
+                    break;
+                }
+                if (r.maxValues && g_list.size() >= r.maxValues)
+                {
+                    r.answer = WXL_E_DENIED;
+                    return false;
+                }
+                WXL_LuaValue key{};
+                key.type   = kNumber;
+                key.number = i;
+                g_list.push_back(key);
+                if (!Read(r, value, depth + 1)) return false;
+                g_host->setTop(r.state, -2);
+                last = i;
+                ++pairs;
+            }
+            g_host->pushNil(r.state);
+            while (g_host->next(r.state, table))
+            {
+                const int value = g_host->top(r.state);
+                const int key   = value - 1;
+                if (g_host->type(r.state, key) == kNumber)
+                {
+                    const double k = g_host->toNumber(r.state, key);
+                    if (k >= 1 && k <= last && k == std::floor(k))
+                    {
+                        g_host->setTop(r.state, -2); // read above
+                        continue;
+                    }
+                }
+                if (!Read(r, key, depth + 1) || !Read(r, value, depth + 1)) return false;
+                g_host->setTop(r.state, -2);
+                ++pairs;
+            }
+            g_list[slot].pairs = pairs;
+            return true;
+        }
+
+        int __cdecl ReadValue(void* state, int index, uint32_t maxValues, uint32_t maxDepth, const WXL_LuaValue** out,
+                              uint32_t* count)
+        {
+            if (out) *out = nullptr;
+            if (count) *count = 0;
+            if (!state || !out || !count) return WXL_E_INVALID_ARGUMENT;
+            if (!Allowed("ReadValue")) return WXL_E_DENIED;
+            const int top = g_host->top(state);
+            if (index < 0) index = index >= -top ? top + index + 1 : 0;
+            if (index < 1 || index > top) return WXL_E_INVALID_ARGUMENT;
+            if (!maxDepth || maxDepth > WXL_LUA_VALUES_MAX_DEPTH) maxDepth = WXL_LUA_VALUES_MAX_DEPTH;
+
+            Reading r{ state, maxValues, maxDepth, WXL_OK };
+            g_list.clear();
+            bool read = false;
+            try
+            {
+                read = Read(r, index, 1);
+            }
+            catch (const std::bad_alloc&)
+            {
+                r.answer = WXL_E_DENIED; // no memory for the list
+            }
+            g_host->setTop(state, top);
+            if (!read)
+            {
+                g_list.clear();
+                return r.answer;
+            }
+            *out   = g_list.data();
+            *count = static_cast<uint32_t>(g_list.size());
+            return WXL_OK;
+        }
+
+        // --- pushing ------------------------------------------------------------------------------
+        /// Whether the list holds a whole value at `at`, a table lying at `depth`; `at` then stands after it.
+        /// Fills g_array for each table.
+        bool Check(const WXL_LuaValue* values, uint32_t count, uint32_t& at, uint32_t depth, bool key)
+        {
+            if (at >= count) return false;
+            const uint32_t      slot = at++;
+            const WXL_LuaValue& v    = values[slot];
+            switch (v.type)
+            {
+                case kNil: return !key;
+                case kBoolean: return true;
+                case kNumber: return !key || !std::isnan(v.number);
+                case kString: return v.bytes || !v.size;
+                case kTable:
+                {
+                    if (depth > WXL_LUA_VALUES_MAX_DEPTH) return false;
+                    uint32_t inOrder = 0;
+                    for (uint32_t i = 0; i < v.pairs; ++i)
+                    {
+                        const uint32_t keyAt = at;
+                        if (!Check(values, count, at, depth + 1, true)) return false;
+                        const uint32_t valueAt = at;
+                        if (!Check(values, count, at, depth + 1, false)) return false;
+                        if (inOrder == i && values[keyAt].type == kNumber && values[keyAt].number == double(i) + 1 &&
+                            values[valueAt].type != kNil)
+                            ++inOrder;
+                    }
+                    g_array[slot] = inOrder;
+                    return true;
+                }
+                default: return false;
+            }
+        }
+
+        struct Pushing
+        {
+            const WXL_LuaValue* values;
+            uint32_t            at;
+        };
+
+        /// Pushes the value at p.at. False when the stack has no room left: the caller drops what was pushed.
+        /// Called inside the protected call: plain values only in this frame.
+        bool Push(void* state, Pushing& p)
+        {
+            const uint32_t      slot = p.at++;
+            const WXL_LuaValue& v    = p.values[slot];
+            switch (v.type)
+            {
+                case kBoolean: g_host->pushBoolean(state, v.boolean ? 1 : 0); return true;
+                case kNumber: g_host->pushNumber(state, v.number); return true;
+                case kString: g_host->pushLString(state, v.bytes ? v.bytes : "", v.size); return true;
+                case kTable: break;
+                default: g_host->pushNil(state); return true;
+            }
+            if (!g_host->checkStack(state, kSlotsPerTable)) return false;
+            const uint32_t array = g_array[slot];
+            const uint32_t other = v.pairs - array;
+            g_host->createTable(state, static_cast<int>(array < kMaxHint ? array : kMaxHint),
+                                static_cast<int>(other < kMaxHint ? other : kMaxHint));
+            const int table = g_host->top(state);
+            for (uint32_t i = 0; i < v.pairs; ++i)
+            {
+                if (!Push(state, p)) return false;
+                if (p.values[p.at].type == kNil)
+                {
+                    // A pair with no value is left out, its key dropped.
+                    ++p.at;
+                    g_host->setTop(state, -2);
+                    continue;
+                }
+                if (!Push(state, p)) return false;
+                g_host->rawSet(state, table);
+            }
+            return true;
+        }
+
+        int PushBody(void* state, void* context)
+        {
+            return Push(state, *static_cast<Pushing*>(context)) ? 1 : 0;
+        }
+
+        int __cdecl PushValue(void* state, const WXL_LuaValue* values, uint32_t count)
+        {
+            if (!state || !values || !count) return WXL_E_INVALID_ARGUMENT;
+            if (!Allowed("PushValue")) return WXL_E_DENIED;
+            uint32_t at = 0;
+            try
+            {
+                g_array.assign(count, 0);
+            }
+            catch (const std::bad_alloc&)
+            {
+                return WXL_E_INVALID_ARGUMENT;
+            }
+            if (!Check(values, count, at, 1, false) || at != count) return WXL_E_INVALID_ARGUMENT;
+            Pushing p{ values, 0 };
+            return g_host->protect(state, &PushBody, &p) ? WXL_OK : WXL_E_INVALID_ARGUMENT;
+        }
+
+        int __cdecl IsSecure(void* state)
+        {
+            if (!state || !g_host || !iface::IsMainThread()) return 0;
+            return g_host->isSecure(state) ? 1 : 0;
+        }
+
+        const WXL_LuaValuesApi g_api = { sizeof(WXL_LuaValuesApi), WXL_LUA_VALUES_API_VERSION, &ReadValue, &PushValue, &IsSecure };
+    }
+
+    void Bind(const Host* host) { g_host = host; }
+
+    const WXL_LuaValuesApi* Api() { return &g_api; }
+}

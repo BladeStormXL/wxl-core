@@ -50,6 +50,10 @@ namespace wxl::runtime::iface
     /// script registered during the walk starts at the next one.
     void Load(uint32_t where, uint32_t when, const char* toc, const char* addon);
 
+    /// Whether the calling thread is the client's main thread, known from the first table of names or load on; true
+    /// while it is not known.
+    bool IsMainThread();
+
     /// How many events are declared for an interface.
     uint32_t Declared(uint32_t where);
 
