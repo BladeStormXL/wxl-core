@@ -63,6 +63,17 @@ target_link_libraries(wxl-interface-test PRIVATE wxl_common WarcraftXL::sdk)
 target_compile_definitions(wxl-interface-test PRIVATE ${WXL_DEFS})
 add_test(NAME interface COMMAND wxl-interface-test)
 
+# --- the lua-values walk over a stand-in Lua: the order of keys, depth, limits, a list checked before it is pushed ---
+add_executable(wxl-lua-values-test
+    LuaValuesTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
+target_include_directories(wxl-lua-values-test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
+target_link_libraries(wxl-lua-values-test PRIVATE wxl_common WarcraftXL::sdk)
+target_compile_definitions(wxl-lua-values-test PRIVATE ${WXL_DEFS})
+add_test(NAME lua-values COMMAND wxl-lua-values-test)
+
 # --- a host that links the common part: the stages called by hand, the SDK's examples without a hook or a client
 # address loaded, events sent, an extension that faults and one that throws disabled while the host goes on, a DLL
 # of the other architecture refused. The x86 core is the 32-bit client's DLL; this host is the x64 one.
@@ -282,6 +293,8 @@ add_executable(wxl-seams-test
     seams/WorldCheck.cpp
     seams/ScriptTaintCheck.cpp
     seams/InterfaceCheck.cpp
+    seams/LuaValuesCheck.cpp
+    seams/FilesCheck.cpp
     "${PROJECT_SOURCE_DIR}/src/client/CGObject_C/Lifetime.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGObject_C/LifetimeThunks.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGUnit_C/Damage.cpp"
@@ -292,7 +305,10 @@ add_executable(wxl-seams-test
     "${PROJECT_SOURCE_DIR}/src/engine/events/Event.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/script/InterfaceSeams.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/script/LuaValuesSeams.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/storage/FilesService.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/objects/Objects.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/objects/Lifetime.cpp")

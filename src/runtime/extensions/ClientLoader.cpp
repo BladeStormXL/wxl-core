@@ -8,6 +8,7 @@
 #include "engine/hook/Hook.hpp"
 #include "engine/patch/Patch.hpp"
 #include "engine/script/Profiles.hpp"
+#include "engine/storage/FilesService.hpp"
 #include "engine/storage/StorageHook.hpp"
 #include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
@@ -92,7 +93,13 @@ namespace wxl::runtime::extensions
         }
     }
 
-    void EnsureLoaded() { LoadEngine(); }
+    /// The engine stage: the archives are mounted by now and this is the client's main thread, so wxl.files answers
+    /// from here on.
+    void EnsureLoaded()
+    {
+        storage::files::ArchivesOpen();
+        LoadEngine();
+    }
 
     bool InstallLoader()
     {
@@ -103,6 +110,7 @@ namespace wxl::runtime::extensions
         owners::OnDisable("patches", &patch::DropOwner);
         owners::OnDisable("services", &WithdrawServices);
         storage::Publish();
+        PublishInterface(WXL_FILES_API_NAME, WXL_FILES_API_VERSION, const_cast<WXL_FilesApi*>(storage::files::Api()));
         objects::Publish();
         net::Publish();
         settings::OnDeclared(&settings::PublishSet);

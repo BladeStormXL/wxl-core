@@ -133,6 +133,8 @@ int main()
     harness::CheckWorld();
     harness::CheckScriptTaint();
     harness::CheckInterface();
+    harness::CheckLuaValues();
+    harness::CheckFiles();
     std::printf("%d failure(s)\n", harness::g_failures);
     return harness::g_failures == 0 ? 0 : 1;
 }
