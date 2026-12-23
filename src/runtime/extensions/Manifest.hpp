@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// An extension's wxl.json, read before its DLL loads: its SDK version, its load stage, its permissions.
+// An extension's wxl.json, read before its DLL loads: its SDK version, its architecture, its load stage, its
+// permissions.
 
 #pragma once
 
@@ -16,6 +17,9 @@ namespace wxl::runtime::manifest
 
     /// The SDK version this core serves (the SDK it was built against).
     Version Core();
+
+    /// The architecture of this core, as extension.arch spells it: "x86" or "x64".
+    const char* CoreArch();
 
     /// Parses "major.minor" or "major.minor.patch"; the patch is ignored.
     bool ParseVersion(const std::string& text, Version& out);
@@ -44,6 +48,7 @@ namespace wxl::runtime::manifest
         Version     abi;
         std::string id;      ///< extension.id, empty when absent
         std::string version; ///< extension.version, empty when absent
+        std::string arch = "x86"; ///< extension.arch, "x86" or "x64"; a manifest without it is an x86 DLL's
         bool        lowLevel = false; ///< permissions.low_level: raw detours, patches
         Stage       stage = Stage::Engine;
         std::string error;

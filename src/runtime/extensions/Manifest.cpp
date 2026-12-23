@@ -2,6 +2,7 @@
 
 #include "runtime/extensions/Manifest.hpp"
 
+#include "wxl/abi/Common.h"
 #include "wxl/abi/Version.h"
 
 #include "runtime/extensions/Json.hpp"
@@ -77,6 +78,15 @@ namespace wxl::runtime::manifest
         return true;
     }
 
+    const char* CoreArch()
+    {
+#if defined(WXL_ARCH_X86)
+        return "x86";
+#else
+        return "x64";
+#endif
+    }
+
     bool Compatible(Version extension, Version core)
     {
         return extension.major == core.major && extension.minor <= core.minor;
@@ -100,6 +110,12 @@ namespace wxl::runtime::manifest
             return Invalid("has \"extension.abi\": \"" + abi->text + "\", not \"major.minor\"");
         if (const Value* id = json::Member(*extension, "id"); id && id->kind == Value::Kind::String) m.id = id->text;
         if (const Value* v = json::Member(*extension, "version"); v && v->kind == Value::Kind::String) m.version = v->text;
+        if (const Value* arch = json::Member(*extension, "arch"))
+        {
+            if (arch->kind != Value::Kind::String || (arch->text != "x86" && arch->text != "x64"))
+                return Invalid("has \"extension.arch\" that is not \"x86\" or \"x64\"");
+            m.arch = arch->text;
+        }
         if (const Value* permissions = json::Member(root, "permissions"))
         {
             const Value* lowLevel = json::Member(*permissions, "low_level");

@@ -73,10 +73,15 @@ namespace
         return std::to_string(major) + "." + std::to_string(minor);
     }
 
-    std::string Abi(const std::string& abi)
+    /// A manifest for a DLL of `arch`; an x86 one says nothing, as a manifest written before extension.arch.
+    std::string AbiFor(const std::string& abi, const std::string& arch)
     {
-        return "{ \"manifest\": 1, \"extension\": { \"id\": \"x\", \"abi\": \"" + abi + "\" } }";
+        const std::string member = arch == "x86" ? "" : ", \"arch\": \"" + arch + "\"";
+        return "{ \"manifest\": 1, \"extension\": { \"id\": \"x\", \"abi\": \"" + abi + "\"" + member + " } }";
     }
+
+    /// A manifest for a DLL of this core's architecture.
+    std::string Abi(const std::string& abi) { return AbiFor(abi, mf::CoreArch()); }
 
     /// Stages Extensions\<name>\: a copy of built\<from>\wxl-test-<from>.dll as <name>.dll (unless
     /// from is empty) and wxl.json (unless manifest is null). Returns the folder.
@@ -157,6 +162,14 @@ namespace
         CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "load": "early" } })").status == mf::Status::Invalid);
         CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "load": true } })").status == mf::Status::Invalid);
 
+        // extension.arch: the DLL's architecture; a manifest without it is an x86 DLL's.
+        CHECK(mf::Parse(R"({ "extension": { "abi": "1.2" } })").arch == "x86");
+        CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": "x86" } })").arch == "x86");
+        CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": "x64" } })").arch == "x64");
+        CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": "arm64" } })").status == mf::Status::Invalid);
+        CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": 64 } })").status == mf::Status::Invalid);
+        CHECK(std::string(mf::CoreArch()) == (sizeof(void*) == 4 ? "x86" : "x64"));
+
         CHECK(mf::Core().major == WXL_SDK_VERSION_MAJOR && mf::Core().minor == WXL_SDK_VERSION_MINOR);
     }
 
@@ -175,6 +188,9 @@ namespace
         m = mf::Read(g_built + "\\current\\wxl.json");
         CHECK(m.status == mf::Status::Ok && m.id == "wxl-test-current");
         CHECK(m.abi.major == WXL_SDK_VERSION_MAJOR && m.abi.minor == WXL_SDK_VERSION_MINOR);
+        // And the architecture it was built for, which is this test's.
+        CHECK(m.arch == mf::CoreArch());
+        CHECK(ReadFile(g_built + "\\current\\wxl.json").find("\"arch\"") != std::string::npos);
     }
 
     void Admission()
@@ -189,7 +205,8 @@ namespace
         CHECK(ext.info && ext.info->sdkVersion == WXL_SDK_VERSION && ext.info->pluginVersion == (7u << 16 | 1u));
         CHECK(ext.version == "7.0.1");
         CHECK(ext.name && std::strcmp(ext.name, "wxl-test-current") == 0);
-        WXL_Api api{};
+        // The table lives as long as the process: the extension keeps it and stops through it when its DLL unloads.
+        static WXL_Api api{};
         api.structSize = sizeof api;
         api.apiVersion = WXL_API_VERSION;
         api.Log        = &FakeLog;
@@ -225,6 +242,15 @@ namespace
         // An older minor in the manifest: admitted; the DLL's own version still decides.
         Stage("older-minor", "current", Abi(Version(major, 0)).c_str());
         CHECK(Open("older-minor", ext));
+
+        // A DLL of the other architecture, by its manifest: refused before LoadLibrary, both architectures named.
+        const std::string mine = mf::CoreArch(), other = mine == "x86" ? "x64" : "x86";
+        Stage("other-arch", "current", AbiFor(Version(major, minor), other).c_str());
+        CHECK(!Open("other-arch", ext, ("says an " + other + " DLL").c_str()));
+        CHECK(!Open("other-arch", ext, ("this core is " + mine).c_str()));
+        // The same DLL under a manifest of this architecture: admitted.
+        Stage("same-arch", "current", AbiFor(Version(major, minor), mine).c_str());
+        CHECK(Open("same-arch", ext));
 
         // No manifest: refused before LoadLibrary, whatever the DLL.
         Stage("no-manifest", "current", nullptr);

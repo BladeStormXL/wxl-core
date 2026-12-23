@@ -39,7 +39,7 @@ namespace wxl::runtime::loader
     };
 
     /// Reads <dir>\wxl.json, then loads <dir>\<folder>.dll and checks its WXL_Query; WXL_Load is not
-    /// called. A missing or unusable manifest refuses it before LoadLibrary; a refusal is logged and
-    /// returned in `reason`, and leaves nothing loaded.
+    /// called. A missing or unusable manifest, or one of another architecture than this core's, refuses it
+    /// before LoadLibrary; a refusal is logged and returned in `reason`, and leaves nothing loaded.
     bool Open(const std::string& folder, const std::string& dir, Opened& out, std::string* reason = nullptr);
 }

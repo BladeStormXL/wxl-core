@@ -83,6 +83,11 @@ namespace wxl::runtime::loader
             return Refuse(folder, reason, "wxl.json says SDK %u.%u; this core loads SDK %u.0 to %u.%u "
                           "(update WarcraftXL or the extension)",
                           m.abi.major, m.abi.minor, core.major, core.major, core.minor);
+        // Before LoadLibrary: Windows maps no DLL of another architecture into this process.
+        if (m.arch != manifest::CoreArch())
+            return Refuse(folder, reason, "wxl.json says an %s DLL (extension.arch); this core is %s and loads %s "
+                          "extensions only (build the extension for %s)",
+                          m.arch.c_str(), manifest::CoreArch(), manifest::CoreArch(), manifest::CoreArch());
         if (!m.id.empty() && m.id != folder)
             WLOG_WARN("extensions: '%s' is named '%s' in its wxl.json", folder.c_str(), m.id.c_str());
 
