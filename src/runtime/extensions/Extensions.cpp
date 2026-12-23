@@ -148,13 +148,14 @@ namespace wxl::runtime::extensions
         uint32_t freed = 0;
         while (!g_modules.empty())
         {
-            // The DLL's own end (its static objects, where an extension stops) runs inside FreeLibrary: as its code.
+            // The DLL's own end (its static objects, where an extension stops) runs inside FreeLibrary: as its code, still
+            // running for the core, so the services answer it as before.
             HMODULE          module = g_modules.back().module;
             const owners::Id owner  = g_modules.back().owner;
             g_modules.pop_back();
-            // What it still holds goes first, while the code a release may call is there.
-            owners::Retire(owner);
             owners::Call(owner, "its unload", [](void* p) { FreeLibrary(*static_cast<HMODULE*>(p)); }, &module);
+            // What it did not give back itself: only the core's own records, none of its code is called.
+            owners::Retire(owner);
             ++freed;
         }
         if (freed) WLOG_INFO("extensions: %u unloaded, the last loaded first", freed);

@@ -140,6 +140,19 @@ namespace
         return 2;
     }
 
+    /// The end of this DLL, where an extension stops: the services must still answer it.
+    struct AtUnload
+    {
+        ~AtUnload()
+        {
+            if (!g_api || !g_files) return;
+            Bytes              bytes{};
+            const WXL_ByteSink sink{ &bytes, &Keep };
+            const int          status = g_files->Read("Data\\note.txt", 64, &sink);
+            g_api->Log(WXL_LOG_INFO, g_name, "unloading: read %d, %s", status, bytes.text);
+        }
+    } g_atUnload;
+
     /// A server message: logged, and answered by its own body on the next opcode.
     void __cdecl OnMessage(void*, uint32_t opcode, uint32_t, const uint8_t* data, uint32_t size)
     {

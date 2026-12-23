@@ -42,6 +42,7 @@ namespace wxl::runtime::extensions
     void LoadEngine();
 
     /// For a host that ends before its process does: frees every extension's DLL, the last loaded first, each as its
-    /// owner's code under the guard, a disabled one included. Answers how many.
+    /// owner's code under the guard, a disabled one included. The services answer an extension until its DLL has gone.
+    /// Answers how many.
     uint32_t Unload();
 }

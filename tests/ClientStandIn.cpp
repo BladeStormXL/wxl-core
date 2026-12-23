@@ -523,7 +523,9 @@ namespace
         g_stage(3);
         CHECK(Logged("extensions: 4 unloaded") && !GetModuleHandleA("scripted-a.dll") && !GetModuleHandleA("scripted-b.dll") &&
               !GetModuleHandleA("early.dll") && !GetModuleHandleA("middle.dll"));
-        CHECK(Count("extensions: 'wxl-test-current' ends; taken back: 1 subscriptions") == 2);
+        CHECK(Count("extensions: 'wxl-test-current' ends; it held nothing to take back") == 2);
+        // Both were disabled by their faults: refused to the end.
+        CHECK(Logged("scripted-b: unloading: read 10, ") && Logged("scripted-a: unloading: read 10, "));
         CHECK(!g_eventNames && !g_load && !g_receive && g_frame && g_stage);
         PoisonTables();
         const Outcome late = Call("TA_Add", { fakelua::Number(1), fakelua::Number(1) });
@@ -578,6 +580,7 @@ namespace
     void MissingTable()
     {
         g_lacks = "net";
+        g_archive["Data\\note.txt"] = "hello";
         StageScripted("scripted-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
@@ -593,6 +596,8 @@ namespace
         CHECK(GetModuleHandleA("scripted-a.dll") != nullptr);
         g_stop();
         CHECK(Count("unloaded, the last loaded first") == 1 && !GetModuleHandleA("scripted-a.dll"));
+        // It ran to its end: the services answered it, then what it had not given back was taken.
+        CHECK(Logged("scripted-a: unloading: read 0, hello") && Logged("extensions: 'scripted-a' ends; taken back: 1 subscriptions, "));
         CHECK(!g_eventNames && !g_load && !g_frame && !g_stage && !g_log);
         PoisonTables();
         g_stop();
