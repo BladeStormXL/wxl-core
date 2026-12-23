@@ -68,6 +68,30 @@ namespace wxl::runtime::net
     /// What NetClient::Send is handed: the opcode as four bytes, then the body.
     std::vector<uint8_t> Frame(uint32_t opcode, const void* data, uint32_t size);
 
-    /// Publishes wxl.net and registers its take-back; the dispatch hook is the "net" feature.
+    /// The host's connection to a world server. Both are called on the main thread.
+    struct Host
+    {
+        bool (*connected)();
+        /// Sends the four bytes of `opcode` then the body, while connected; a WXL_* code.
+        int (*send)(uint32_t opcode, const void* data, uint32_t size);
+    };
+
+    /// The host's bound, once known: the first opcode an extension may take.
+    void SetFirst(uint32_t first);
+
+    /// The handler an extension holds for `opcode`, copied out; false when none, or under the bound.
+    bool Taken(uint32_t opcode, Handler& out);
+
+    /// Gives a received message to its handler as its owner's code, under the owners' guard: a fault there disables
+    /// the extension, and the message counts as handled.
+    void Deliver(const Handler& handler, const Message& message, uint32_t timeReceived);
+
+    /// Publishes wxl.net over `host` and registers its take-back.
+    void Publish(const Host* host);
+
+    /// The host's connection is gone: Connected answers 0 and Send WXL_E_NOT_FOUND from here on.
+    void Unbind();
+
+    /// The same over the 32-bit client's connection; its dispatch hook is the "net" feature.
     void Publish();
 }
