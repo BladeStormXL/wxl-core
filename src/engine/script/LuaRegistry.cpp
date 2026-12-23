@@ -1,14 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// FrameXML_CreateFrames runs before every interface load (glue, game, each /reload): the functions go in first.
+// FrameXML_CreateFrames runs before every interface load (glue, game, each /reload, each addon): the functions go in
+// first. LoadAddOn (0x005F80B0) calls it under the addon's taint, and FrameScript_RegisterFunction (0x00817F90) gives
+// the function it pushes the taint of that moment (lua_tainted 0x00D4139C): written so, each of these globals would
+// taint the client's own code that reads it. What the core writes and runs here is its own (taint::Own). The write
+// is raw (lua_rawset 0x0084E970 on the globals table): no __newindex of an addon runs in it. Each registration and
+// each chunk has its own scope, so what one leaves behind does not reach the next.
+//
+// The push runs a collection step before it makes the function when one is due (lua_pushcclosure 0x0084E400:
+// luaC_step 0x0085B950, then luaF_newCclosure), and the step may run an addon's __gc, after which the collector does
+// not put lua_tainted back (GCTM 0x0085B300): the function would be made under that addon's taint, inside the
+// scope. Nothing else in the registration sets lua_tainted, so a taint found after it is a finalizer's. The steps
+// due are then run at once (lua_gc 0x0084ED50, LUA_GCSTEP with 0: it steps until the threshold is above the bytes in
+// use, 1024 bytes above or a new cycle's pause, luaC_step) and the function is written again with no taint: no step
+// is due in that push. No step is asked for when no finalizer ran: the collector works at the moments it did.
 
 #include "engine/script/LuaRegistry.hpp"
 
 #include "common/Log.hpp"
 #include "engine/script/Profiles.hpp"
+#include "engine/script/Taint.hpp"
 #include "runtime/HookPoints.hpp"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/free/F.hpp"
 #include "wxl/offsets/free/O.hpp"
+#include "wxl/offsets/free/lua.hpp"
 
 #include <cstring>
 
@@ -41,6 +56,27 @@ namespace
     off::FrameXML_CreateFramesFn    g_origLoad     = nullptr;
     bool                           g_hooked       = false;
 
+    using GcFn = int(__cdecl*)(void* state, int what, int data);
+    constexpr int kGcStep     = 5; // LUA_GCSTEP
+    constexpr int kWriteTries = 3;
+
+    /// One function written into the globals as the core's own, see the head of this file.
+    void Write(const Entry& entry)
+    {
+        for (int attempt = 1;; ++attempt)
+        {
+            const wxl::script::taint::Own own;
+            gs::Register(entry.name, reinterpret_cast<gs::Function>(entry.fn));
+            if (!wxl::script::taint::Now().tainted) return;
+            if (attempt == kWriteTries)
+            {
+                WLOG_WARN("lua: %s is written under the taint a finalizer left, after %d tries", entry.name, attempt);
+                return;
+            }
+            wxl::game::Native<GcFn>(off::lua_gc)(gs::Context(), kGcStep, 0);
+        }
+    }
+
     bool Registered(uintptr_t fn)
     {
         for (int i = 0; i < g_count; ++i)
@@ -62,14 +98,20 @@ namespace
         wxl::script::profiles::LoadStartupOnce();
         if (g_count && gs::Context())
         {
-            for (int i = 0; i < g_count; ++i)
-                gs::Register(g_entries[i].name, reinterpret_cast<gs::Function>(g_entries[i].fn));
+            for (int i = 0; i < g_count; ++i) Write(g_entries[i]);
             WLOG_INFO_ONCE("lua: %d extension function(s) registered ahead of the interface load (%s)", g_count,
                            tocPath ? tocPath : "?");
         }
+        // The load itself runs under the taint its caller set.
         const int loaded = g_origLoad(tocPath, addOnName, md5Context, status);
-        if (gs::Context())
-            for (int i = 0; i < g_chunkCount; ++i) gs::Execute(g_chunks[i].source, g_chunks[i].name);
+        if (g_chunkCount && gs::Context())
+        {
+            for (int i = 0; i < g_chunkCount; ++i)
+            {
+                const wxl::script::taint::Own own;
+                gs::Execute(g_chunks[i].source, g_chunks[i].name);
+            }
+        }
         return loaded;
     }
 }
@@ -101,7 +143,7 @@ namespace wxl::script
         }
         e->fn = fn;
         // A live context gets it now; every later load gets it again.
-        if (gs::Context()) gs::Register(e->name, reinterpret_cast<gs::Function>(fn));
+        if (gs::Context()) Write(*e);
         WLOG_INFO("lua: %s registered", e->name);
         return true;
     }
@@ -110,7 +152,11 @@ namespace wxl::script
     {
         if (!g_hooked || !name || !source || g_chunkCount == kMaxChunks) return false;
         g_chunks[g_chunkCount++] = Chunk{ name, source };
-        if (gs::Context()) gs::Execute(source, name);
+        if (gs::Context())
+        {
+            const taint::Own own;
+            gs::Execute(source, name);
+        }
         return true;
     }
 }
