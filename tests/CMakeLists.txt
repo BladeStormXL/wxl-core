@@ -31,6 +31,68 @@ add_dependencies(wxl-loader-test wxl-test-current wxl-test-newer wxl-test-old-ap
 add_test(NAME loader
          COMMAND wxl-loader-test "${CMAKE_CURRENT_BINARY_DIR}/built" "${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# --- the event bus ------------------------------------------------------------------------------
+add_executable(wxl-bus-test
+    BusTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/engine/events/Event.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
+target_include_directories(wxl-bus-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(wxl-bus-test PRIVATE wxl_common WarcraftXL::sdk)
+target_compile_definitions(wxl-bus-test PRIVATE ${WXL_DEFS})
+add_test(NAME bus COMMAND wxl-bus-test)
+
+# --- the settings store -------------------------------------------------------------------------
+add_executable(wxl-settings-test
+    SettingsTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Command.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Ini.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Store.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Value.cpp")
+target_include_directories(wxl-settings-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(wxl-settings-test PRIVATE WarcraftXL::sdk)
+target_compile_definitions(wxl-settings-test PRIVATE ${WXL_DEFS})
+add_test(NAME settings COMMAND wxl-settings-test)
+
+# --- a host that links the common part: the stages called by hand, the SDK's examples without a hook or a client
+# address loaded, events sent, an extension that faults and one that throws disabled while the host goes on, a DLL
+# of the other architecture refused. The x86 core is the 32-bit client's DLL; this host is the x64 one.
+if(NOT WXL_ARCH STREQUAL "x86")
+    if(WXL_SDK_DIR)
+        set(wxl_sdk_examples "${WXL_SDK_DIR}/examples")
+    else()
+        set(wxl_sdk_examples "${WarcraftXL_DIR}/../../../share/doc/wxl-sdk/examples")
+    endif()
+    set(host_built "${CMAKE_CURRENT_BINARY_DIR}/built-host")
+    wxl_add_extension(wxl-events
+        SOURCES "${wxl_sdk_examples}/events/src/Events.cpp"
+        OUTPUT_DIRECTORY "${host_built}/wxl-events")
+    wxl_add_extension(wxl-tally
+        SOURCES "${wxl_sdk_examples}/service/src/Publish.cpp" "${wxl_sdk_examples}/service/src/Use.cpp"
+        OUTPUT_DIRECTORY "${host_built}/wxl-tally")
+    target_include_directories(wxl-tally PRIVATE "${wxl_sdk_examples}/service/include")
+    wxl_add_extension(wxl-test-greets
+        SOURCES extensions/host/Greets.cpp
+        OUTPUT_DIRECTORY "${host_built}/wxl-test-greets")
+    target_include_directories(wxl-test-greets PRIVATE "${wxl_sdk_examples}/settings/src")
+    wxl_add_extension(wxl-test-crashes
+        SOURCES extensions/host/Crashes.cpp
+        OUTPUT_DIRECTORY "${host_built}/wxl-test-crashes")
+    wxl_add_extension(wxl-test-raises
+        SOURCES extensions/host/Raises.cpp
+        OUTPUT_DIRECTORY "${host_built}/wxl-test-raises")
+
+    add_executable(wxl-host-test HostTest.cpp)
+    target_link_libraries(wxl-host-test PRIVATE wxl_core_common)
+    target_compile_definitions(wxl-host-test PRIVATE ${WXL_DEFS})
+    add_dependencies(wxl-host-test wxl-events wxl-tally wxl-test-greets wxl-test-crashes wxl-test-raises wxl-test-current)
+    add_test(NAME host
+             COMMAND wxl-host-test "${host_built}" "${CMAKE_CURRENT_BINARY_DIR}/built/current"
+                     "${CMAKE_CURRENT_BINARY_DIR}/scratch-host")
+
+    # The tests below are the 32-bit client's: hooks, patches, the client's objects, its device, its archives.
+    return()
+endif()
+
 # --- fault isolation: extensions that fault, throw or decline, through the real bus and chains ---
 wxl_add_extension(wxl-test-faulty
     SOURCES extensions/Faulty.cpp
@@ -119,16 +181,6 @@ target_link_libraries(wxl-engine-device-line-test PRIVATE WarcraftXL::sdk)
 target_compile_definitions(wxl-engine-device-line-test PRIVATE ${WXL_DEFS})
 add_test(NAME engine-device-line COMMAND wxl-engine-device-line-test)
 
-# --- the event bus ------------------------------------------------------------------------------
-add_executable(wxl-bus-test
-    BusTest.cpp
-    "${PROJECT_SOURCE_DIR}/src/engine/events/Event.cpp"
-    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
-target_include_directories(wxl-bus-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(wxl-bus-test PRIVATE wxl_common WarcraftXL::sdk)
-target_compile_definitions(wxl-bus-test PRIVATE ${WXL_DEFS})
-add_test(NAME bus COMMAND wxl-bus-test)
-
 # --- patches: checked, refused across owners, given back on disable -------------------------------
 # The file is not named after the target: Windows asks for elevation before it runs a 32-bit program without a manifest
 # whose file name holds "patch" (as "setup", "install" or "update"), and ctest then reports the test as not run.
@@ -155,18 +207,6 @@ target_include_directories(wxl-device-lifetime-test PRIVATE "${PROJECT_SOURCE_DI
 target_link_libraries(wxl-device-lifetime-test PRIVATE d3d9 user32)
 add_test(NAME device-lifetime COMMAND wxl-device-lifetime-test)
 set_tests_properties(device-lifetime PROPERTIES SKIP_RETURN_CODE 77)
-
-# --- the settings store -------------------------------------------------------------------------
-add_executable(wxl-settings-test
-    SettingsTest.cpp
-    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Command.cpp"
-    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Ini.cpp"
-    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Store.cpp"
-    "${PROJECT_SOURCE_DIR}/src/runtime/settings/Value.cpp")
-target_include_directories(wxl-settings-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(wxl-settings-test PRIVATE WarcraftXL::sdk)
-target_compile_definitions(wxl-settings-test PRIVATE ${WXL_DEFS})
-add_test(NAME settings COMMAND wxl-settings-test)
 
 # --- storage: names, the redirect/provider/transform order, the in-memory file handle ------------
 add_executable(wxl-storage-test
@@ -201,6 +241,7 @@ add_executable(wxl-bench
     "${PROJECT_SOURCE_DIR}/src/runtime/HookPoints.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/extensions/Api.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/extensions/ApiLowLevel.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/extensions/Services.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/settings/Ini.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/settings/Store.cpp"

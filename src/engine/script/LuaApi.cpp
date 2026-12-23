@@ -5,7 +5,7 @@
 #include "engine/script/LuaRegistry.hpp"
 #include "engine/script/LuaSettings.hpp"
 #include "runtime/extensions/Services.hpp"
-#include "runtime/settings/SettingsService.hpp"
+#include "runtime/settings/SettingsSets.hpp"
 
 #include "common/Log.hpp"
 #include "wxl/abi/Lua.h"

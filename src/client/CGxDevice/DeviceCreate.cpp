@@ -5,7 +5,7 @@
 #include "common/Log.hpp"
 #include "engine/hook/Registry.hpp"
 #include "runtime/HookPoints.hpp"
-#include "runtime/extensions/Extensions.hpp"
+#include "runtime/extensions/ClientLoader.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "wxl/abi/GraphicsDevice.h"
 #include "wxl/game/Binding.hpp"

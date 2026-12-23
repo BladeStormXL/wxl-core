@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The wxl.settings service: each extension's ini in its folder, OnSettingChanged, /wxl in the chat.
+// The wxl.settings service: each extension's ini in its folder and OnSettingChanged.
 
 #pragma once
 
@@ -15,10 +15,7 @@ namespace wxl::runtime::settings
     /// Publishes the service; before the extensions load.
     void Publish();
 
-    /// `/wxl` in the chat; once the script seams are up.
-    void InstallInterface();
-
-    /// Registers (or refreshes) the extension's settings as a WXL_SettingsSet, for the profiles and
-    /// the client's Lua.
-    void PublishSet(const std::string& ext);
+    /// Has `declared(ext)` called each time an extension has declared its settings: the host shows them where it
+    /// can (the 32-bit client: the profiles and its Lua). One function; null for none.
+    void OnDeclared(void (*declared)(const std::string& ext));
 }

@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds WarcraftXL.dll and wxl-patcher.exe (32-bit Windows binaries) with clang for mingw-w64, from Linux or from Git
-# for Windows bash; ./build.sh --help.
+# Builds WarcraftXL.dll and wxl-patcher.exe (32-bit Windows binaries), or with --arch x64 the common part of the core
+# as a static library for a 64-bit host, with clang for mingw-w64, from Linux or from Git for Windows bash;
+# ./build.sh --help.
 set -euo pipefail
 
 usage() {
     cat <<'TEXT'
-./build.sh [--client <dir>] [--sdk <dir>] [--config Release|Debug] [--clean] [--test] [--autopatch]
+./build.sh [--arch x86|x64] [--client <dir>] [--sdk <dir>] [--config Release|Debug] [--clean] [--test] [--autopatch]
 
+  --arch       the target: x86 (default), the whole core for the 32-bit client, or x64, its common part as a static
+               library (wxl-core-common) for a host that links it; each has its tree, build/<arch>
   --client     client folder the DLL and the patcher are copied into after each build (kept in the cache)
   --sdk        wxl-sdk working copy; default ../wxl-sdk or ../sdk when present, else the installed package
   --test       runs ctest; the tests are Windows programs, run under wine from Linux and directly on Windows
   --autopatch  runs wxl-patcher.exe on the client's Wow.exe (through wine from Linux)
 
-Toolchain: $CMAKE_TOOLCHAIN_FILE when set, otherwise the SDK's cmake/toolchain/mingw-i686.cmake (clang mingw-w64),
-from the working copy or the installed package. $LLVM_MINGW_ROOT, when set, names the llvm-mingw folder whose bin is
+Toolchain: $CMAKE_TOOLCHAIN_FILE when set, otherwise the SDK's cmake/toolchain/mingw-i686.cmake for x86 and
+mingw-x86_64.cmake for x64 (clang mingw-w64), from the working copy or the installed package. $LLVM_MINGW_ROOT, when set, names the llvm-mingw folder whose bin is
 put first on PATH. On Windows, llvm-mingw and Ninja are also taken from %LOCALAPPDATA%\Programs\llvm-mingw and
 %LOCALAPPDATA%\Programs\ninja when they are not named or on PATH.
 TEXT
@@ -27,7 +30,7 @@ case "$(uname -s)" in MINGW*|MSYS*) windows=1; list_separator=';' ;; esac
 native() { if [[ $windows -eq 1 ]]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 
 root="$(native "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
-build_dir="$root/build/x86"
+arch="x86"
 config="Release"
 client=""
 sdk=""
@@ -38,6 +41,7 @@ reconfigure=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --arch)      arch="$2"; shift 2 ;;
         --client)    client="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
         --sdk)       sdk="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
         --config)    config="$2"; shift 2 ;;
@@ -64,6 +68,16 @@ if [[ -n "${LLVM_MINGW_ROOT:-}" ]]; then
     PATH="$LLVM_MINGW_ROOT/bin:$PATH"
 fi
 
+case "$arch" in
+    x86) toolchain_file="mingw-i686.cmake" ;;
+    x64) toolchain_file="mingw-x86_64.cmake" ;;
+    *) echo "unknown --arch '$arch': x86 or x64" >&2; exit 2 ;;
+esac
+build_dir="$root/build/$arch"
+if [[ $arch != x86 && $autopatch -eq 1 ]]; then
+    echo "--autopatch patches the 32-bit client: it goes with --arch x86." >&2; exit 2
+fi
+
 if [[ -z "$sdk" ]]; then
     for name in wxl-sdk sdk; do
         if [[ -f "$root/../$name/CMakeLists.txt" ]]; then
@@ -75,11 +89,11 @@ fi
 toolchain="${CMAKE_TOOLCHAIN_FILE:-}"
 if [[ -z "$toolchain" ]]; then
     candidates=()
-    [[ -n "$sdk" ]] && candidates+=("$sdk/cmake/toolchain/mingw-i686.cmake")
+    [[ -n "$sdk" ]] && candidates+=("$sdk/cmake/toolchain/$toolchain_file")
     IFS="$list_separator" read -ra prefixes <<< "${CMAKE_PREFIX_PATH:-}"
     [[ $windows -eq 0 ]] && prefixes+=(/usr/local /usr)
     for prefix in "${prefixes[@]}"; do
-        [[ -n "$prefix" ]] && candidates+=("$prefix/lib/cmake/WarcraftXL/toolchain/mingw-i686.cmake")
+        [[ -n "$prefix" ]] && candidates+=("$prefix/lib/cmake/WarcraftXL/toolchain/$toolchain_file")
     done
     for candidate in "${candidates[@]}"; do
         if [[ -f "$candidate" ]]; then toolchain="$candidate"; break; fi

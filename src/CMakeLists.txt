@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The 32-bit binaries: WarcraftXL.dll, injected into the client, and wxl-patcher.exe beside it.
+# The common part of the core, a static library of either architecture; then the 32-bit binaries: WarcraftXL.dll,
+# injected into the client, and wxl-patcher.exe beside it.
 
 # src/common (log, config, memory writes) is compiled into both binaries.
 file(GLOB WXL_COMMON_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/common/*.cpp")
@@ -8,9 +9,40 @@ target_include_directories(wxl_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(wxl_common PUBLIC WarcraftXL::sdk)
 target_compile_definitions(wxl_common PRIVATE ${WXL_DEFS})
 
-# WarcraftXL.dll: every .cpp under src/ but common/ and patcher/.
+# The common part: the log and the configuration, the owners and their guard, the event bus, the manifest and its
+# JSON, the loader and its stages, the services, the WXL_Api table, the settings store and service. It includes no
+# client address and nothing of client/: a host that links it calls the load stages itself
+# (runtime/extensions/Extensions.hpp).
+set(WXL_CORE_COMMON_SRC
+    engine/events/Event.cpp
+    runtime/Owners.cpp
+    runtime/extensions/Api.cpp
+    runtime/extensions/Extensions.cpp
+    runtime/extensions/Json.cpp
+    runtime/extensions/Loader.cpp
+    runtime/extensions/Manifest.cpp
+    runtime/extensions/Services.cpp
+    runtime/settings/Command.cpp
+    runtime/settings/Ini.cpp
+    runtime/settings/SettingsService.cpp
+    runtime/settings/Store.cpp
+    runtime/settings/Value.cpp)
+list(TRANSFORM WXL_CORE_COMMON_SRC PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+add_library(wxl_core_common STATIC ${WXL_CORE_COMMON_SRC} $<TARGET_OBJECTS:wxl_common>)
+set_target_properties(wxl_core_common PROPERTIES OUTPUT_NAME "wxl-core-common")
+target_include_directories(wxl_core_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(wxl_core_common PUBLIC WarcraftXL::sdk)
+target_compile_definitions(wxl_core_common PRIVATE ${WXL_DEFS})
+
+# The rest is the 32-bit client's.
+if(NOT WXL_ARCH STREQUAL "x86")
+    return()
+endif()
+
+# WarcraftXL.dll: the common part, and every other .cpp under src/ but common/ and patcher/.
 file(GLOB_RECURSE WXL_CORE_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 list(FILTER WXL_CORE_SRC EXCLUDE REGEX "/src/common/|/src/patcher/")
+list(REMOVE_ITEM WXL_CORE_SRC ${WXL_CORE_COMMON_SRC})
 
 add_library(WarcraftXL SHARED ${WXL_CORE_SRC})
 set_target_properties(WarcraftXL PROPERTIES OUTPUT_NAME "WarcraftXL" PREFIX "")
@@ -18,7 +50,7 @@ target_include_directories(WarcraftXL PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/deps/minhook/include")
 # comctl32: the progress bar class; shell32: the game's icon for the progress window (wxl.progress).
-target_link_libraries(WarcraftXL PRIVATE WarcraftXL::game wxl_common minhook comctl32 shell32)
+target_link_libraries(WarcraftXL PRIVATE wxl_core_common WarcraftXL::game minhook comctl32 shell32)
 target_compile_definitions(WarcraftXL PRIVATE ${WXL_DEFS})
 source_group(TREE "${CMAKE_SOURCE_DIR}" FILES ${WXL_CORE_SRC})
 

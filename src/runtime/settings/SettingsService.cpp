@@ -72,11 +72,13 @@ namespace wxl::runtime::settings
 
         const char* CallerName() { return owners::Name(owners::Current()); }
 
+        void (*g_declared)(const std::string& ext) = nullptr;
+
         int __cdecl ApiDeclare(const WXL_SettingDecl* decls, uint32_t count)
         {
             const std::string ext    = CallerName();
             const int         status = Shared().Declare(ext, decls, count);
-            if (status == WXL_OK) PublishSet(ext);
+            if (status == WXL_OK && g_declared) g_declared(ext);
             return status;
         }
 
@@ -119,6 +121,8 @@ namespace wxl::runtime::settings
         static Store store(Store::Hooks{ &ReadFile, &WriteFile, &PathOf, &LogLine, &Changed });
         return store;
     }
+
+    void OnDeclared(void (*declared)(const std::string& ext)) { g_declared = declared; }
 
     void Publish()
     {

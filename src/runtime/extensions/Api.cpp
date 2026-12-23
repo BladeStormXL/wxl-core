@@ -4,11 +4,11 @@
 
 #include "common/Log.hpp"
 #include "engine/events/Event.hpp"
-#include "engine/hook/Hook.hpp"
-#include "engine/patch/Patch.hpp"
-#include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
+#if defined(WXL_ARCH_X86)
+#include "runtime/extensions/ApiLowLevel.hpp"
+#endif
 
 #include <cstdarg>
 #include <cstdio>
@@ -54,53 +54,6 @@ namespace wxl::runtime::extensions
             WLOG_ERROR("extensions: emit of unknown event %u ignored", event);
         }
 
-        /// Raw detours and patches: the core's own, or an extension granted permissions.low_level.
-        bool MayHook(const char* what)
-        {
-            const owners::Id caller = owners::Current();
-            if (owners::LowLevel(caller)) return true;
-            WLOG_ERROR("extensions: '%s' may not change '%s' of the client: add \"permissions\": { \"low_level\": true } "
-                       "to its wxl.json (for a call, wxl::Intercept needs none)",
-                       owners::Name(caller), what ? what : "?");
-            return false;
-        }
-
-        int __cdecl ApiHookAttach(const char* name, uintptr_t target, void* detour, void** original, int priority)
-        {
-            if (!target || !detour || !original || !MayHook(name)) return 0;
-            return hook::Install(name ? name : "extension", target, detour, original, priority) ? 1 : 0;
-        }
-
-        int __cdecl ApiHookAttachEx(const char* name, uintptr_t target, void* detour, void** original, int priority,
-                                    uint32_t flags)
-        {
-            if (!target || !detour || !original || !MayHook(name)) return 0;
-            return hook::Install(name ? name : "extension", target, detour, original, priority,
-                                 (flags & WXL_HOOK_RESIDENT) != 0) ? 1 : 0;
-        }
-
-        int __cdecl ApiHookAttachByName(const char* pointName, void* detour, void** original, int priority)
-        {
-            if (!detour || !original || !MayHook(pointName)) return 0;
-            return hookpoints::AttachByName(pointName, detour, original, priority);
-        }
-
-        /// An interceptor's detour: no permission needed, its handlers run under the guard (ApiRun).
-        int __cdecl ApiInterceptAttach(const char* name, uintptr_t target, void* detour, void** original)
-        {
-            if (!target || !detour || !original) return 0;
-            if (!hook::Install(name ? name : "interceptor", target, detour, original, hook::kDefaultPriority)) return 0;
-            // One attached after the extensions loaded is enabled now.
-            hook::EnableAll();
-            return 1;
-        }
-
-        int __cdecl ApiPatch(const char* name, uintptr_t address, const void* expected, const void* bytes, uint32_t length)
-        {
-            if (!MayHook(name ? name : "a patch")) return WXL_E_DENIED;
-            return patch::Write(name, address, expected, bytes, length, owners::Current());
-        }
-
         uint32_t __cdecl ApiSelf() { return owners::Current(); }
 
         int __cdecl ApiRun(uint32_t self, void(__cdecl* fn)(void*), void* context)
@@ -117,6 +70,8 @@ namespace wxl::runtime::extensions
 
         void* __cdecl ApiGetInterface(const char* name, uint32_t version) { return GetInterface(name, version); }
 
+        /// The x86 table carries the detour and patch members, the 32-bit client's (ApiLowLevel.cpp); the
+        /// x86-64 table has none.
         const WXL_Api g_api = {
             sizeof(WXL_Api),
             WXL_API_VERSION,
@@ -125,15 +80,19 @@ namespace wxl::runtime::extensions
             &ApiDisconnect,
             &ApiConnected,
             &ApiEmit,
-            &ApiHookAttach,
-            &ApiHookAttachByName,
-            &ApiInterceptAttach,
+#if defined(WXL_ARCH_X86)
+            &lowlevel::HookAttach,
+            &lowlevel::HookAttachByName,
+            &lowlevel::InterceptAttach,
+#endif
             &ApiSelf,
             &ApiRun,
             &ApiPublishInterface,
             &ApiGetInterface,
-            &ApiPatch,
-            &ApiHookAttachEx,
+#if defined(WXL_ARCH_X86)
+            &lowlevel::Patch,
+            &lowlevel::HookAttachEx,
+#endif
         };
     }
 

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# WarcraftXL: the runtime the 3.3.5a client (build 12340, 32-bit) loads, and the patcher that makes it load it.
+# WarcraftXL: the runtime the 3.3.5a client (build 12340, 32-bit) loads, and the patcher that makes it load it. Its
+# common part (no client address) is a static library, which an x64 configure builds alone, for a host that links it.
 
 cmake_minimum_required(VERSION 3.20)
 project(WarcraftXL LANGUAGES CXX C) # C: MinHook
-if(MINGW)
+if(MINGW AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     enable_language(RC) # the programs' manifest
 endif()
 
@@ -11,12 +12,6 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(WxlDefaults)
 include(WxlDeploy)
 include(WxlManifest)
-
-# The client is a 32-bit process: a 64-bit configure builds nothing.
-if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(WARNING "x64 configure builds nothing here; configure with an x86 toolchain file (build.sh).")
-    return()
-endif()
 
 # The SDK: the installed package, or a working copy built alongside (WXL_SDK_DIR).
 set(WXL_SDK_DIR "" CACHE PATH "wxl-sdk working copy to build with instead of the installed package")
@@ -26,9 +21,18 @@ else()
     find_package(WarcraftXL 1.2 CONFIG REQUIRED)
 endif()
 
+# x86: the whole core, for the 32-bit client. x64: the common part, for a host that links it.
+wxl_target_arch(WXL_ARCH)
+if(NOT WXL_ARCH)
+    message(FATAL_ERROR "WarcraftXL targets x86 and x86-64 Windows: configure with one of the SDK's toolchain files "
+                        "(build.sh --arch x86|x64).")
+endif()
+
 option(WXL_TESTS "Build the core's tests" ON)
 
-add_subdirectory(deps)
+if(WXL_ARCH STREQUAL "x86")
+    add_subdirectory(deps) # MinHook: the hook engine is the 32-bit client's
+endif()
 add_subdirectory(src)
 if(WXL_TESTS)
     enable_testing()

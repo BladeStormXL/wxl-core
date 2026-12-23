@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Each extension's settings as a WXL_SettingsSet (profiles, the client's Lua) and /wxl in the chat.
 
-#include "runtime/settings/SettingsService.hpp"
+#include "runtime/settings/SettingsSets.hpp"
 
 #include "engine/script/LuaRegistry.hpp"
 #include "engine/script/LuaSettings.hpp"
+#include "runtime/settings/SettingsService.hpp"
 #include "runtime/settings/Store.hpp"
 #include "wxl/game/Script.hpp"
 

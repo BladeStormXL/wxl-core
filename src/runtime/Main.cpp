@@ -5,7 +5,7 @@
 #include "engine/hook/Hook.hpp"
 #include "engine/hook/Registry.hpp"
 #include "engine/storage/StorageHook.hpp"
-#include "runtime/extensions/Extensions.hpp"
+#include "runtime/extensions/ClientLoader.hpp"
 #include "wxl/abi/Common.h"
 #include "wxl/game/Gx.hpp"
 

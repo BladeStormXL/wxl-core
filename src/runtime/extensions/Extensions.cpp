@@ -2,24 +2,14 @@
 
 #include "runtime/extensions/Extensions.hpp"
 
-#include "client/CGxDevice/FrameHooks.hpp"
 #include "common/Log.hpp"
 #include "engine/events/Event.hpp"
-#include "engine/hook/Hook.hpp"
-#include "engine/patch/Patch.hpp"
-#include "engine/script/Profiles.hpp"
-#include "engine/storage/StorageHook.hpp"
-#include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Api.hpp"
 #include "runtime/extensions/Loader.hpp"
 #include "runtime/extensions/Manifest.hpp"
 #include "runtime/extensions/Services.hpp"
-#include "runtime/net/Messages.hpp"
-#include "runtime/objects/Objects.hpp"
 #include "runtime/settings/SettingsService.hpp"
-#include "runtime/ui/ProgressService.hpp"
-#include "wxl/game/Boot.hpp"
 
 #include <windows.h>
 
@@ -31,10 +21,8 @@ namespace wxl::runtime::extensions
 {
     namespace
     {
-        /// The loader's place in the chains it shares: ahead of every other party.
-        constexpr int kLoaderPriority = -0x40000000;
-
-        int g_loaded = 0; ///< extensions loaded, every stage
+        int  g_loaded = 0; ///< extensions loaded, every stage
+        Host g_host;
 
         /// Opens, checks and initialises one extension; false when it was refused or declined.
         bool LoadOne(const char* folder)
@@ -50,7 +38,7 @@ namespace wxl::runtime::extensions
                 return false;
             }
             if (ext.lowLevel) owners::GrantLowLevel(id);
-            const hook::Cost hooksBefore = hook::Costs();
+            if (g_host.extensionLoading) g_host.extensionLoading();
             int loaded = 0;
             if (!owners::Run(id, "WXL_Load", [&] { loaded = ext.load(&Api()); })) return false;
             if (!loaded)
@@ -60,7 +48,7 @@ namespace wxl::runtime::extensions
                 return false;
             }
             WLOG_INFO("extensions: loaded '%s' %s", ext.name, ext.version.empty() ? "(no version)" : ext.version.c_str());
-            // What it cost: the DLL (mapping and static initialisers), then WXL_Load (OnStart, the hooks it attached).
+            // What it cost: the DLL (mapping and static initialisers), then WXL_Load (OnStart, what it attached).
             const loader::Mark end = loader::Mark::Now();
             WLOG_INFO("extensions: '%s' cost %.0f ms: LoadLibrary %.0f ms, %+.1f MiB; WXL_Load %.0f ms, %+.1f MiB; "
                       "%.0f ms before LoadLibrary; committed now %.1f MiB",
@@ -68,15 +56,7 @@ namespace wxl::runtime::extensions
                       ext.afterLibrary.MiBSince(ext.beforeLibrary), end.MsSince(ext.afterLibrary),
                       end.MiBSince(ext.afterLibrary), ext.beforeLibrary.MsSince(start),
                       double(end.committed) / (1024.0 * 1024.0));
-            // The share of that taken by its detours: an interceptor attached is enabled at once, and the other threads
-            // are frozen each time an address is patched.
-            const hook::Cost hooks = hook::Costs();
-            if (hooks.attached != hooksBefore.attached || hooks.passes != hooksBefore.passes)
-                WLOG_INFO("extensions: '%s' detours: %u attached, %u addresses patched in %u freezes of the threads "
-                          "(%u enable passes), %.1f ms enabling them",
-                          ext.name, hooks.attached - hooksBefore.attached, hooks.patched - hooksBefore.patched,
-                          hooks.freezes - hooksBefore.freezes, hooks.passes - hooksBefore.passes,
-                          hooks.ms - hooksBefore.ms);
+            if (g_host.extensionLoaded) g_host.extensionLoaded(ext.name);
             return true;
         }
 
@@ -130,86 +110,45 @@ namespace wxl::runtime::extensions
             if (loaded) WLOG_INFO("extensions: %d loaded %s", loaded, When(stage));
         }
 
-        game::boot::EngineInitFn g_origEngineInit = nullptr;
-
-        /// InitializeGlobal (0x004067F0) answers in AL: CommonMain runs the message loop when it is set.
-        using InitializeGlobalFn = bool(__cdecl*)();
-        InitializeGlobalFn g_origInitializeGlobal = nullptr;
-
-        /// The client's global initialisation starts: Storm is up and the working folder is the game's
-        /// (CommonMain, SetPaths), and no archive is open yet (LoadCDKey opens the first one further in).
-        /// The startup stage loads, and what it attaches to this function runs in this same call.
-        bool __cdecl InitializeGlobalDetour()
+        /// Loads a stage on its first call; `done` is that stage's own flag.
+        void LoadOnce(bool& done, manifest::Stage stage)
         {
-            static bool done = false;
-            if (!done)
-            {
-                done = true;
-                LoadStage(manifest::Stage::Startup);
-                hook::EnableAll();
-            }
-            return g_origInitializeGlobal();
-        }
-
-        using InitializeWowConfigFn = void(__cdecl*)();
-        InitializeWowConfigFn g_origInitializeWowConfig = nullptr;
-
-        /// The archives are about to be mounted: the before-archives stage loads, and what it attaches
-        /// to this function runs in this same call.
-        void __cdecl InitializeWowConfigDetour()
-        {
-            static bool done = false;
-            if (!done)
-            {
-                done = true;
-                LoadStage(manifest::Stage::BeforeArchives);
-                hook::EnableAll();
-            }
-            g_origInitializeWowConfig();
-        }
-
-        uint32_t __cdecl EngineInitDetour()
-        {
-            EnsureLoaded();
-            return g_origEngineInit();
+            if (done) return;
+            done = true;
+            LoadStage(stage);
+            const bool last = stage == manifest::Stage::Engine;
+            if (g_host.stageLoaded) g_host.stageLoaded(last);
+            if (!last) return;
+            const events::ExtensionsLoadedArgs args{ uint32_t(g_loaded) };
+            events::Emit<events::Event::OnExtensionsLoaded>(args);
+            if (g_host.loadDone) g_host.loadDone();
         }
     }
 
-    void EnsureLoaded()
-    {
-        static bool loaded = false;
-        if (loaded) return;
-        loaded = true;
-        LoadStage(manifest::Stage::Engine);
-        hook::EnableAll();
-        const hook::Cost hooks = hook::Costs();
-        WLOG_INFO("extensions: detours in total: %u attached, %u addresses patched in %u freezes of the "
-                  "threads (%u enable passes), %.1f ms enabling them",
-                  hooks.attached, hooks.patched, hooks.freezes, hooks.passes, hooks.ms);
-        const events::ExtensionsLoadedArgs args{ uint32_t(g_loaded) };
-        events::Emit<events::Event::OnExtensionsLoaded>(args);
-        // What is attached from here on is attached in the middle of the session (hook::LatePass).
-        hook::LoadDone(hook::LoadPart::Extensions);
-    }
+    void SetHost(const Host& host) { g_host = host; }
 
-    bool InstallLoader()
+    void Install()
     {
-        owners::OnDisable("last OnDeviceLost", &::wxl::client::frame::ReleaseDisabledOwner);
         owners::OnDisable("subscriptions", &events::DropOwner);
-        owners::OnDisable("hooks", &hook::DropOwner, &hook::Resident);
-        owners::OnDisable("patches", &patch::DropOwner);
         owners::OnDisable("services", &WithdrawServices);
-        storage::Publish();
-        objects::Publish();
-        net::Publish();
         settings::Publish();
-        script::profiles::Publish();
-        ui::progress::Publish();
+    }
 
-        const bool startup = hookpoints::Attach("InitializeGlobal", &InitializeGlobalDetour, &g_origInitializeGlobal,
-                                                kLoaderPriority);
-        const bool early   = hookpoints::Attach("OpenArchives", &InitializeWowConfigDetour, &g_origInitializeWowConfig,
-                                                kLoaderPriority);
-        return hookpoints::Attach("InitializeEngineCallback", &EngineInitDetour, &g_origEngineInit) && early && startup;
+    void LoadStartup()
+    {
+        static bool done = false;
+        LoadOnce(done, manifest::Stage::Startup);
+    }
+
+    void LoadBeforeArchives()
+    {
+        static bool done = false;
+        LoadOnce(done, manifest::Stage::BeforeArchives);
+    }
+
+    void LoadEngine()
+    {
+        static bool done = false;
+        LoadOnce(done, manifest::Stage::Engine);
     }
 }
