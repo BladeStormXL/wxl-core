@@ -1,184 +1,67 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// None of these functions raises: a bad set, key or value answers nil or false.
+// Lua calls the script functions directly here, and the core does not know which extension registered a set: every
+// set is the core's, its callbacks are called as they are and it stays for the session.
 
 #include "engine/script/LuaSettings.hpp"
 
-#include "common/Log.hpp"
 #include "engine/script/LuaRegistry.hpp"
+#include "runtime/script/SettingsFunctions.hpp"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/free/lua.hpp"
-
-#include <cstdio>
-#include <cstring>
 
 namespace
 {
     namespace gs  = wxl::game::script;
     namespace off = wxl::offsets;
+    namespace ls  = wxl::runtime::luasettings;
 
-    constexpr int    kTypeBoolean = 1;
-    constexpr int    kTypeNumber  = 3;
-    constexpr int    kTypeString  = 4;
-    constexpr size_t kMaxKey      = 64;
-    constexpr size_t kMaxText     = 128;
+    /// lua_checkstack (0x0084DAB0).
+    using CheckStackFn = int(__cdecl*)(void* state, int extra);
 
-    constexpr int kMaxSets = 32;
-    const WXL_SettingsSet* g_sets[kMaxSets] = {};
-    int g_setCount = 0;
-
-    /// The set the first argument names, or null.
-    const WXL_SettingsSet* SetArg(void* state)
+    int         Top(void* state) { return gs::ArgCount(state); }
+    void        SetTop(void* state, int index) { gs::SetTop(state, index); }
+    int         CheckStack(void* state, int extra) { return wxl::game::Native<CheckStackFn>(off::lua_checkstack)(state, extra); }
+    int         Type(void* state, int index) { return gs::Type(state, index); }
+    int         ToBoolean(void* state, int index) { return gs::ToBoolean(state, index) ? 1 : 0; }
+    double      ToNumber(void* state, int index) { return gs::ToNumber(state, index); }
+    const char* ToString(void* state, int index) { return gs::ToString(state, index); }
+    void        PushNil(void* state) { gs::PushNil(state); }
+    void        PushBoolean(void* state, int value) { gs::PushBoolean(state, value != 0); }
+    void        PushNumber(void* state, double value) { gs::PushNumber(state, value); }
+    void        PushString(void* state, const char* text) { gs::PushString(state, text); }
+    void        CreateTable(void* state, int array, int records)
     {
-        if (gs::ArgCount(state) < 1 || gs::Type(state, 1) != kTypeString) return nullptr;
-        const char* name = gs::ToString(state, 1);
-        if (!name) return nullptr;
-        for (int i = 0; i < g_setCount; ++i)
-            if (std::strcmp(g_sets[i]->name, name) == 0) return g_sets[i];
-        return nullptr;
+        wxl::game::Native<off::lua_createtableFn>(off::lua_createtable)(state, array, records);
     }
+    void RawSet(void* state, int table) { gs::RawSet(state, table); }
 
-    void PushValue(void* state, const WXL_SettingValue& v)
-    {
-        switch (v.type)
-        {
-            case WXL_SETTING_BOOLEAN: gs::PushBoolean(state, v.boolean != 0); break;
-            case WXL_SETTING_NUMBER:  gs::PushNumber(state, v.number); break;
-            case WXL_SETTING_STRING:  gs::PushString(state, v.string ? v.string : ""); break;
-            default:                  gs::PushNil(state); break;
-        }
-    }
-
-    void NewTable(void* state, int arrayCount, int recordCount)
-    {
-        wxl::game::Native<off::lua_createtableFn>(off::lua_createtable)(state, arrayCount, recordCount);
-    }
-
-    bool Available(const WXL_SettingsSet* s) { return !s->IsAvailable || s->IsAvailable(s->user) != 0; }
-
-    int __cdecl LuaList(void* state)
-    {
-        NewTable(state, g_setCount, 0);
-        for (int i = 0; i < g_setCount; ++i)
-        {
-            gs::PushNumber(state, i + 1);
-            gs::PushString(state, g_sets[i]->name);
-            gs::RawSet(state, -3);
-        }
-        return 1;
-    }
-
-    int __cdecl LuaIsAvailable(void* state)
-    {
-        const WXL_SettingsSet* s = SetArg(state);
-        gs::PushBoolean(state, s && Available(s));
-        return 1;
-    }
-
-    int __cdecl LuaGet(void* state)
-    {
-        const WXL_SettingsSet* s = SetArg(state);
-        const char* key = s && gs::ArgCount(state) >= 2 && gs::Type(state, 2) == kTypeString ? gs::ToString(state, 2) : nullptr;
-        WXL_SettingValue v = {};
-        if (key && s->Get(s->user, key, &v)) PushValue(state, v);
-        else gs::PushNil(state);
-        return 1;
-    }
-
-    int __cdecl LuaSet(void* state)
-    {
-        const WXL_SettingsSet* s = SetArg(state);
-        bool ok = false;
-        if (s && s->Set && gs::ArgCount(state) >= 3 && gs::Type(state, 2) == kTypeString)
-        {
-            char key[kMaxKey] = {};
-            std::snprintf(key, sizeof key, "%s", gs::ToString(state, 2));
-            WXL_SettingValue v = {};
-            char text[kMaxText] = {};
-            switch (gs::Type(state, 3))
-            {
-                case kTypeBoolean: v.type = WXL_SETTING_BOOLEAN; v.boolean = gs::ToBoolean(state, 3) ? 1 : 0; break;
-                case kTypeNumber: v.type = WXL_SETTING_NUMBER;  v.number = gs::ToNumber(state, 3); break;
-                case kTypeString:
-                    v.type = WXL_SETTING_STRING;
-                    std::snprintf(text, sizeof text, "%s", gs::ToString(state, 3));
-                    v.string = text;
-                    break;
-                default: v.type = WXL_SETTING_NIL; break;
-            }
-            ok = v.type != WXL_SETTING_NIL && s->Set(s->user, key, &v) != 0;
-        }
-        gs::PushBoolean(state, ok);
-        return 1;
-    }
-
-    int __cdecl LuaGetAll(void* state)
-    {
-        const WXL_SettingsSet* s = SetArg(state);
-        if (!s)
-        {
-            gs::PushNil(state);
-            return 1;
-        }
-        NewTable(state, 0, static_cast<int>(s->keyCount));
-        for (uint32_t i = 0; i < s->keyCount; ++i)
-        {
-            WXL_SettingValue v = {};
-            if (!s->keys[i] || !s->Get(s->user, s->keys[i], &v)) continue;
-            gs::PushString(state, s->keys[i]);
-            PushValue(state, v);
-            gs::RawSet(state, -3);
-        }
-        return 1;
-    }
-
-    int __cdecl LuaApplyPreset(void* state)
-    {
-        const WXL_SettingsSet* s = SetArg(state);
-        bool ok = false;
-        if (s && s->ApplyPreset && gs::ArgCount(state) >= 2 && gs::Type(state, 2) == kTypeString)
-        {
-            char name[kMaxKey] = {};
-            std::snprintf(name, sizeof name, "%s", gs::ToString(state, 2));
-            ok = s->ApplyPreset(s->user, name) != 0;
-        }
-        gs::PushBoolean(state, ok);
-        return 1;
-    }
-
-    int __cdecl LuaSave(void* state)
-    {
-        const WXL_SettingsSet* s = SetArg(state);
-        gs::PushBoolean(state, s && s->Save && s->Save(s->user) != 0);
-        return 1;
-    }
+    const ls::Host g_host = {
+        &Top,     &SetTop,      &CheckStack, &Type,       &ToBoolean,   &ToNumber, &ToString,
+        &PushNil, &PushBoolean, &PushNumber, &PushString, &CreateTable, &RawSet,
+    };
 }
 
 namespace wxl::script
 {
     bool InstallSettingsFunctions()
     {
-        return AddFunction("WXL_Settings_List", &LuaList) && AddFunction("WXL_Settings_IsAvailable", &LuaIsAvailable)
-               && AddFunction("WXL_Settings_Get", &LuaGet) && AddFunction("WXL_Settings_Set", &LuaSet)
-               && AddFunction("WXL_Settings_GetAll", &LuaGetAll)
-               && AddFunction("WXL_Settings_ApplyPreset", &LuaApplyPreset) && AddFunction("WXL_Settings_Save", &LuaSave);
+        ls::Bind(&g_host);
+        bool added = true;
+        for (uint32_t i = 0; i < ls::kSettingsFunctions; ++i)
+            added = added && AddFunction(ls::Functions()[i].name, ls::Functions()[i].fn);
+        return added;
     }
 
-    bool AddSettings(const WXL_SettingsSet* set)
+    bool InstallCommand()
     {
-        if (!set || set->structSize < sizeof(WXL_SettingsSet) || !set->name || !*set->name || !set->Get) return false;
-        for (int i = 0; i < g_setCount; ++i)
-            if (std::strcmp(g_sets[i]->name, set->name) == 0)
-            {
-                g_sets[i] = set;
-                return true;
-            }
-        if (g_setCount == kMaxSets) return false;
-        g_sets[g_setCount++] = set;
-        WLOG_INFO("lua: settings set \"%s\" registered (%u key(s))", set->name, set->keyCount);
-        return true;
+        bool added = true;
+        for (uint32_t i = ls::kSettingsFunctions; i < ls::kFunctions; ++i)
+            added = AddFunction(ls::Functions()[i].name, ls::Functions()[i].fn) && added;
+        return AddChunk(ls::kSlashName, ls::kSlashSource) && added;
     }
 
-    uint32_t SettingsCount() { return static_cast<uint32_t>(g_setCount); }
-    const WXL_SettingsSet* SettingsAt(uint32_t index)
-    { return index < static_cast<uint32_t>(g_setCount) ? g_sets[index] : nullptr; }
+    bool AddSettings(const WXL_SettingsSet* set) { return ls::Add(set, wxl::runtime::owners::kCore); }
+
+    uint32_t               SettingsCount() { return ls::Count(); }
+    const WXL_SettingsSet* SettingsAt(uint32_t index) { return ls::At(index); }
 }

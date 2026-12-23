@@ -27,9 +27,11 @@ set(WXL_CORE_COMMON_SRC
     runtime/net/NetService.cpp
     runtime/script/Interface.cpp
     runtime/script/LuaValues.cpp
+    runtime/script/SettingsFunctions.cpp
     runtime/settings/Command.cpp
     runtime/settings/Ini.cpp
     runtime/settings/SettingsService.cpp
+    runtime/settings/SettingsSets.cpp
     runtime/settings/Store.cpp
     runtime/settings/Value.cpp)
 list(TRANSFORM WXL_CORE_COMMON_SRC PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Settings sets reachable from Lua by name: the WXL_Settings_* script functions (wxl/abi/Lua.h).
+// The 32-bit client's Lua behind the script functions of the settings sets (runtime/script/SettingsFunctions.hpp).
 
 #pragma once
 
@@ -9,6 +9,9 @@ namespace wxl::script
 {
     /// Registers the WXL_Settings_* functions. After InstallSeams.
     bool InstallSettingsFunctions();
+
+    /// Registers WXL_Command and the script that makes /wxl of it, run after every interface load.
+    bool InstallCommand();
 
     /// Adds a settings set, or replaces the one of the same name; it must outlive the process. False
     /// for a bad set or a full table.

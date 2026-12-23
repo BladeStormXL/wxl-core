@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Each extension's settings as a WXL_SettingsSet (profiles, the client's Lua) and /wxl in the chat.
 
 #include "runtime/settings/SettingsSets.hpp"
 
-#include "engine/script/LuaRegistry.hpp"
-#include "engine/script/LuaSettings.hpp"
+#include "runtime/script/SettingsFunctions.hpp"
 #include "runtime/settings/SettingsService.hpp"
 #include "runtime/settings/Store.hpp"
-#include "wxl/game/Script.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,8 +15,6 @@ namespace wxl::runtime::settings
 {
     namespace
     {
-        namespace gs = game::script;
-
         struct LuaSet
         {
             std::string              ext;
@@ -88,20 +83,6 @@ namespace wxl::runtime::settings
             made.ext     = ext;
             return made;
         }
-
-        /// WXL_Command(text): the lines to show, as the function's results.
-        int __cdecl LuaCommand(void* state)
-        {
-            const char* text = gs::ArgCount(state) >= 1 && gs::IsString(state, 1) ? gs::ToString(state, 1) : "";
-            const std::vector<std::string> lines = Shared().Command(text ? text : "");
-            for (const std::string& line : lines) gs::PushString(state, line.c_str());
-            return int(lines.size());
-        }
-
-        constexpr const char* kSlash =
-            "if SlashCmdList then SLASH_WXL1 = '/wxl'; SlashCmdList['WXL'] = function(msg) "
-            "for _, line in ipairs({ WXL_Command(msg) }) do DEFAULT_CHAT_FRAME:AddMessage('|cff66bbffwxl|r ' .. line) end "
-            "end end";
     }
 
     void PublishSet(const std::string& ext)
@@ -119,12 +100,6 @@ namespace wxl::runtime::settings
         s.set.keyCount   = uint32_t(s.keyPtrs.size());
         s.set.Get        = &SetGet;
         s.set.Set        = &SetSet;
-        script::AddSettings(&s.set);
-    }
-
-    void InstallInterface()
-    {
-        script::AddFunction("WXL_Command", &LuaCommand);
-        script::AddChunk("WarcraftXL /wxl", kSlash);
+        luasettings::Add(&s.set, owners::kCore);
     }
 }

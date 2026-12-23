@@ -10,7 +10,6 @@
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/LuaValues.hpp"
-#include "runtime/settings/SettingsSets.hpp"
 
 #include "common/Log.hpp"
 #include "wxl/abi/Lua.h"
@@ -86,7 +85,7 @@ namespace
             return false;
         }
         wxl::runtime::extensions::PublishInterface(WXL_LUA_API_NAME, WXL_LUA_API_VERSION, const_cast<WXL_LuaApi*>(&g_luaApi));
-        wxl::runtime::settings::InstallInterface();
+        wxl::script::InstallCommand();
         // The interface service stands on the same seams; without its own hook only wxl.lua is published.
         if (wxl::script::InstallInterfaceSeams())
             wxl::runtime::extensions::PublishInterface(WXL_INTERFACE_API_NAME, WXL_INTERFACE_API_VERSION,
