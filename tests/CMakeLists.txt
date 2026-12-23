@@ -53,6 +53,16 @@ target_link_libraries(wxl-settings-test PRIVATE WarcraftXL::sdk)
 target_compile_definitions(wxl-settings-test PRIVATE ${WXL_DEFS})
 add_test(NAME settings COMMAND wxl-settings-test)
 
+# --- the interface service's registry over a fake host: events, tables of names, who raises, the order around a load ---
+add_executable(wxl-interface-test
+    InterfaceTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
+target_include_directories(wxl-interface-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(wxl-interface-test PRIVATE wxl_common WarcraftXL::sdk)
+target_compile_definitions(wxl-interface-test PRIVATE ${WXL_DEFS})
+add_test(NAME interface COMMAND wxl-interface-test)
+
 # --- a host that links the common part: the stages called by hand, the SDK's examples without a hook or a client
 # address loaded, events sent, an extension that faults and one that throws disabled while the host goes on, a DLL
 # of the other architecture refused. The x86 core is the 32-bit client's DLL; this host is the x64 one.

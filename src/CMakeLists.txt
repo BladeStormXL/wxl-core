@@ -10,7 +10,8 @@ target_link_libraries(wxl_common PUBLIC WarcraftXL::sdk)
 target_compile_definitions(wxl_common PRIVATE ${WXL_DEFS})
 
 # The common part: the log and the configuration, the owners and their guard, the event bus, the manifest and its
-# JSON, the loader and its stages, the services, the WXL_Api table, the settings store and service. It includes no
+# JSON, the loader and its stages, the services, the WXL_Api table, the settings store and service, the interface
+# service's registry. It includes no
 # client address and nothing of client/: a host that links it calls the load stages itself
 # (runtime/extensions/Extensions.hpp).
 set(WXL_CORE_COMMON_SRC
@@ -22,6 +23,7 @@ set(WXL_CORE_COMMON_SRC
     runtime/extensions/Loader.cpp
     runtime/extensions/Manifest.cpp
     runtime/extensions/Services.cpp
+    runtime/script/Interface.cpp
     runtime/settings/Command.cpp
     runtime/settings/Ini.cpp
     runtime/settings/SettingsService.cpp
