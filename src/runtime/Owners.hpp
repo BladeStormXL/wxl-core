@@ -58,4 +58,7 @@ namespace wxl::runtime::owners
 
     /// Stops calling the owner's code and takes back everything registered with OnDisable. Once.
     void Disable(Id owner, const char* reason);
+
+    /// The same at the owner's normal end, before its DLL is unloaded: one line of the log, not an error.
+    void Retire(Id owner);
 }

@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace wxl::runtime::extensions
 {
     /// What the host does around the loads; each may be null.
@@ -38,4 +40,8 @@ namespace wxl::runtime::extensions
     /// The "engine" stage, the default: at engine initialisation, before the graphics device. Raises
     /// OnExtensionsLoaded once its extensions have loaded.
     void LoadEngine();
+
+    /// For a host that ends before its process does: frees every extension's DLL, the last loaded first, each as its
+    /// owner's code under the guard, a disabled one included. Answers how many.
+    uint32_t Unload();
 }

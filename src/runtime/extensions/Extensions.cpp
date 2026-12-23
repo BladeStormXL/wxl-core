@@ -24,6 +24,14 @@ namespace wxl::runtime::extensions
         int  g_loaded = 0; ///< extensions loaded, every stage
         Host g_host;
 
+        /// The DLLs that ran WXL_Load, in load order: what Unload frees.
+        struct Loaded
+        {
+            owners::Id owner;
+            HMODULE    module;
+        };
+        std::vector<Loaded> g_modules;
+
         /// Opens, checks and initialises one extension; false when it was refused or declined.
         bool LoadOne(const char* folder)
         {
@@ -39,6 +47,7 @@ namespace wxl::runtime::extensions
             }
             if (ext.lowLevel) owners::GrantLowLevel(id);
             if (g_host.extensionLoading) g_host.extensionLoading();
+            g_modules.push_back(Loaded{ id, ext.module });
             int loaded = 0;
             if (!owners::Run(id, "WXL_Load", [&] { loaded = ext.load(&Api()); })) return false;
             if (!loaded)
@@ -132,6 +141,24 @@ namespace wxl::runtime::extensions
         owners::OnDisable("subscriptions", &events::DropOwner);
         owners::OnDisable("services", &WithdrawServices);
         settings::Publish();
+    }
+
+    uint32_t Unload()
+    {
+        uint32_t freed = 0;
+        while (!g_modules.empty())
+        {
+            // The DLL's own end (its static objects, where an extension stops) runs inside FreeLibrary: as its code.
+            HMODULE          module = g_modules.back().module;
+            const owners::Id owner  = g_modules.back().owner;
+            g_modules.pop_back();
+            // What it still holds goes first, while the code a release may call is there.
+            owners::Retire(owner);
+            owners::Call(owner, "its unload", [](void* p) { FreeLibrary(*static_cast<HMODULE*>(p)); }, &module);
+            ++freed;
+        }
+        if (freed) WLOG_INFO("extensions: %u unloaded, the last loaded first", freed);
+        return freed;
     }
 
     void LoadStartup()

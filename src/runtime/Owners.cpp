@@ -183,30 +183,54 @@ namespace wxl::runtime::owners
         if (takeBack) Kinds().push_back(Kind{ what, takeBack, kept });
     }
 
+    namespace
+    {
+        /// Stops calling the owner's code and takes back what it holds; false when that was done already. `held`
+        /// says what was taken back and what was kept.
+        bool Stop(Owner* o, Id owner, std::string& held);
+    }
+
     void Disable(Id owner, const char* reason)
     {
-        Owner* o = Find(owner);
-        if (!o || !o->running.exchange(false)) return;
-
-        std::string taken, kept;
-        for (const Kind& kind : Kinds())
-        {
-            const uint32_t n = kind.takeBack(owner);
-            if (n)
-            {
-                if (!taken.empty()) taken += ", ";
-                taken += std::to_string(n) + " " + kind.what;
-            }
-            const uint32_t k = kind.kept ? kind.kept(owner) : 0;
-            if (k)
-            {
-                if (!kept.empty()) kept += ", ";
-                kept += std::to_string(k) + " resident " + kind.what;
-            }
-        }
-        std::string held = taken.empty() ? "it held nothing to take back" : "taken back: " + taken;
-        if (!kept.empty()) held += "; kept: " + kept;
+        Owner*      o = Find(owner);
+        std::string held;
+        if (!o || !Stop(o, owner, held)) return;
         WLOG_ERROR("extensions: '%s' is disabled: %s; %s", o->name.c_str(), reason ? reason : "no reason given",
                    held.c_str());
+    }
+
+    void Retire(Id owner)
+    {
+        Owner*      o = Find(owner);
+        std::string held;
+        if (!o || !Stop(o, owner, held)) return;
+        WLOG_INFO("extensions: '%s' ends; %s", o->name.c_str(), held.c_str());
+    }
+
+    namespace
+    {
+        bool Stop(Owner* o, Id owner, std::string& held)
+        {
+            if (!o->running.exchange(false)) return false;
+            std::string taken, kept;
+            for (const Kind& kind : Kinds())
+            {
+                const uint32_t n = kind.takeBack(owner);
+                if (n)
+                {
+                    if (!taken.empty()) taken += ", ";
+                    taken += std::to_string(n) + " " + kind.what;
+                }
+                const uint32_t k = kind.kept ? kind.kept(owner) : 0;
+                if (k)
+                {
+                    if (!kept.empty()) kept += ", ";
+                    kept += std::to_string(k) + " resident " + kind.what;
+                }
+            }
+            held = taken.empty() ? "it held nothing to take back" : "taken back: " + taken;
+            if (!kept.empty()) held += "; kept: " + kept;
+            return true;
+        }
     }
 }
