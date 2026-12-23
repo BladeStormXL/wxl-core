@@ -2,7 +2,7 @@
 // wxl-lua-values-test.exe: the lua-values walk over a stand-in Lua. The order of a table's keys, the depth and the
 // cut, the limit of the list, strings with a zero byte, keys never converted; a list checked whole before anything is
 // pushed, nested tables pushed, pairs without a value left out, an error in the middle of a push; the stack as found
-// each time; a call off the main thread and one from a disabled extension.
+// each time; a push entered again from inside itself; a call off the main thread and one from a disabled extension.
 
 #include "runtime/Owners.hpp"
 #include "runtime/script/Interface.hpp"
@@ -132,6 +132,27 @@ namespace
         WXL_LuaValue v{};
         v.type = type;
         return v;
+    }
+
+    /// What a finalizer does in the middle of a push: a script function that reads a value, pushes the list it got,
+    /// then pushes a list of its own.
+    int       g_finalizer = 0; ///< 1: to run at the next allocation; 2: ran
+    fl::Value g_other;         ///< the value it reads
+    bool      g_nestedRead = false, g_nestedPush = false, g_nestedOwn = false;
+    void Finalizer()
+    {
+        if (g_finalizer != 1) return;
+        g_finalizer                   = 2;
+        const WXL_LuaValuesApi* const api = lv::Api();
+        const WXL_LuaValue*           out = nullptr;
+        uint32_t                      n   = 0;
+        fl::g.stack.push_back(g_other);
+        g_nestedRead = api->ReadValue(L, -1, 0, 0, &out, &n) == WXL_OK && Line(out, n) == "t3 10 'x' 20 'y' 30 t2 10 70 20 80 ";
+        g_nestedPush = api->PushValue(L, out, n) == WXL_OK && fl::Print(fl::g.stack.back()) == fl::Print(g_other);
+        // The same places as the list of the push around it, with no pair in order.
+        const WXL_LuaValue own[] = { T(3), S("p", 1), N(1), S("q", 1), N(2), S("r", 1), T(2), S("u", 1), N(1), S("v", 1), N(2) };
+        g_nestedOwn = api->PushValue(L, own, 11) == WXL_OK;
+        fl::g.stack.resize(fl::g.stack.size() - 3);
     }
 
     struct OffThread
@@ -323,21 +344,62 @@ int main()
     CHECK(api->PushValue(L, list, listCount) == WXL_OK && fl::g.stack.size() == 2);
     fl::g.stack.resize(1);
 
+    // --- a push entered again from inside itself: the list a read handed out is pushed, and at its second
+    // allocation a finalizer reads another value of the same shape, pushes it, and pushes a list of its own. The
+    // push around it goes on with its own list and its own pairs in order. ---
+    {
+        fl::Value in = fl::NewTable(), value = fl::NewTable(), otherIn = fl::NewTable();
+        fl::Set(in, fl::Number(1), fl::Number(1));
+        fl::Set(in, fl::Number(2), fl::Number(2));
+        fl::Set(value, fl::Number(1), fl::String("a"));
+        fl::Set(value, fl::Number(2), fl::String("b"));
+        fl::Set(value, fl::Number(3), in);
+        g_other = fl::NewTable();
+        fl::Set(otherIn, fl::Number(1), fl::Number(7));
+        fl::Set(otherIn, fl::Number(2), fl::Number(8));
+        fl::Set(g_other, fl::Number(1), fl::String("x"));
+        fl::Set(g_other, fl::Number(2), fl::String("y"));
+        fl::Set(g_other, fl::Number(3), otherIn);
+        fl::g.stack = { value };
+        CHECK(api->ReadValue(L, 1, 0, 0, &out, &n) == WXL_OK && Line(out, n) == "t3 10 'a' 20 'b' 30 t2 10 10 20 20 ");
+        fl::g.hints.clear();
+        g_finalizer       = 0;
+        fl::g.allocations = 0;
+        // Armed by the first allocation, it runs at the second: inside the push, after its first table.
+        fl::g.onAllocate = [] {
+            if (g_finalizer == 0 && fl::g.allocations == 1) { g_finalizer = 1; return; }
+            Finalizer();
+        };
+        CHECK(api->PushValue(L, out, n) == WXL_OK && g_finalizer == 2);
+        fl::g.onAllocate = nullptr;
+        CHECK(g_nestedRead && g_nestedPush && g_nestedOwn);
+        CHECK(fl::g.stack.size() == 2 && fl::Print(fl::g.stack[1]) == fl::Print(value));
+        // The sizes asked for the two tables of the push around: 3 pairs in order, then 2.
+        CHECK(fl::g.hints.size() == 6 && fl::g.hints.front() == std::make_pair(3, 0) && fl::g.hints.back() == std::make_pair(2, 0));
+        // A push made after it has its storage as before.
+        fl::g.hints.clear();
+        CHECK(api->PushValue(L, list, listCount) == WXL_OK && fl::g.hints.size() == 4 && fl::g.hints[0] == std::make_pair(2, 4));
+        fl::g.stack = { fl::Number(99) };
+        g_other     = fl::Nil();
+    }
+
     // --- who may call ------------------------------------------------------------------------------
     const owners::Id ext = owners::Add("lua-values-check");
-    int read = -1, push = -1;
+    int read = -1, push = -1, secure = -1;
     owners::Run(ext, "call", [&] {
-        read = api->ReadValue(L, 1, 0, 0, &out, &n);
-        push = api->PushValue(L, list, listCount);
+        read   = api->ReadValue(L, 1, 0, 0, &out, &n);
+        push   = api->PushValue(L, list, listCount);
+        secure = api->IsSecure(L);
     });
-    CHECK(read == WXL_OK && push == WXL_OK && fl::g.stack.size() == 2);
+    CHECK(read == WXL_OK && push == WXL_OK && secure == 1 && fl::g.stack.size() == 2);
     fl::g.stack.resize(1);
     owners::Disable(ext, "the check");
     owners::Run(ext, "call", [&] {
-        read = api->ReadValue(L, 1, 0, 0, &out, &n);
-        push = api->PushValue(L, list, listCount);
+        read   = api->ReadValue(L, 1, 0, 0, &out, &n);
+        push   = api->PushValue(L, list, listCount);
+        secure = api->IsSecure(L);
     });
-    CHECK(read == WXL_E_DENIED && push == WXL_E_DENIED && fl::g.stack.size() == 1);
+    CHECK(read == WXL_E_DENIED && push == WXL_E_DENIED && secure == 0 && fl::g.stack.size() == 1);
 
     // The main thread is the one the interface's first load ran on.
     iface::Load(WXL_INTERFACE_GLUE, WXL_INTERFACE_BEFORE_LOAD, "GlueXML.toc", nullptr);

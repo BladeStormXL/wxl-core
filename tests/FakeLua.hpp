@@ -41,6 +41,8 @@ namespace fakelua
         void (*raise)()                = nullptr; ///< the memory error: it does not return
         int                conversions = 0;       ///< lua_tolstring asked of a value that is not a string
         int                badKeys     = 0;       ///< lua_next given a key the table does not hold
+        void (*onAllocate)()           = nullptr; ///< runs at each allocation, as a finalizer of a collection step would
+        std::vector<std::pair<int, int>> hints;   ///< the sizes each lua_createtable was given
     };
     inline State g;
 
@@ -51,6 +53,7 @@ namespace fakelua
     {
         ++g.allocations;
         if (g.failAt && g.allocations == g.failAt) g.raise();
+        if (g.onAllocate) g.onAllocate();
     }
 
     inline Value* Slot(int index)
@@ -190,8 +193,9 @@ namespace fakelua
         Allocate();
         g.stack.push_back(String(std::string(bytes, length)));
     }
-    inline void __cdecl CreateTable(void*, int, int)
+    inline void __cdecl CreateTable(void*, int array, int records)
     {
+        g.hints.emplace_back(array, records);
         Allocate();
         g.stack.push_back(NewTable());
     }

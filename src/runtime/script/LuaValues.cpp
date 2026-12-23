@@ -16,6 +16,10 @@
 // shape (exactly one value), the types, the keys, the depth. The pushes then allocate (strings, tables, their
 // growth), so they run inside the host's protected call: an error there leaves nothing pushed and comes back as a
 // status. The frames between the protected call and the pushes hold plain values only.
+//
+// A push may be entered again from inside itself: an allocation may run a collection step, a finalizer may call a
+// script function, and that function may read and push. So each push in progress has storage of its own, and takes
+// the list ReadValue handed out when it is given that one: a read made meanwhile fills another.
 
 #include "runtime/script/LuaValues.hpp"
 
@@ -25,6 +29,7 @@
 
 #include <climits>
 #include <cmath>
+#include <deque>
 #include <new>
 #include <vector>
 
@@ -47,7 +52,17 @@ namespace wxl::runtime::luavalues
 
         const Host*               g_host = nullptr;
         std::vector<WXL_LuaValue> g_list;  ///< what ReadValue hands out, until the next call
-        std::vector<uint32_t>     g_array; ///< for the list being pushed: at a table's place, its pairs 1 to n in order
+
+        /// What one push in progress holds. It lies here and not in PushValue's frame: a host may raise a script
+        /// error before its protected call is entered, and that jump crosses PushValue.
+        struct Scratch
+        {
+            std::vector<WXL_LuaValue> list;  ///< the list ReadValue handed out, when that is the one pushed
+            std::vector<uint32_t>     array; ///< at a table's place, its pairs 1 to n in order
+            uintptr_t                 frame; ///< where the frame of its PushValue lies on the stack
+        };
+        std::deque<Scratch> g_pushes;    ///< one for each depth of push reached so far; they never move
+        size_t              g_depth = 0; ///< how many of them are in use
 
         /// Whether the call may go on: the main thread, and an extension that still runs.
         bool Allowed(const char* what)
@@ -198,8 +213,8 @@ namespace wxl::runtime::luavalues
 
         // --- pushing ------------------------------------------------------------------------------
         /// Whether the list holds a whole value at `at`, a table lying at `depth`; `at` then stands after it.
-        /// Fills g_array for each table.
-        bool Check(const WXL_LuaValue* values, uint32_t count, uint32_t& at, uint32_t depth, bool key)
+        /// Fills `array` for each table.
+        bool Check(const WXL_LuaValue* values, uint32_t count, uint32_t* array, uint32_t& at, uint32_t depth, bool key)
         {
             if (at >= count) return false;
             const uint32_t      slot = at++;
@@ -217,14 +232,14 @@ namespace wxl::runtime::luavalues
                     for (uint32_t i = 0; i < v.pairs; ++i)
                     {
                         const uint32_t keyAt = at;
-                        if (!Check(values, count, at, depth + 1, true)) return false;
+                        if (!Check(values, count, array, at, depth + 1, true)) return false;
                         const uint32_t valueAt = at;
-                        if (!Check(values, count, at, depth + 1, false)) return false;
+                        if (!Check(values, count, array, at, depth + 1, false)) return false;
                         if (inOrder == i && values[keyAt].type == kNumber && values[keyAt].number == double(i) + 1 &&
                             values[valueAt].type != kNil)
                             ++inOrder;
                     }
-                    g_array[slot] = inOrder;
+                    array[slot] = inOrder;
                     return true;
                 }
                 default: return false;
@@ -234,6 +249,7 @@ namespace wxl::runtime::luavalues
         struct Pushing
         {
             const WXL_LuaValue* values;
+            const uint32_t*     array; ///< the Scratch's
             uint32_t            at;
         };
 
@@ -252,7 +268,7 @@ namespace wxl::runtime::luavalues
                 default: g_host->pushNil(state); return true;
             }
             if (!g_host->checkStack(state, kSlotsPerTable)) return false;
-            const uint32_t array = g_array[slot];
+            const uint32_t array = p.array[slot];
             const uint32_t other = v.pairs - array;
             g_host->createTable(state, static_cast<int>(array < kMaxHint ? array : kMaxHint),
                                 static_cast<int>(other < kMaxHint ? other : kMaxHint));
@@ -278,27 +294,67 @@ namespace wxl::runtime::luavalues
             return Push(state, *static_cast<Pushing*>(context)) ? 1 : 0;
         }
 
+        /// The storage of a new push, null without memory for it. A push that a script error jumped over was never
+        /// given back: its frame lay at or under this one, where no push in progress can be.
+        Scratch* Take(uintptr_t frame)
+        {
+            while (g_depth && g_pushes[g_depth - 1].frame <= frame) --g_depth;
+            try
+            {
+                if (g_depth == g_pushes.size()) g_pushes.emplace_back();
+            }
+            catch (const std::bad_alloc&)
+            {
+                return nullptr;
+            }
+            Scratch& scratch = g_pushes[g_depth++];
+            scratch.frame    = frame;
+            return &scratch;
+        }
+
+        /// Whether `values` lies in the list ReadValue handed out last.
+        bool HandedOut(const WXL_LuaValue* values)
+        {
+            const uintptr_t at = reinterpret_cast<uintptr_t>(values), first = reinterpret_cast<uintptr_t>(g_list.data());
+            return !g_list.empty() && at >= first && at < first + g_list.size() * sizeof(WXL_LuaValue);
+        }
+
+        /// No object with a destructor lives in this frame, and no try block is open around the protected call: see
+        /// Scratch.
         int __cdecl PushValue(void* state, const WXL_LuaValue* values, uint32_t count)
         {
             if (!state || !values || !count) return WXL_E_INVALID_ARGUMENT;
             if (!Allowed("PushValue")) return WXL_E_DENIED;
-            uint32_t at = 0;
+            char           here    = 0;
+            Scratch* const scratch = Take(reinterpret_cast<uintptr_t>(&here));
+            if (!scratch) return WXL_E_INVALID_ARGUMENT;
+            const size_t depth = g_depth - 1; // its place: the pushes made from inside this one lie above it
+            bool         room  = true;
             try
             {
-                g_array.assign(count, 0);
+                scratch->array.assign(count, 0);
             }
             catch (const std::bad_alloc&)
             {
-                return WXL_E_INVALID_ARGUMENT;
+                room = false;
             }
-            if (!Check(values, count, at, 1, false) || at != count) return WXL_E_INVALID_ARGUMENT;
-            Pushing p{ values, 0 };
-            return g_host->protect(state, &PushBody, &p) ? WXL_OK : WXL_E_INVALID_ARGUMENT;
+            int      answer = WXL_E_INVALID_ARGUMENT;
+            uint32_t at     = 0;
+            if (room && Check(values, count, scratch->array.data(), at, 1, false) && at == count)
+            {
+                // The list handed out is kept as it is, without a copy: the buffers change hands, and a read made
+                // from inside this push fills the other one.
+                if (HandedOut(values)) scratch->list.swap(g_list);
+                Pushing p{ values, scratch->array.data(), 0 };
+                if (g_host->protect(state, &PushBody, &p)) answer = WXL_OK;
+            }
+            g_depth = depth;
+            return answer;
         }
 
         int __cdecl IsSecure(void* state)
         {
-            if (!state || !g_host || !iface::IsMainThread()) return 0;
+            if (!state || !g_host || !iface::IsMainThread() || !owners::Running(owners::Current())) return 0;
             return g_host->isSecure(state) ? 1 : 0;
         }
 
