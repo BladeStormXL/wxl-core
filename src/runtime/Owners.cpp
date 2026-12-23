@@ -51,6 +51,9 @@ namespace wxl::runtime::owners
             return owner >= 1 && owner <= g_count.load(std::memory_order_acquire) ? g_owners[owner - 1] : nullptr;
         }
 
+        /// An address in full, whatever its width: at least eight digits, sixteen at most.
+        unsigned long long Whole(uintptr_t address) { return address; }
+
         /// "0x00000000 (Name.dll+0x1234)" for an address inside a module, the bare address otherwise.
         void DescribeAddress(uintptr_t address, char* out, size_t capacity)
         {
@@ -63,11 +66,11 @@ namespace wxl::runtime::owners
                 GetModuleFileNameA(module, path, MAX_PATH);
                 const char* name = std::strrchr(path, '\\');
                 name             = name ? name + 1 : path;
-                std::snprintf(out, capacity, "0x%08X (%s+0x%X)", unsigned(address), name,
-                              unsigned(address - reinterpret_cast<uintptr_t>(module)));
+                std::snprintf(out, capacity, "0x%08llX (%s+0x%llX)", Whole(address), name,
+                              Whole(address - reinterpret_cast<uintptr_t>(module)));
                 return;
             }
-            std::snprintf(out, capacity, "0x%08X", unsigned(address));
+            std::snprintf(out, capacity, "0x%08llX", Whole(address));
         }
 
         void Describe(const seh::Fault& fault, char* out, size_t capacity)
@@ -77,8 +80,8 @@ namespace wxl::runtime::owners
             switch (fault.code)
             {
             case EXCEPTION_ACCESS_VIOLATION:
-                std::snprintf(out, capacity, "an access violation %s 0x%08X at %s", fault.write ? "writing" : "reading",
-                              unsigned(fault.target), where);
+                std::snprintf(out, capacity, "an access violation %s 0x%08llX at %s", fault.write ? "writing" : "reading",
+                              Whole(fault.target), where);
                 return;
             case EXCEPTION_INT_DIVIDE_BY_ZERO: std::snprintf(out, capacity, "a division by zero at %s", where); return;
             case EXCEPTION_ILLEGAL_INSTRUCTION: std::snprintf(out, capacity, "an illegal instruction at %s", where); return;
@@ -88,12 +91,13 @@ namespace wxl::runtime::owners
             }
         }
 
-        /// Holds no object with a destructor: the guard may leave it through a longjmp.
+        /// Holds no object with a destructor: the guard may leave it through a longjmp. The owner's code is
+        /// reached by a call of its own (seh::Called), which is what the x86-64 guard covers.
         __declspec(noinline) bool Guarded(void (*fn)(void*), void* context, seh::Fault* fault)
         {
             WXL_SEH_TRY(seh::Catch::Any)
             {
-                fn(context);
+                seh::Called(fn, context);
                 return true;
             }
             WXL_SEH_EXCEPT
