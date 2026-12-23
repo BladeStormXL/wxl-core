@@ -9,6 +9,7 @@
 #include "wxl/abi/LuaValues.h"
 #include "wxl/abi/Net.h"
 #include "wxl/abi/Plugin.h"
+#include "wxl/abi/Settings.h"
 #include "wxl/Events.hpp"
 #include "wxl/events/WorldArgs.hpp"
 
@@ -206,6 +207,126 @@ namespace
         std::snprintf(name, sizeof name, "T%c_%s", g_letter, what);
         g_lua->RegisterFunction(name, fn);
     }
+
+    // ---- a settings set of its own, "ta" for scripted-a.dll ----
+
+    struct Own
+    {
+        int    flag;
+        double scale;
+        char   label[256];
+        int    keyLength;  ///< of the last key or preset longer than 20 characters
+        int    textLength; ///< of the last text set
+        int    saved;
+        int    available;
+    };
+    Own                g_own = { 0, 1.0, "plain", 0, 0, 0, 1 };
+    char               g_setName[8];
+    const char* const  g_keys[] = { "flag", "absent", "scale", nullptr, "label" };
+    const char* const  g_replacedKeys[] = { "only", "crash", "never" };
+    WXL_SettingsSet    g_set, g_replaced, g_fill[40];
+    char               g_fillNames[40][16];
+
+    int __cdecl OwnGet(void*, const char* key, WXL_SettingValue* out)
+    {
+        if (std::strlen(key) > 20)
+        {
+            g_own.keyLength = static_cast<int>(std::strlen(key));
+            return 0;
+        }
+        if (!std::strcmp(key, "flag")) out->type = WXL_SETTING_BOOLEAN, out->boolean = g_own.flag;
+        else if (!std::strcmp(key, "scale")) out->type = WXL_SETTING_NUMBER, out->number = g_own.scale;
+        else if (!std::strcmp(key, "label")) out->type = WXL_SETTING_STRING, out->string = g_own.label;
+        else if (!std::strcmp(key, "self")) out->type = WXL_SETTING_NUMBER, out->number = g_api->Self();
+        else if (!std::strcmp(key, "keyLength")) out->type = WXL_SETTING_NUMBER, out->number = g_own.keyLength;
+        else if (!std::strcmp(key, "textLength")) out->type = WXL_SETTING_NUMBER, out->number = g_own.textLength;
+        else if (!std::strcmp(key, "saved")) out->type = WXL_SETTING_NUMBER, out->number = g_own.saved;
+        else return 0;
+        return 1;
+    }
+
+    int __cdecl OwnSet(void*, const char* key, const WXL_SettingValue* value)
+    {
+        if (std::strlen(key) > 20) g_own.keyLength = static_cast<int>(std::strlen(key));
+        if (value->type == WXL_SETTING_STRING) g_own.textLength = static_cast<int>(std::strlen(value->string));
+        if (!std::strcmp(key, "crash")) *g_null = 1;
+        if (!std::strcmp(key, "flag") && value->type == WXL_SETTING_BOOLEAN) g_own.flag = value->boolean;
+        else if (!std::strcmp(key, "scale") && value->type == WXL_SETTING_NUMBER) g_own.scale = value->number;
+        else if (!std::strcmp(key, "label") && value->type == WXL_SETTING_STRING) std::snprintf(g_own.label, sizeof g_own.label, "%s", value->string);
+        else if (!std::strcmp(key, "available") && value->type == WXL_SETTING_BOOLEAN) g_own.available = value->boolean;
+        else return std::strlen(key) > 20;
+        return 1;
+    }
+
+    int __cdecl OwnPreset(void*, const char* preset)
+    {
+        if (std::strlen(preset) > 20) g_own.keyLength = static_cast<int>(std::strlen(preset));
+        if (std::strcmp(preset, "high") != 0) return 0;
+        g_own.scale = 2.0;
+        return 1;
+    }
+
+    int __cdecl OwnSave(void*) { return ++g_own.saved; }
+    int __cdecl OwnAvailable(void*) { return g_own.available; }
+
+    /// The set that takes the place of the first: no callback but Get, and a key whose Get faults.
+    int __cdecl ReplacedGet(void*, const char* key, WXL_SettingValue* out)
+    {
+        if (!std::strcmp(key, "crash")) *g_null = 1;
+        out->type   = WXL_SETTING_NUMBER;
+        out->number = 7;
+        return 1;
+    }
+
+    /// Replace(): registers another set under the name of the first.
+    int __cdecl Replace(void* state)
+    {
+        g_replaced = WXL_SettingsSet{ sizeof(WXL_SettingsSet), g_setName, nullptr, g_replacedKeys, 3, &ReplacedGet, nullptr, nullptr, nullptr, nullptr };
+        g_lua->PushBoolean(state, g_lua->RegisterSettings(&g_replaced));
+        return 1;
+    }
+
+    /// Fill(): registers sets until one is refused; how many were taken.
+    int __cdecl Fill(void* state)
+    {
+        int taken = 0;
+        for (int i = 0; i < 40; ++i)
+        {
+            std::snprintf(g_fillNames[i], sizeof g_fillNames[i], "fill-%c-%d", g_letter, i);
+            g_fill[i] = WXL_SettingsSet{ sizeof(WXL_SettingsSet), g_fillNames[i], nullptr, nullptr, 0, &ReplacedGet, nullptr, nullptr, nullptr, nullptr };
+            if (!g_lua->RegisterSettings(&g_fill[i])) break;
+            ++taken;
+        }
+        g_lua->PushNumber(state, taken);
+        return 1;
+    }
+
+    /// Bad(): how many sets that are not sets were taken.
+    int __cdecl Bad(void* state)
+    {
+        static WXL_SettingsSet shorter = { 8, "short", nullptr, nullptr, 0, &ReplacedGet, nullptr, nullptr, nullptr, nullptr };
+        static WXL_SettingsSet unnamed = { sizeof(WXL_SettingsSet), "", nullptr, nullptr, 0, &ReplacedGet, nullptr, nullptr, nullptr, nullptr };
+        static WXL_SettingsSet nameless = { sizeof(WXL_SettingsSet), nullptr, nullptr, nullptr, 0, &ReplacedGet, nullptr, nullptr, nullptr, nullptr };
+        static WXL_SettingsSet mute    = { sizeof(WXL_SettingsSet), "mute", nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr };
+        g_lua->PushNumber(state, g_lua->RegisterSettings(nullptr) + g_lua->RegisterSettings(&shorter) + g_lua->RegisterSettings(&unnamed) +
+                                     g_lua->RegisterSettings(&nameless) + g_lua->RegisterSettings(&mute));
+        return 1;
+    }
+
+    WXL_SettingDecl Decl(const char* key, uint32_t kind, const char* value)
+    {
+        WXL_SettingDecl d{};
+        d.structSize = sizeof d;
+        d.section    = "Scripted";
+        d.key        = key;
+        d.kind       = kind;
+        d.value      = value;
+        d.doc        = "A setting of the test.";
+        d.min        = 0;
+        d.max        = -1;
+        d.ui         = "";
+        return d;
+    }
 }
 
 namespace
@@ -291,6 +412,22 @@ extern "C" WXL_EXPORT int WXL_CDECL WXL_Load(const WXL_Api* api)
         Function("ReadFile", &ReadFile);
         if (g_values) Function("Echo", &Echo);
         if (g_ui) Function("Signal", &Signal);
+        Function("Replace", &Replace);
+        Function("Fill", &Fill);
+        Function("Bad", &Bad);
+    }
+    // Its declared settings first, then a set of its own.
+    if (const auto* settings = static_cast<const WXL_SettingsApi*>(api->GetInterface(WXL_SETTINGS_API_NAME, WXL_SETTINGS_API_VERSION)))
+    {
+        const WXL_SettingDecl decls[] = { Decl("Greeting", WXL_SETTING_KIND_TEXT, "hi"), Decl("Times", WXL_SETTING_KIND_INTEGER, "1"),
+                                          Decl("Enabled", WXL_SETTING_KIND_BOOL, "true") };
+        settings->Declare(decls, 3);
+    }
+    if (g_lua)
+    {
+        std::snprintf(g_setName, sizeof g_setName, "t%c", static_cast<char>(g_letter - 'A' + 'a'));
+        g_set = WXL_SettingsSet{ sizeof(WXL_SettingsSet), g_setName, nullptr, g_keys, 5, &OwnGet, &OwnSet, &OwnPreset, &OwnSave, &OwnAvailable };
+        g_lua->RegisterSettings(&g_set);
     }
     if (g_ui)
     {

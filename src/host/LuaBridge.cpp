@@ -21,6 +21,7 @@
 #include "host/ClientTables.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
+#include "runtime/script/SettingsFunctions.hpp"
 #include "wxl/abi/Lua.h"
 
 #include <cstdio>
@@ -151,12 +152,10 @@ namespace
         return 1;
     }
 
-    /// The WXL_Settings_* script functions are not served by this host.
+    /// The set is the calling extension's: its callbacks run as it, and it is taken back with it.
     int __cdecl ApiRegisterSettings(const WXL_SettingsSet* set)
     {
-        WLOG_WARN("lua: settings set \"%s\" of '%s' is not registered: this host has no script functions for the sets",
-                  set && set->name ? set->name : "?", owners::Name(owners::Current()));
-        return 0;
+        return wxl::runtime::luasettings::Add(set, owners::Current()) ? 1 : 0;
     }
 
     int __cdecl ApiArgCount(void* state) { return lua::Top(state); }
@@ -208,4 +207,6 @@ namespace wxl::host
         runtime::extensions::PublishInterface(WXL_LUA_API_NAME, WXL_LUA_API_VERSION, const_cast<WXL_LuaApi*>(&g_api));
         return true;
     }
+
+    bool AddScriptFunction(const char* name, int (*fn)(void* state)) { return ApiRegisterFunction(name, fn) != 0; }
 }

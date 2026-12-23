@@ -10,6 +10,11 @@ namespace wxl::host
     bool PublishLua();
     /// wxl.interface: over the "interface" and "lua" tables.
     bool PublishInterface();
+    /// The script functions of the settings sets, WXL_Command and /wxl: over the "lua" and "interface" tables.
+    /// After PublishLua, before the first extension loads.
+    bool PublishSettingsFunctions();
+    /// A global script function of the core's own, called through the contained dispatch of wxl.lua.
+    bool AddScriptFunction(const char* name, int (*fn)(void* state));
     /// wxl.lua-values: over the "lua" table.
     bool PublishLuaValues();
     /// wxl.net: over the "net" table.

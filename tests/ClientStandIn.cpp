@@ -7,6 +7,8 @@
 //   refused  a start with another abi, one with a short table
 //   missing  a client without its "net" table; a stop the closing stage never came before
 //   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
+//   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
+//            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -592,13 +594,15 @@ namespace
         const size_t functions = g_functions.size();
         BuildInterface(2, { "A", "B", "C", "D", "E" }, "Interface\\FrameXML\\FrameXML.toc");
         CHECK(g_events.size() == 7 && g_events[5] == "TEST_EVENT_A");
-        CHECK(g_executed.size() == 1 && g_executed[0] == "scripted-a|-- before the game interface, A");
+        // The script of /wxl runs after the load.
+        CHECK(g_executed.size() == 2 && g_executed[0] == "scripted-a|-- before the game interface, A" &&
+              g_executed[1].rfind("WarcraftXL /wxl|", 0) == 0);
         CHECK(Call("TA_Signal", { fakelua::Number(1) }).Printed() == "0.0" && g_signals.back() == "TEST_EVENT_A(1.0)");
         CHECK(Call("TA_Late").raised);
         CHECK(Call("TA_Register").Printed() == "true" && Call("TA_Late").Printed() == "'late'");
         CHECK(Call("TA_Register").Printed() == "true" && g_functions.size() == functions + 1);
         BuildInterface(2, { "A", "B", "C", "D", "E" }, "Interface\\FrameXML\\FrameXML.toc"); // a reload
-        CHECK(Call("TA_Late").Printed() == "'late'" && g_executed.size() == 2);
+        CHECK(Call("TA_Late").Printed() == "'late'" && g_executed.size() == 4);
 
         // A handler that faults: the message counts as handled, the next one goes to the client.
         CHECK(Receive(0x700, "crash") == 1 && Logged("'scripted-a' is disabled: an access violation") && Logged(" in a message handler"));
@@ -696,6 +700,8 @@ namespace
         CHECK(Count("unloaded, the last loaded first") == 1 && !GetModuleHandleA("scripted-a.dll"));
         // It ran to its end: the services answered it, then what it had not given back was taken.
         CHECK(Logged("scripted-a: unloading: read 0, hello") && Logged("extensions: 'scripted-a' ends; taken back: 1 subscriptions, "));
+        // The set it registered went with it; the one made of its declared settings is the core's.
+        CHECK(Logged("lua: settings set \"ta\" registered (5 key(s))") && Logged(", 1 settings sets"));
         CHECK(!g_eventNames && !g_load && !g_frame && !g_stage && !g_log);
         PoisonTables();
         g_stop();
@@ -725,6 +731,184 @@ namespace
         g_stage(3);
         g_stop();
         CHECK(!GetModuleHandleA("scripted-a.dll") && FreeLibrary(g_dll));
+    }
+
+    // ---- the settings ----
+
+    Value S(const std::string& text) { return fakelua::String(text); }
+    std::string Ask(const char* function, const std::vector<Value>& args = {}) { return Call(function, args).Printed(); }
+
+    void Settings()
+    {
+        StageScripted("scripted-a");
+        StageScripted("scripted-b");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Logged("lua: WXL_Settings_Get registered by 'core'") && Logged("lua: WXL_Command registered by 'core'"));
+
+        // /wxl: its script runs after each load of the game interface, a reload included, and not for the glue screens.
+        const std::vector<const char*> names = { "SHOW" };
+        BuildInterface(1, names, "Interface\\GlueXML\\GlueXML.toc");
+        CHECK(g_executed.empty());
+        BuildInterface(2, names, "Interface\\FrameXML\\FrameXML.toc");
+        CHECK(g_executed.size() == 3 && g_executed[2].rfind("WarcraftXL /wxl|if SlashCmdList then SLASH_WXL1 = '/wxl'", 0) == 0);
+        BuildInterface(2, names, "Interface\\FrameXML\\FrameXML.toc");
+        CHECK(g_executed.size() == 6 && g_executed[5] == g_executed[2]);
+
+        // The sets, in registration order: each extension's declared settings under its name, then its own.
+        CHECK(Ask("WXL_Settings_List") == "{1.0='scripted-a',2.0='ta',3.0='scripted-b',4.0='tb',}");
+        CHECK(Ask("WXL_Settings_List", { fakelua::Number(1), S("ta") }) == Ask("WXL_Settings_List"));
+
+        // Get, Set, GetAll, ApplyPreset, Save, IsAvailable of an extension's own set.
+        CHECK(Ask("WXL_Settings_Get", { S("ta"), S("flag") }) == "false" && Ask("WXL_Settings_Get", { S("ta"), S("scale") }) == "1.0" &&
+              Ask("WXL_Settings_Get", { S("ta"), S("label") }) == "'plain'");
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S("flag"), fakelua::Boolean(true) }) == "true" &&
+              Ask("WXL_Settings_Set", { S("ta"), S("scale"), fakelua::Number(1.5) }) == "true" &&
+              Ask("WXL_Settings_Set", { S("ta"), S("label"), S("bold") }) == "true");
+        // A key the set does not know is left out, and a null one skipped.
+        CHECK(Ask("WXL_Settings_GetAll", { S("ta") }) == "{'flag'=true,'scale'=1.5,'label'='bold',}");
+        CHECK(Ask("WXL_Settings_ApplyPreset", { S("ta"), S("high") }) == "true" && Ask("WXL_Settings_ApplyPreset", { S("ta"), S("low") }) == "false" &&
+              Ask("WXL_Settings_Get", { S("ta"), S("scale") }) == "2.0");
+        CHECK(Ask("WXL_Settings_Save", { S("ta") }) == "true" && Ask("WXL_Settings_Get", { S("ta"), S("saved") }) == "1.0");
+        CHECK(Ask("WXL_Settings_IsAvailable", { S("ta") }) == "true" &&
+              Ask("WXL_Settings_Set", { S("ta"), S("available"), fakelua::Boolean(false) }) == "true" &&
+              Ask("WXL_Settings_IsAvailable", { S("ta") }) == "false" &&
+              Ask("WXL_Settings_Set", { S("ta"), S("available"), fakelua::Boolean(true) }) == "true");
+        // A callback runs as the extension that registered the set, and the core is back after it.
+        CHECK(Ask("WXL_Settings_Get", { S("ta"), S("self") }) == Ask("TA_Self") && Ask("WXL_Settings_Get", { S("tb"), S("self") }) == Ask("TB_Self") &&
+              Ask("TA_Self") != Ask("TB_Self") && SelfOf("scripted-a.dll") == 0);
+
+        // Arguments that are not what a function takes: nil or false, never a script error.
+        const Value table = fakelua::NewTable();
+        CHECK(Ask("WXL_Settings_Get") == "nil" && Ask("WXL_Settings_Get", { S("ta") }) == "nil" &&
+              Ask("WXL_Settings_Get", { S("none"), S("flag") }) == "nil" && Ask("WXL_Settings_Get", { S("ta"), S("none") }) == "nil" &&
+              Ask("WXL_Settings_Get", { fakelua::Number(1), S("flag") }) == "nil" && Ask("WXL_Settings_Get", { S("ta"), fakelua::Number(1) }) == "nil" &&
+              Ask("WXL_Settings_Get", { S("ta"), table }) == "nil");
+        CHECK(Ask("WXL_Settings_Set") == "false" && Ask("WXL_Settings_Set", { S("ta"), S("flag") }) == "false" &&
+              Ask("WXL_Settings_Set", { S("none"), S("flag"), fakelua::Boolean(true) }) == "false" &&
+              Ask("WXL_Settings_Set", { S("ta"), fakelua::Number(1), fakelua::Boolean(true) }) == "false" &&
+              Ask("WXL_Settings_Set", { S("ta"), S("flag"), table }) == "false" && Ask("WXL_Settings_Set", { S("ta"), S("flag"), fakelua::Nil() }) == "false" &&
+              Ask("WXL_Settings_Set", { S("ta"), S("flag"), fakelua::Number(1) }) == "false" && // the set refuses the type
+              Ask("WXL_Settings_Set", { S("ta"), S("none"), fakelua::Boolean(true) }) == "false");
+        CHECK(Ask("WXL_Settings_GetAll") == "nil" && Ask("WXL_Settings_GetAll", { S("none") }) == "nil" && Ask("WXL_Settings_GetAll", { table }) == "nil");
+        CHECK(Ask("WXL_Settings_ApplyPreset") == "false" && Ask("WXL_Settings_ApplyPreset", { S("ta") }) == "false" &&
+              Ask("WXL_Settings_ApplyPreset", { S("ta"), fakelua::Number(1) }) == "false" && Ask("WXL_Settings_ApplyPreset", { S("none"), S("high") }) == "false");
+        CHECK(Ask("WXL_Settings_Save") == "false" && Ask("WXL_Settings_Save", { S("none") }) == "false" && Ask("WXL_Settings_Save", { fakelua::Boolean(true) }) == "false");
+        CHECK(Ask("WXL_Settings_IsAvailable") == "false" && Ask("WXL_Settings_IsAvailable", { S("none") }) == "false");
+        CHECK(Ask("WXL_Settings_Get", { S("ta"), S("flag") }) == "true" && g.conversions == 0);
+
+        // The limits: a key and a preset are cut to 63 characters, a text to 127.
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(70, 'k')), S(std::string(200, 'x')) }) == "true" &&
+              Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0" && Ask("WXL_Settings_Get", { S("ta"), S("textLength") }) == "127.0");
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(63, 'k')), S(std::string(127, 'x')) }) == "true" &&
+              Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0" && Ask("WXL_Settings_Get", { S("ta"), S("textLength") }) == "127.0");
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(30, 'k')), S("") }) == "true" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "30.0");
+        CHECK(Ask("WXL_Settings_Get", { S("ta"), S(std::string(90, 'k')) }) == "nil" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0");
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(30, 'k')), S("") }) == "true" &&
+              Ask("WXL_Settings_ApplyPreset", { S("ta"), S(std::string(90, 'p')) }) == "false" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0");
+        // A text a set hands out is not cut.
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S("label"), S(std::string(127, 'y')) }) == "true" &&
+              Ask("WXL_Settings_Get", { S("ta"), S("label") }) == "'" + std::string(127, 'y') + "'");
+        CHECK(Ask("WXL_Settings_Set", { S("ta"), S("label"), S("bold") }) == "true");
+
+        // The declared settings, through their set and through /wxl; a value changed is kept in the .ini.
+        const std::string ini = g_root + "\\Extensions\\scripted-a\\scripted-a.ini";
+        CHECK(Ask("WXL_Settings_GetAll", { S("scripted-a") }) == "{'Greeting'='hi','Times'=1.0,'Enabled'=true,}");
+        CHECK(ReadFile(ini).find("Greeting = hi") != std::string::npos);
+        CHECK(Ask("WXL_Settings_Set", { S("scripted-a"), S("Greeting"), S("bonjour") }) == "true" &&
+              Ask("WXL_Settings_Set", { S("scripted-a"), S("Enabled"), fakelua::Boolean(false) }) == "true" &&
+              Ask("WXL_Settings_Set", { S("scripted-a"), S("Times"), S("many") }) == "false" &&
+              Ask("WXL_Settings_Set", { S("scripted-a"), S("None"), fakelua::Number(1) }) == "false");
+        CHECK(ReadFile(ini).find("Greeting = bonjour") != std::string::npos && ReadFile(ini).find("Enabled = false") != std::string::npos);
+        CHECK(Ask("WXL_Settings_Get", { S("scripted-a"), S("Greeting") }) == "'bonjour'" && Ask("WXL_Settings_Get", { S("scripted-a"), S("Enabled") }) == "false");
+        CHECK(Ask("WXL_Settings_IsAvailable", { S("scripted-a") }) == "true" && Ask("WXL_Settings_Save", { S("scripted-a") }) == "false" &&
+              Ask("WXL_Settings_ApplyPreset", { S("scripted-a"), S("high") }) == "false");
+        CHECK(Ask("WXL_Command", { S("set scripted-a.Times 5") }) == "'scripted-a.Times = 5'" && ReadFile(ini).find("Times = 5") != std::string::npos &&
+              Ask("WXL_Settings_Get", { S("scripted-a"), S("Times") }) == "5.0");
+        CHECK(Ask("WXL_Command", { S("get scripted-a") }) == "'scripted-a.Greeting = bonjour','scripted-a.Times = 5','scripted-a.Enabled = false'");
+        const std::string listed = "'scripted-a: 3 setting(s); /wxl get scripted-a','scripted-b: 3 setting(s); /wxl get scripted-b'";
+        CHECK(Ask("WXL_Command", { S("get") }) == listed);
+        CHECK(Ask("WXL_Command") == Ask("WXL_Command", { S("") }) && Ask("WXL_Command", { table }) == Ask("WXL_Command") &&
+              Ask("WXL_Command").rfind("'/wxl get [", 0) == 0);
+
+        // A script error while an answer is pushed: the error goes to the script, the stack, the jump and the owner
+        // are as before, and the same call then answers whole. Every push of each answer in turn.
+        g.raise = &RaiseMemory;
+        struct Case
+        {
+            const char*        function;
+            std::vector<Value> args;
+            std::string        answer;
+        };
+        const Case cases[] = { { "WXL_Command", { S("get") }, listed },
+                               { "WXL_Command", { S("get scripted-a") }, Ask("WXL_Command", { S("get scripted-a") }) },
+                               { "WXL_Settings_Get", { S("ta"), S("label") }, "'bold'" },
+                               { "WXL_Settings_Get", { S("scripted-a"), S("Greeting") }, "'bonjour'" },
+                               { "WXL_Settings_GetAll", { S("ta") }, "{'flag'=true,'scale'=2.0,'label'='bold',}" },
+                               { "WXL_Settings_List", {}, Ask("WXL_Settings_List") } };
+        for (const Case& one : cases)
+        {
+            int raised = 0, wrong = 0;
+            for (long at = 1; at < 40; ++at)
+            {
+                g.failAt             = g.allocations + at;
+                const Outcome failed = Call(one.function, one.args);
+                const bool    spent  = g.allocations >= g.failAt;
+                g.failAt             = 0;
+                if (failed.raised != spent) ++wrong;
+                if (failed.raised && failed.error != "Test.lua:7: not enough memory") ++wrong;
+                if (!failed.raised && failed.Printed() != one.answer) ++wrong;
+                if (g_jump || !g.stack.empty() || g.base != 0 || SelfOf("scripted-a.dll") != 0) ++wrong;
+                if (Ask(one.function, one.args) != one.answer) ++wrong;
+                if (failed.raised) ++raised;
+                else break;
+            }
+            CHECK(wrong == 0 && raised >= 1);
+        }
+
+        // Sets that are not sets are refused; 32 at most, and one of a name already there is still replaced.
+        CHECK(Ask("TA_Bad") == "0.0" && Ask("TB_Fill") == "28.0" && Ask("TA_Fill") == "0.0" && Ask("TB_Fill") == "28.0");
+        const Outcome full = Call("WXL_Settings_List");
+        CHECK(full.results.size() == 1 && full.results[0].type == 5 && full.results[0].table->pairs.size() == 32);
+        // A set replaced by one of the same name: its place kept, the new callbacks, those it lacks answered false.
+        CHECK(Ask("TA_Replace") == "true" && Call("WXL_Settings_List").Printed().rfind("{1.0='scripted-a',2.0='ta',3.0='scripted-b',4.0='tb',5.0='fill-B-0',", 0) == 0);
+        CHECK(Ask("WXL_Settings_Get", { S("ta"), S("only") }) == "7.0" && Ask("WXL_Settings_Set", { S("ta"), S("flag"), fakelua::Boolean(true) }) == "false" &&
+              Ask("WXL_Settings_ApplyPreset", { S("ta"), S("high") }) == "false" && Ask("WXL_Settings_Save", { S("ta") }) == "false" &&
+              Ask("WXL_Settings_IsAvailable", { S("ta") }) == "true");
+
+        // A callback that faults: false, that extension alone disabled, its sets gone, nothing of it called again.
+        // The set made of its declared settings is the core's and stays, as its lines of /wxl do.
+        {
+            CHECK(Ask("WXL_Settings_Set", { S("tb"), S("crash"), fakelua::Boolean(true) }) == "false");
+            CHECK(Logged("extensions: 'scripted-b' is disabled: an access violation writing 0x00000000 at 0x") &&
+                  Logged(" in WXL_SettingsSet::Set; taken back:") && Logged(", 29 settings sets"));
+            CHECK(SelfOf("scripted-a.dll") == 0 && g.stack.empty() && !g_jump);
+            CHECK(Ask("WXL_Settings_List") == "{1.0='scripted-a',2.0='ta',3.0='scripted-b',}");
+            CHECK(Ask("WXL_Settings_Get", { S("tb"), S("flag") }) == "nil" && Ask("WXL_Settings_IsAvailable", { S("tb") }) == "false" &&
+                  Ask("WXL_Settings_Set", { S("tb"), S("flag"), fakelua::Boolean(true) }) == "false" && Ask("WXL_Settings_GetAll", { S("tb") }) == "nil" &&
+                  Ask("WXL_Settings_Save", { S("tb") }) == "false" && Ask("WXL_Settings_Get", { S("fill-B-3"), S("any") }) == "nil");
+            CHECK(Ask("TB_Fill") == "error Test.lua:7: TB_Fill: its extension is disabled" && Count("is disabled: ") == 1);
+            CHECK(Ask("WXL_Settings_Get", { S("scripted-b"), S("Times") }) == "1.0" &&
+                  Ask("WXL_Settings_Set", { S("scripted-b"), S("Times"), fakelua::Number(2) }) == "true" &&
+                  Ask("WXL_Command", { S("get scripted-b.Times") }).find("'scripted-b.Times = 2 (default 1") != std::string::npos && Ask("WXL_Command", { S("get") }) == listed);
+            // The room it held is free again.
+            CHECK(Ask("TA_Fill") == "29.0");
+        }
+        // A fault in the middle of GetAll: nil, and the rest of the set is not read.
+        CHECK(Ask("WXL_Settings_GetAll", { S("ta") }) == "nil" && Logged("'scripted-a' is disabled: an access violation") &&
+              Logged(" in WXL_SettingsSet::Get; taken back:") && Logged(", 30 settings sets"));
+        CHECK(Ask("WXL_Settings_List") == "{1.0='scripted-a',2.0='scripted-b',}" && Ask("WXL_Settings_Get", { S("ta"), S("only") }) == "nil");
+        CHECK(Ask("WXL_Settings_GetAll", { S("scripted-a") }) == "{'Greeting'='bonjour','Times'=5.0,'Enabled'=false,}");
+        CHECK(SelfOf("scripted-a.dll") == 0 && g.stack.empty() && !g_jump && g.conversions == 0);
+
+        g_stage(3);
+        CHECK(Logged("extensions: 2 unloaded") && !GetModuleHandleA("scripted-a.dll") && !GetModuleHandleA("scripted-b.dll"));
+        PoisonTables();
+        const Outcome late = Call("WXL_Settings_List");
+        CHECK(!late.raised && late.results.empty());
+        g_stop();
+        CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }
 
     // ---- an extension given by path ----
@@ -776,7 +960,7 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc < 6)
     {
-        std::printf("usage: wxl-client-stand-in <full|refused|missing|older|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
+        std::printf("usage: wxl-client-stand-in <full|refused|missing|older|settings|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -824,6 +1008,7 @@ int main(int argc, char** argv)
     else if (mode == "refused") Refused();
     else if (mode == "missing") MissingTable();
     else if (mode == "older") Older();
+    else if (mode == "settings") Settings();
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

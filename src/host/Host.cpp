@@ -105,6 +105,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishLua(), "wxl.lua", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishInterface(), "wxl.interface", "the \"interface\" or the \"lua\" table");
     Missing(wxl::host::PublishLuaValues(), "wxl.lua-values", "the \"lua\" table");
+    Missing(wxl::host::PublishSettingsFunctions(), "WXL_Settings_* and /wxl", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishNet(), "wxl.net", "the \"net\" table");
     Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");
 
