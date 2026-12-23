@@ -70,6 +70,16 @@ target_link_libraries(wxl-hook-freeze-test PRIVATE wxl_common WarcraftXL::sdk mi
 target_compile_definitions(wxl-hook-freeze-test PRIVATE ${WXL_DEFS})
 add_test(NAME hook-freeze COMMAND wxl-hook-freeze-test)
 
+# --- a pass that patches after the load is told in the log, one at load is not ------------------
+add_executable(wxl-hook-late-test
+    HookLateTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/engine/hook/Hook.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
+target_include_directories(wxl-hook-late-test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/deps/minhook/include")
+target_link_libraries(wxl-hook-late-test PRIVATE wxl_common WarcraftXL::sdk minhook)
+target_compile_definitions(wxl-hook-late-test PRIVATE ${WXL_DEFS})
+add_test(NAME hook-late COMMAND wxl-hook-late-test)
+
 # --- a detour's original from its attach on, before the jump is written --------------------------
 add_executable(wxl-hook-link-test
     HookLinkTest.cpp

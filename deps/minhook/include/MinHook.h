@@ -99,6 +99,19 @@ typedef enum MH_THREAD_FREEZE_METHOD
 }
 MH_THREAD_FREEZE_METHOD;
 
+// What the last freeze of the threads cost (MH_GetFreezeStats). The times are
+// in QueryPerformanceCounter ticks.
+typedef struct _MH_FREEZE_STATS
+{
+    ULONG    serial;            // Freezes since the start: one more for each.
+    UINT     threads;           // Threads suspended.
+    DWORD    slowestThreadId;   // The thread that took the longest to suspend
+                                // and to read (0: none was suspended).
+    LONGLONG slowestTicks;      // And how long it took.
+    LONGLONG freezeTicks;       // Suspending and reading them all.
+}
+MH_FREEZE_STATS;
+
 // Can be passed as a parameter to MH_EnableHook, MH_DisableHook,
 // MH_QueueEnableHook or MH_QueueDisableHook.
 #define MH_ALL_HOOKS NULL
@@ -112,6 +125,11 @@ extern "C" {
     // when the system lacks what MH_FREEZE_METHOD_FAST_UNDOCUMENTED needs: the
     // method is then left as it was.
     MH_STATUS WINAPI MH_SetThreadFreezeMethod(MH_THREAD_FREEZE_METHOD method);
+
+    // Copies what the last freeze cost: the one of the caller's last enable or
+    // disable when no other thread made one since. The serial tells whether a
+    // call froze the threads at all (an enable with nothing to patch does not).
+    VOID WINAPI MH_GetFreezeStats(MH_FREEZE_STATS *pStats);
 
     // Initialize the MinHook library. You must call this function EXACTLY ONCE
     // at the beginning of your program.

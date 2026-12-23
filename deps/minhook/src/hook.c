@@ -111,6 +111,11 @@ static HANDLE g_hHeap = NULL;
 static NT_GET_NEXT_THREAD g_pNtGetNextThread = NULL;
 static GET_THREAD_ID      g_pGetThreadId     = NULL;
 
+// What the last freeze cost (MH_GetFreezeStats). Written while threads are
+// suspended, under the spin lock: plain stores and QueryPerformanceCounter, no
+// lock a suspended thread may hold and no allocation.
+static MH_FREEZE_STATS g_freezeStats;
+
 // Hook entries.
 static struct
 {
@@ -279,6 +284,28 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 }
 
 //-------------------------------------------------------------------------
+static LONGLONG FreezeTicks(VOID)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+//-------------------------------------------------------------------------
+// One thread suspended and read, from `start` to now.
+static VOID NoteFrozenThread(DWORD threadId, LONGLONG start)
+{
+    LONGLONG ticks = FreezeTicks() - start;
+
+    ++g_freezeStats.threads;
+    if (g_freezeStats.slowestThreadId == 0 || ticks > g_freezeStats.slowestTicks)
+    {
+        g_freezeStats.slowestThreadId = threadId;
+        g_freezeStats.slowestTicks    = ticks;
+    }
+}
+
+//-------------------------------------------------------------------------
 static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 {
     BOOL succeeded = FALSE;
@@ -359,9 +386,10 @@ static BOOL FreezeProcessThreads(PFROZEN_THREADS pThreads, UINT pos, UINT action
 
     for (;;)
     {
-        HANDLE hNext  = NULL;
-        DWORD  threadId;
-        LONG   status = g_pNtGetNextThread(hProcess, hThread, THREAD_ACCESS, 0, 0, &hNext);
+        HANDLE   hNext  = NULL;
+        DWORD    threadId;
+        LONGLONG start;
+        LONG     status = g_pNtGetNextThread(hProcess, hThread, THREAD_ACCESS, 0, 0, &hNext);
 
         if (hThread != NULL && !kept)
             CloseHandle(hThread);
@@ -400,10 +428,12 @@ static BOOL FreezeProcessThreads(PFROZEN_THREADS pThreads, UINT pos, UINT action
         }
 
         // A thread that is exiting refuses: it runs no more code of a target.
+        start = FreezeTicks();
         if (SuspendThread(hThread) == 0xFFFFFFFF)
             continue;
 
         ProcessThreadIPs(hThread, pos, action);
+        NoteFrozenThread(threadId, start);
         pThreads->pHandles[pThreads->size++] = hThread;
         kept = TRUE;
     }
@@ -426,6 +456,11 @@ static BOOL FreezeProcessThreads(PFROZEN_THREADS pThreads, UINT pos, UINT action
     pThreads->capacity = 0;
     pThreads->size     = 0;
 
+    // Done again the original way: its threads are counted from none.
+    g_freezeStats.threads         = 0;
+    g_freezeStats.slowestThreadId = 0;
+    g_freezeStats.slowestTicks    = 0;
+
     return FALSE;
 }
 
@@ -433,15 +468,23 @@ static BOOL FreezeProcessThreads(PFROZEN_THREADS pThreads, UINT pos, UINT action
 static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
 {
     MH_STATUS status = MH_OK;
+    LONGLONG  start  = FreezeTicks();
 
     pThreads->pItems   = NULL;
     pThreads->pHandles = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
 
+    ++g_freezeStats.serial;
+    g_freezeStats.threads         = 0;
+    g_freezeStats.slowestThreadId = 0;
+    g_freezeStats.slowestTicks    = 0;
+    g_freezeStats.freezeTicks     = 0;
+
     if (g_pNtGetNextThread != NULL && g_pGetThreadId != NULL
         && FreezeProcessThreads(pThreads, pos, action))
     {
+        g_freezeStats.freezeTicks = FreezeTicks() - start;
         return MH_OK;
     }
 
@@ -458,11 +501,13 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
             BOOL suspended = FALSE;
             if (hThread != NULL)
             {
-                DWORD result = SuspendThread(hThread);
+                LONGLONG threadStart = FreezeTicks();
+                DWORD    result      = SuspendThread(hThread);
                 if (result != 0xFFFFFFFF)
                 {
                     suspended = TRUE;
                     ProcessThreadIPs(hThread, pos, action);
+                    NoteFrozenThread(pThreads->pItems[i], threadStart);
                 }
                 CloseHandle(hThread);
             }
@@ -475,6 +520,7 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
         }
     }
 
+    g_freezeStats.freezeTicks = FreezeTicks() - start;
     return status;
 }
 
@@ -628,6 +674,17 @@ static VOID LeaveSpinLock(VOID)
     // generates a full memory barrier itself.
 
     InterlockedExchange(&g_isLocked, FALSE);
+}
+
+//-------------------------------------------------------------------------
+VOID WINAPI MH_GetFreezeStats(MH_FREEZE_STATS *pStats)
+{
+    if (pStats == NULL)
+        return;
+
+    EnterSpinLock();
+    *pStats = g_freezeStats;
+    LeaveSpinLock();
 }
 
 //-------------------------------------------------------------------------
