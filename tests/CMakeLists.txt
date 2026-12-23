@@ -248,9 +248,5 @@ target_compile_definitions(wxl-seams-test PRIVATE ${WXL_DEFS})
 # Loaded at the client's image base, unrelocated: its data then covers the client globals the seams read and the
 # addresses of the client functions a check stands in for (seams/Harness.hpp), which nothing else of the process
 # can take.
-if(MSVC)
-    target_link_options(wxl-seams-test PRIVATE /BASE:0x400000 /FIXED /DYNAMICBASE:NO)
-else()
-    target_link_options(wxl-seams-test PRIVATE -Wl,--image-base,0x400000 -Wl,--disable-dynamicbase)
-endif()
+target_link_options(wxl-seams-test PRIVATE -Wl,--image-base,0x400000 -Wl,--disable-dynamicbase)
 add_test(NAME seams COMMAND wxl-seams-test)

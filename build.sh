@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds WarcraftXL.dll and wxl-patcher.exe from Linux (32-bit Windows binaries); ./build.sh --help.
+# Builds WarcraftXL.dll and wxl-patcher.exe (32-bit Windows binaries) with clang for mingw-w64, from Linux or from Git
+# for Windows bash; ./build.sh --help.
 set -euo pipefail
 
 usage() {
@@ -9,15 +10,23 @@ usage() {
 
   --client     client folder the DLL and the patcher are copied into after each build (kept in the cache)
   --sdk        wxl-sdk working copy; default ../wxl-sdk or ../sdk when present, else the installed package
-  --test       runs ctest; the tests are Windows programs, run under wine
-  --autopatch  runs wxl-patcher.exe on the client's Wow.exe through wine
+  --test       runs ctest; the tests are Windows programs, run under wine from Linux and directly on Windows
+  --autopatch  runs wxl-patcher.exe on the client's Wow.exe (through wine from Linux)
 
-Toolchain: $CMAKE_TOOLCHAIN_FILE when set (e.g. clang-cl with the MSVC CRT and SDK), otherwise the SDK's
-cmake/toolchain/mingw-i686.cmake (clang mingw-w64), from the working copy or the installed package.
+Toolchain: $CMAKE_TOOLCHAIN_FILE when set, otherwise the SDK's cmake/toolchain/mingw-i686.cmake (clang mingw-w64),
+from the working copy or the installed package. $LLVM_MINGW_ROOT, when set, names the llvm-mingw folder whose bin is
+put first on PATH. On Windows, llvm-mingw and Ninja are also taken from %LOCALAPPDATA%\Programs\llvm-mingw and
+%LOCALAPPDATA%\Programs\ninja when they are not named or on PATH.
 TEXT
 }
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Git for Windows bash: cmake.exe and the compiler read D:/..., not /d/..., and path lists are split on ';'.
+windows=0
+list_separator=':'
+case "$(uname -s)" in MINGW*|MSYS*) windows=1; list_separator=';' ;; esac
+native() { if [[ $windows -eq 1 ]]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+
+root="$(native "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
 build_dir="$root/build/x86"
 config="Release"
 client=""
@@ -29,8 +38,8 @@ reconfigure=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --client)    client="$(cd "$2" && pwd)"; reconfigure=1; shift 2 ;;
-        --sdk)       sdk="$(cd "$2" && pwd)"; reconfigure=1; shift 2 ;;
+        --client)    client="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
+        --sdk)       sdk="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
         --config)    config="$2"; shift 2 ;;
         --clean)     clean=1; shift ;;
         --test)      test=1; shift ;;
@@ -40,10 +49,25 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ $windows -eq 1 && -n "${LOCALAPPDATA:-}" ]]; then
+    programs="$(cygpath -u "$LOCALAPPDATA")/Programs"
+    if [[ -z "${LLVM_MINGW_ROOT:-}" && -d "$programs/llvm-mingw/bin" ]]; then
+        LLVM_MINGW_ROOT="$programs/llvm-mingw"
+    fi
+    if ! command -v ninja >/dev/null 2>&1 && [[ -x "$programs/ninja/ninja.exe" ]]; then
+        PATH="$programs/ninja:$PATH"
+    fi
+fi
+if [[ -n "${LLVM_MINGW_ROOT:-}" ]]; then
+    [[ -d "$LLVM_MINGW_ROOT/bin" ]] || { echo "LLVM_MINGW_ROOT '$LLVM_MINGW_ROOT' has no bin folder." >&2; exit 1; }
+    [[ $windows -eq 1 ]] && LLVM_MINGW_ROOT="$(cygpath -u "$LLVM_MINGW_ROOT")"
+    PATH="$LLVM_MINGW_ROOT/bin:$PATH"
+fi
+
 if [[ -z "$sdk" ]]; then
     for name in wxl-sdk sdk; do
         if [[ -f "$root/../$name/CMakeLists.txt" ]]; then
-            sdk="$(cd "$root/../$name" && pwd)"
+            sdk="$(native "$(cd "$root/../$name" && pwd)")"
             break
         fi
     done
@@ -52,8 +76,9 @@ toolchain="${CMAKE_TOOLCHAIN_FILE:-}"
 if [[ -z "$toolchain" ]]; then
     candidates=()
     [[ -n "$sdk" ]] && candidates+=("$sdk/cmake/toolchain/mingw-i686.cmake")
-    IFS=':' read -ra prefixes <<< "${CMAKE_PREFIX_PATH:-}"
-    for prefix in "${prefixes[@]}" /usr/local /usr; do
+    IFS="$list_separator" read -ra prefixes <<< "${CMAKE_PREFIX_PATH:-}"
+    [[ $windows -eq 0 ]] && prefixes+=(/usr/local /usr)
+    for prefix in "${prefixes[@]}"; do
         [[ -n "$prefix" ]] && candidates+=("$prefix/lib/cmake/WarcraftXL/toolchain/mingw-i686.cmake")
     done
     for candidate in "${candidates[@]}"; do
@@ -85,6 +110,10 @@ fi
 if [[ $autopatch -eq 1 ]]; then
     client="$(sed -n 's/^CLIENT_PATH:PATH=//p' "$build_dir/CMakeCache.txt" | head -1)"
     [[ -f "$client/Wow.exe" ]] || { echo "No Wow.exe in the client folder '$client' (--client)." >&2; exit 1; }
+    if [[ $windows -eq 1 ]]; then
+        "$build_dir/wxl-patcher.exe" "$client/Wow.exe"
+        exit
+    fi
     command -v wine >/dev/null || { echo "wine runs wxl-patcher.exe from Linux; it is not installed." >&2; exit 1; }
     wine "$build_dir/wxl-patcher.exe" "$client/Wow.exe"
 fi

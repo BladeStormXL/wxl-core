@@ -4,6 +4,7 @@
 #include "tests/seams/Harness.hpp"
 
 #include "client/CGObject_C/LifetimeThunks.hpp"
+#include "wxl/Common.hpp"
 #include "wxl/abi/Common.h"
 
 namespace harness
@@ -52,27 +53,19 @@ namespace harness
         /// Calls a thunk with ESI, EAX and ECX loaded, EBX and EDI as sentinels, and records them after.
         __declspec(noinline) void CallThunk(void (*thunk)(), uint32_t esiValue, uint32_t eaxValue, uint32_t ecxValue)
         {
-            __asm
-            {
-                push ebx
-                push esi
-                push edi
-                mov edx, thunk
-                mov esi, esiValue
-                mov eax, eaxValue
-                mov ecx, ecxValue
-                mov ebx, 0x5EB05EB0
-                mov edi, 0x5ED05ED0
-                call edx
-                mov g_afterEax, eax
-                mov g_afterEcx, ecx
-                mov g_afterEbx, ebx
-                mov g_afterEsi, esi
-                mov g_afterEdi, edi
-                pop edi
-                pop esi
-                pop ebx
-            }
+            // Every register is an operand, in and out; the call's other losses are declared: clang takes them from
+            // the block's operands and this list alone.
+            uint32_t ebxValue = 0x5EB05EB0, ediValue = 0x5ED05ED0;
+            __asm__ volatile(
+                "calll *%%edx"
+                : "+a"(eaxValue), "+c"(ecxValue), "+d"(thunk), "+b"(ebxValue), "+S"(esiValue), "+D"(ediValue)
+                :
+                : WXL_ASM_CALL_LOSES);
+            g_afterEax = eaxValue;
+            g_afterEcx = ecxValue;
+            g_afterEbx = ebxValue;
+            g_afterEsi = esiValue;
+            g_afterEdi = ediValue;
         }
 
         uint32_t Bits(const void* p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }

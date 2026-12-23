@@ -3,14 +3,18 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(WarcraftXL LANGUAGES CXX C) # C: MinHook
+if(MINGW)
+    enable_language(RC) # the programs' manifest
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(WxlDefaults)
 include(WxlDeploy)
+include(WxlManifest)
 
 # The client is a 32-bit process: a 64-bit configure builds nothing.
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(WARNING "x64 configure builds nothing here; configure -A Win32.")
+    message(WARNING "x64 configure builds nothing here; configure with an x86 toolchain file (build.sh).")
     return()
 endif()
 
