@@ -16,6 +16,7 @@
 #include "runtime/extensions/Services.hpp"
 #include "runtime/net/Messages.hpp"
 #include "runtime/objects/Objects.hpp"
+#include "runtime/script/Interface.hpp"
 #include "runtime/settings/SettingsService.hpp"
 #include "runtime/settings/SettingsSets.hpp"
 #include "runtime/ui/ProgressService.hpp"
@@ -69,8 +70,12 @@ namespace wxl::runtime::extensions
         /// The client's global initialisation starts: Storm is up and the working folder is the game's
         /// (CommonMain, SetPaths), and no archive is open yet (LoadCDKey opens the first one further in).
         /// The startup stage loads, and what it attaches to this function runs in this same call.
+        /// CommonMain (0x00406C70) calls it on the thread it then runs the message loop on (EventDoMessageLoop
+        /// 0x0047D060, IEvtSchedulerProcess 0x0047F2D0): the client's main thread, named before the first extension
+        /// loads. The DLL's own start is no such moment for certain: it runs on the thread that maps the DLL.
         bool __cdecl InitializeGlobalDetour()
         {
+            iface::MainThread();
             LoadStartup();
             return g_origInitializeGlobal();
         }

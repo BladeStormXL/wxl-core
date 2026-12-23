@@ -15,6 +15,7 @@
 #include "common/Log.hpp"
 #include "engine/events/Event.hpp"
 #include "runtime/extensions/Extensions.hpp"
+#include "runtime/script/Interface.hpp"
 #include "wxl/abi/Common.h"
 
 #include <windows.h>
@@ -98,6 +99,8 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     WLOG_INFO("wxl-core starting as the extension host of a 64-bit client (build %s %s)", __DATE__, __TIME__);
 
     client::Bind(api);
+    // The client calls this on its main thread: the services refuse another one from the first extension on.
+    wxl::runtime::iface::MainThread();
     ext::Install();
     Missing(wxl::host::PublishLua(), "wxl.lua", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishInterface(), "wxl.interface", "the \"interface\" or the \"lua\" table");

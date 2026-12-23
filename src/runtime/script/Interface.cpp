@@ -57,14 +57,15 @@ namespace wxl::runtime::iface
         std::deque<Handler>      g_handlers;
         std::vector<const char*> g_table; ///< the copy Extend hands out
         const Host*              g_host   = nullptr;
-        DWORD                    g_thread = 0; ///< the client's main thread, known from the first seam call on
+        DWORD                    g_thread = 0; ///< the client's main thread: the host names it, else the first seam call
 
         /// The client compares event names without case.
         bool SameName(const char* a, const char* b) { return _stricmp(a, b) == 0; }
 
         void SeenOnMainThread() { g_thread = GetCurrentThreadId(); }
 
-        /// Whether the call may go on: before the first seam call no interface exists and any thread may declare.
+        /// Whether the call may go on. While the main thread is not known any thread passes: a host names it before
+        /// it loads an extension (MainThread), and one that does not is known from its first seam call on.
         bool OnMainThread(const char* what)
         {
             if (!g_thread || GetCurrentThreadId() == g_thread) return true;
@@ -310,6 +311,8 @@ namespace wxl::runtime::iface
             g_host->Execute(name.c_str(), source.c_str());
         }
     }
+
+    void MainThread() { SeenOnMainThread(); }
 
     bool IsMainThread() { return !g_thread || GetCurrentThreadId() == g_thread; }
 
