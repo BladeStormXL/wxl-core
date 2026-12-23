@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ExtensionHost.dll: the core for a 64-bit client that loads it by itself and gives it its tables. The client calls
-// ext_host_start once, early in its start, then tells its stages and each frame; the extensions of Extensions\ load
-// at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says it is closing.
+// The 64-bit WarcraftXL.dll: the core for a 64-bit client that loads it by itself and gives it its tables. The
+// client calls ext_host_start once, early in its start, then tells its stages and each frame; the extensions of
+// Extensions\ load at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says it is closing.
 //
 // The host opens one table of the client's world of entities, its own, for OnWorldEnter and OnWorldLeave
 // (WorldBridge.cpp), and none for an extension. It gives the client no call guard (set_call): the one callback of that

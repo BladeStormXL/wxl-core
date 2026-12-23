@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// wxl-client-stand-in <mode> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
+// wxl-client-stand-in <mode> <WarcraftXL.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
 // client. It loads the real DLL, gives it the table of ext_host_start and the four tables behind `get`, and tells it
 // stages, frames, interface loads, messages and the events of its world. Its script state is the stand-in of FakeLua.hpp with a protected call
 // whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension.
@@ -976,9 +976,9 @@ namespace
         CHECK(g_setCalls == 0 && g_opened == 0 && !g_stage && !g_frame && !g_log);
         CHECK(!GetModuleHandleA("scripted-a.dll") && GetFileAttributesA("Logs\\wxl-core.log") == INVALID_FILE_ATTRIBUTES);
         g_stop(); // a stop that no start came before
-        CHECK(FreeLibrary(g_dll) && !GetModuleHandleA("ExtensionHost.dll"));
+        CHECK(FreeLibrary(g_dll) && !GetModuleHandleA("WarcraftXL.dll"));
         // A longer table of the same abi is taken.
-        g_dll   = LoadLibraryA("ExtensionHost.dll");
+        g_dll   = LoadLibraryA("WarcraftXL.dll");
         g_start = reinterpret_cast<int32_t (*)(const ext_host_api*)>(GetProcAddress(g_dll, "ext_host_start"));
         g_stop  = reinterpret_cast<void (*)(void)>(GetProcAddress(g_dll, "ext_host_stop"));
         struct Longer
@@ -1276,7 +1276,7 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc < 6)
     {
-        std::printf("usage: wxl-client-stand-in <full|world|world-closing|world-stop|world-left|refused|missing|older|settings|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
+        std::printf("usage: wxl-client-stand-in <full|world|world-closing|world-stop|world-left|refused|missing|older|settings|given> <WarcraftXL.dll> <built> <current> <scratch> [extension.dll]\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -1308,10 +1308,10 @@ int main(int argc, char** argv)
             break;
         }
     }
-    CHECK(CopyFileA(dll.c_str(), "ExtensionHost.dll", FALSE));
+    CHECK(CopyFileA(dll.c_str(), "WarcraftXL.dll", FALSE));
     g.tainted = &g_taint;
 
-    g_dll   = LoadLibraryA("ExtensionHost.dll");
+    g_dll   = LoadLibraryA("WarcraftXL.dll");
     g_start = g_dll ? reinterpret_cast<int32_t (*)(const ext_host_api*)>(GetProcAddress(g_dll, "ext_host_start")) : nullptr;
     g_stop  = g_dll ? reinterpret_cast<void (*)(void)>(GetProcAddress(g_dll, "ext_host_stop")) : nullptr;
     if (!g_start || !g_stop)

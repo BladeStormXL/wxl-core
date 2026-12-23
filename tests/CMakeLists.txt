@@ -110,8 +110,8 @@ if(NOT WXL_ARCH STREQUAL "x86")
              COMMAND wxl-host-test "${host_built}" "${CMAKE_CURRENT_BINARY_DIR}/built/current"
                      "${CMAKE_CURRENT_BINARY_DIR}/scratch-host")
 
-    # --- ExtensionHost.dll itself, loaded by a stand-in for the client: its tables, a script state whose errors are
-    # jumps, and the stages, frames and messages a client tells. One process for each start.
+    # --- the 64-bit WarcraftXL.dll itself, loaded by a stand-in for the client: its tables, a script state
+    # whose errors are jumps, and the stages, frames and messages a client tells. One process for each start.
     if(WXL_ARCH STREQUAL "x64")
         set(client_built "${CMAKE_CURRENT_BINARY_DIR}/built-client")
         wxl_add_extension(wxl-test-scripted
@@ -121,11 +121,11 @@ if(NOT WXL_ARCH STREQUAL "x86")
         target_include_directories(wxl-client-stand-in PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
-        add_dependencies(wxl-client-stand-in ExtensionHost wxl-test-scripted wxl-test-current)
+        add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         foreach(mode full world world-closing world-stop world-left refused missing older settings given)
             add_test(NAME extension-host-${mode}
-                     COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:ExtensionHost>" "${client_built}"
+                     COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"
                              "${CMAKE_CURRENT_BINARY_DIR}/built/current" "${CMAKE_CURRENT_BINARY_DIR}/scratch-client-${mode}"
                              "${WXL_TEST_EXTENSION}")
             set_tests_properties(extension-host-${mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
