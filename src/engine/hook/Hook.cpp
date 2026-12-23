@@ -8,6 +8,7 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -132,6 +133,18 @@ namespace wxl::hook
 
         Cost g_cost;
 
+        constexpr uint32_t    kLoadParts     = uint32_t(LoadPart::Extensions) | uint32_t(LoadPart::Features);
+        constexpr uint32_t    kLateLinesEach = 32; ///< late passes told one by one, then one each time their count doubles
+        std::atomic<uint32_t> g_loadDone{ 0 };
+        LatePass              g_latePass;
+
+        double TicksToMs(int64_t ticks)
+        {
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            return double(ticks) * 1000.0 / double(frequency.QuadPart);
+        }
+
         int64_t Ticks()
         {
             LARGE_INTEGER now{};
@@ -246,11 +259,38 @@ namespace wxl::hook
             if (!chain.links.empty() && chain.patched && !chain.enabled) ++patchedNow;
 
         // MinHook freezes the threads only when a hook is not enabled yet: one made since the last pass.
+        MH_FREEZE_STATS frozenBefore{}, frozen{};
+        MH_GetFreezeStats(&frozenBefore);
         MH_STATUS status = MH_EnableHook(MH_ALL_HOOKS);
+        // From here the other threads run again: the log's lock is free and memory may be asked for.
+        const double passMs = MsSince(start);
+        MH_GetFreezeStats(&frozen);
         ++g_cost.passes;
         g_cost.patched += patchedNow;
         g_cost.freezes += patchedNow ? 1 : 0;
-        g_cost.ms += MsSince(start);
+        g_cost.ms += passMs;
+        if (patchedNow && g_loadDone.load(std::memory_order_acquire) == kLoadParts)
+        {
+            // The freeze's own figures are MinHook's, taken while the threads stood still without a lock or an
+            // allocation; they are this pass's when it froze the threads (the serial moved).
+            const bool froze = frozen.serial != frozenBefore.serial;
+            LatePass   pass;
+            pass.number        = g_latePass.number + 1;
+            pass.owner         = runtime::owners::Name(runtime::owners::Current());
+            pass.addresses     = patchedNow;
+            pass.threads       = froze ? frozen.threads : 0;
+            pass.slowestThread = froze ? frozen.slowestThreadId : 0;
+            pass.slowestMs     = froze ? TicksToMs(frozen.slowestTicks) : 0;
+            pass.freezeMs      = froze ? TicksToMs(frozen.freezeTicks) : 0;
+            pass.ms            = passMs;
+            pass.told          = pass.number <= kLateLinesEach || (pass.number & (pass.number - 1)) == 0;
+            g_latePass         = pass;
+            if (pass.told)
+                WLOG_INFO("hook: late enable pass #%u asked by '%s': %u address(es) patched with %u thread(s) frozen, "
+                          "%.2f ms in all, %.2f ms freezing them, the slowest (thread %u) %.2f ms",
+                          pass.number, pass.owner, pass.addresses, pass.threads, pass.ms, pass.freezeMs,
+                          pass.slowestThread, pass.slowestMs);
+        }
         if (patchedNow)
             WLOG_DEBUG("hook: %u address(es) patched and enabled in %.2f ms", patchedNow, MsSince(start));
         if (status != MH_OK)
@@ -264,4 +304,8 @@ namespace wxl::hook
     }
 
     Cost Costs() { return g_cost; }
+
+    void LoadDone(LoadPart part) { g_loadDone.fetch_or(uint32_t(part), std::memory_order_acq_rel); }
+
+    LatePass LastLatePass() { return g_latePass; }
 }

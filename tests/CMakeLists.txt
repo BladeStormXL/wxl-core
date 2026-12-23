@@ -70,6 +70,16 @@ target_link_libraries(wxl-hook-freeze-test PRIVATE wxl_common WarcraftXL::sdk mi
 target_compile_definitions(wxl-hook-freeze-test PRIVATE ${WXL_DEFS})
 add_test(NAME hook-freeze COMMAND wxl-hook-freeze-test)
 
+# --- a pass that patches after the load is told in the log, one at load is not ------------------
+add_executable(wxl-hook-late-test
+    HookLateTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/engine/hook/Hook.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
+target_include_directories(wxl-hook-late-test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/deps/minhook/include")
+target_link_libraries(wxl-hook-late-test PRIVATE wxl_common WarcraftXL::sdk minhook)
+target_compile_definitions(wxl-hook-late-test PRIVATE ${WXL_DEFS})
+add_test(NAME hook-late COMMAND wxl-hook-late-test)
+
 # --- a detour's original from its attach on, before the jump is written --------------------------
 add_executable(wxl-hook-link-test
     HookLinkTest.cpp
@@ -120,6 +130,8 @@ target_compile_definitions(wxl-bus-test PRIVATE ${WXL_DEFS})
 add_test(NAME bus COMMAND wxl-bus-test)
 
 # --- patches: checked, refused across owners, given back on disable -------------------------------
+# The file is not named after the target: Windows asks for elevation before it runs a 32-bit program without a manifest
+# whose file name holds "patch" (as "setup", "install" or "update"), and ctest then reports the test as not run.
 add_executable(wxl-patch-test
     PatchTest.cpp
     "${PROJECT_SOURCE_DIR}/src/engine/patch/Patch.cpp"
@@ -127,6 +139,7 @@ add_executable(wxl-patch-test
 target_include_directories(wxl-patch-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(wxl-patch-test PRIVATE wxl_common WarcraftXL::sdk)
 target_compile_definitions(wxl-patch-test PRIVATE ${WXL_DEFS})
+set_target_properties(wxl-patch-test PROPERTIES OUTPUT_NAME wxl-code-bytes-test)
 add_test(NAME patch COMMAND wxl-patch-test)
 
 # --- device hooks: put back after the runtime writes the device's vtable back (BeginStateBlock); real device -----
@@ -176,6 +189,7 @@ add_test(NAME folder-index COMMAND wxl-folder-index-test)
 add_executable(wxl-patch-archive-limit-test PatchArchiveLimitTest.cpp)
 target_include_directories(wxl-patch-archive-limit-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_compile_definitions(wxl-patch-archive-limit-test PRIVATE ${WXL_DEFS})
+set_target_properties(wxl-patch-archive-limit-test PROPERTIES OUTPUT_NAME wxl-archive-limit-test)  # see wxl-patch-test
 add_test(NAME patch-archive-limit COMMAND wxl-patch-archive-limit-test)
 
 # --- bench: dispatch through the bus, hook chains, interceptors, signals, the settings walk; no allocation ---

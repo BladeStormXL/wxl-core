@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// wxl-patch-test.exe: expected bytes checked, another owner's range refused, all given back newest first.
+// wxl-code-bytes-test.exe (target wxl-patch-test, test "patch"): expected bytes checked, another owner's range
+// refused, all given back newest first.
 
 #include "engine/patch/Patch.hpp"
 #include "runtime/Owners.hpp"

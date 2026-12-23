@@ -28,6 +28,7 @@ namespace
 
         wxl::hook::InstallRegisteredFeatures(wxl::hook::Phase::Normal);
         wxl::hook::EnableAll();
+        wxl::hook::LoadDone(wxl::hook::LoadPart::Features);
         WLOG_INFO("wxl-core ready");
         return 0;
     }

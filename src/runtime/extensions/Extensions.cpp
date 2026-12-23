@@ -188,6 +188,8 @@ namespace wxl::runtime::extensions
                   hooks.attached, hooks.patched, hooks.freezes, hooks.passes, hooks.ms);
         const events::ExtensionsLoadedArgs args{ uint32_t(g_loaded) };
         events::Emit<events::Event::OnExtensionsLoaded>(args);
+        // What is attached from here on is attached in the middle of the session (hook::LatePass).
+        hook::LoadDone(hook::LoadPart::Extensions);
     }
 
     bool InstallLoader()

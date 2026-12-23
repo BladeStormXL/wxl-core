@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// wxl-patch-archive-limit-test.exe: the most patches the client's archive handle table holds, exactly (one more
-// overflows it), the alternate locales, and the list cut to them in the client's order.
+// wxl-archive-limit-test.exe (target wxl-patch-archive-limit-test, test "patch-archive-limit"): the most patches the
+// client's archive handle table holds, exactly (one more overflows it), the alternate locales, and the list cut to them
+// in the client's order.
 
 #include "runtime/archives/PatchArchiveLimit.hpp"
 
