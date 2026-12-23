@@ -42,6 +42,8 @@ namespace wxl::runtime::luavalues
         constexpr int kSlotsPerTable = 3;
         /// The largest size hint given for a new table; a larger table grows as it is filled.
         constexpr uint32_t kMaxHint = 1u << 20;
+        /// The depth a key is read at: a table that is a key is given without its pairs.
+        constexpr uint32_t kNeverOpened = UINT32_MAX;
 
         const Host*               g_host = nullptr;
         std::vector<WXL_LuaValue> g_list;  ///< what ReadValue hands out, until the next call
@@ -70,7 +72,7 @@ namespace wxl::runtime::luavalues
 
         bool ReadTable(Reading& r, int table, size_t slot, uint32_t depth);
 
-        /// Appends the value at `index` (absolute); a table lies at `depth`.
+        /// Appends the value at `index` (absolute); a table lies at `depth`, and is cut past the deepest one asked for.
         bool Read(Reading& r, int index, uint32_t depth)
         {
             if (r.maxValues && g_list.size() >= r.maxValues)
@@ -152,7 +154,7 @@ namespace wxl::runtime::luavalues
                         continue;
                     }
                 }
-                if (!Read(r, key, depth + 1) || !Read(r, value, depth + 1)) return false;
+                if (!Read(r, key, kNeverOpened) || !Read(r, value, depth + 1)) return false;
                 g_host->setTop(r.state, -2);
                 ++pairs;
             }
@@ -210,7 +212,7 @@ namespace wxl::runtime::luavalues
                 case kString: return v.bytes || !v.size;
                 case kTable:
                 {
-                    if (depth > WXL_LUA_VALUES_MAX_DEPTH) return false;
+                    if (key || v.cut || depth > WXL_LUA_VALUES_MAX_DEPTH) return false;
                     uint32_t inOrder = 0;
                     for (uint32_t i = 0; i < v.pairs; ++i)
                     {

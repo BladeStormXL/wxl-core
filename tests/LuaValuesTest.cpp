@@ -120,6 +120,12 @@ namespace
         v.pairs = pairs;
         return v;
     }
+    WXL_LuaValue Cut()
+    {
+        WXL_LuaValue v = T(0);
+        v.cut          = 1;
+        return v;
+    }
     WXL_LuaValue Nil() { return WXL_LuaValue{}; }
     WXL_LuaValue Kind(int32_t type)
     {
@@ -221,6 +227,14 @@ int main()
     CHECK(fl::g.stack.size() == 1 && fl::g.conversions == 0 && fl::g.badKeys == 0);
     loop.table->pairs.clear();
 
+    // A table that is a key is given without its pairs, whatever the depth asked for.
+    fl::Value keyTable = fl::NewTable();
+    fl::Set(keyTable, fl::Number(1), fl::Number(2));
+    fl::Value byTable = fl::NewTable();
+    fl::Set(byTable, keyTable, fl::Number(3));
+    fl::g.stack = { byTable };
+    CHECK(api->ReadValue(L, 1, 0, 0, &out, &n) == WXL_OK && Line(out, n) == "t1 t! 30 ");
+
     // --- pushing: a list checked whole before the state is touched --------------------------------
     fl::g.stack = { fl::Number(99) };
     g_protects  = 0;
@@ -236,8 +250,10 @@ int main()
             { T(1), N(1), Kind(7) },             // deep in the list
             { T(2), N(1), N(1) },                // fewer pairs than said
             { S(nullptr, 3) },                   // bytes missing
+            { T(1), T(0), N(1) },                // a table as a key
+            { T(1), N(1), Cut() },               // a table a read cut
         };
-        const uint32_t counts[] = { 1, 1, 1, 2, 3, 3, 3, 3, 1 };
+        const uint32_t counts[] = { 1, 1, 1, 2, 3, 3, 3, 3, 1, 3, 3 };
         for (size_t i = 0; i < sizeof counts / sizeof counts[0]; ++i)
             CHECK(api->PushValue(L, bad[i], counts[i]) == WXL_E_INVALID_ARGUMENT);
         const WXL_LuaValue two[] = { N(1), N(2) }; // more than one value
@@ -261,10 +277,10 @@ int main()
         CHECK(api->PushValue(L, deep.data(), static_cast<uint32_t>(deep.size())) == WXL_E_INVALID_ARGUMENT && g_protects == 0);
     }
 
-    // Scalars, and nested tables with a pair left out for its nil value; a key may be a table.
+    // Scalars, and nested tables with a pair left out for its nil value.
     const WXL_LuaValue list[] = {
         T(6), N(1), S("one", 3), N(2), T(2), S(text, 3), B(true), N(1.5), Nil(), S("gone", 4), Nil(), B(false), N(0),
-        T(0), T(1), N(1), N(2), N(3), T(0),
+        S("t", 1), T(1), N(1), N(2), N(3), T(0),
     };
     const uint32_t listCount = sizeof list / sizeof list[0];
     g_tainted                = "AnAddon";
@@ -272,13 +288,13 @@ int main()
     CHECK(api->PushValue(L, list, listCount) == WXL_OK && fl::g.stack.size() == 2);
     CHECK(fl::Print(fl::g.stack[1]) ==
           std::string("{1.0@AnAddon='one'@AnAddon,2.0@AnAddon={'k") + '\0' +
-              "y'@AnAddon=true@AnAddon,}@AnAddon,false@AnAddon=0.0@AnAddon,{}@AnAddon={1.0@AnAddon=2.0@AnAddon,}@AnAddon,"
+              "y'@AnAddon=true@AnAddon,}@AnAddon,false@AnAddon=0.0@AnAddon,'t'@AnAddon={1.0@AnAddon=2.0@AnAddon,}@AnAddon,"
               "3.0@AnAddon={}@AnAddon,}@AnAddon");
     g_tainted = nullptr;
     CHECK(api->IsSecure(L) == 1);
     // What was pushed reads back as the list given, the pairs left out apart.
     CHECK(api->ReadValue(L, -1, 0, 0, &out, &n) == WXL_OK &&
-          Line(out, n) == "t5 10 'one' 20 t1 '" + std::string(text, 3) + "' true 30 t0 false 0 t0 t1 10 20 ");
+          Line(out, n) == "t5 10 'one' 20 t1 '" + std::string(text, 3) + "' true 30 t0 false 0 't' t1 10 20 ");
     fl::g.stack.pop_back();
     const WXL_LuaValue scalars[] = { Nil(), B(true), N(-2.5), S("", 0), T(0) };
     for (const WXL_LuaValue& v : scalars) CHECK(api->PushValue(L, &v, 1) == WXL_OK);
