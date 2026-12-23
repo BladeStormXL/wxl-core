@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds WarcraftXL.dll and wxl-patcher.exe (32-bit Windows binaries), or with --arch x64 the common part of the core
-# as a static library for a 64-bit host, with clang for mingw-w64, from Linux or from Git for Windows bash;
+# Builds WarcraftXL.dll and wxl-patcher.exe (32-bit Windows binaries), or with --arch x64 ExtensionHost.dll, the core
+# for a 64-bit client that loads it by itself, with clang for mingw-w64, from Linux or from Git for Windows bash;
 # ./build.sh --help.
 set -euo pipefail
 
@@ -9,8 +9,8 @@ usage() {
     cat <<'TEXT'
 ./build.sh [--arch x86|x64] [--client <dir>] [--sdk <dir>] [--config Release|Debug] [--clean] [--test] [--autopatch]
 
-  --arch       the target: x86 (default), the whole core for the 32-bit client, or x64, its common part as a static
-               library (wxl-core-common) for a host that links it; each has its tree, build/<arch>
+  --arch       the target: x86 (default), the whole core for the 32-bit client, or x64, ExtensionHost.dll: the common
+               part of the core (wxl-core-common) behind the tables of a 64-bit client; each has its tree, build/<arch>
   --client     client folder the DLL and the patcher are copied into after each build (kept in the cache)
   --sdk        wxl-sdk working copy; default ../wxl-sdk or ../sdk when present, else the installed package
   --test       runs ctest; the tests are Windows programs, run under wine from Linux and directly on Windows

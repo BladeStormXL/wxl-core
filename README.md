@@ -22,9 +22,10 @@ With clang for mingw-w64 (llvm-mingw) and Ninja, from Linux (tests under wine) o
 ```
 
 The part of the core that holds no client address (the log, the event bus, the guard, the loader, the services, the
-settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test` builds it alone for a 64-bit host
-that links it and calls the load stages itself (`src/runtime/extensions/Extensions.hpp`); the hooks, the patches and
-everything under `src/client` stay the 32-bit client's.
+settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test` builds it with `ExtensionHost.dll`,
+the core for a 64-bit client that loads that DLL by itself and gives it its tables (`src/host`): the extensions load
+at the same stages and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and `OnWorldLeave`.
+The hooks, the patches and everything under `src/client` stay the 32-bit client's.
 
 Documentation: wxl_docs/core
 
