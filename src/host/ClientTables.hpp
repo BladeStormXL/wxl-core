@@ -17,8 +17,34 @@
 
 extern "C"
 {
-    /// The table of one extension in the client's world of entities; the host opens none.
+    /// The table of one extension in the client's world of entities. The host opens one, its own, for the events of
+    /// the world; of its functions it calls on_life and self alone, and the others are slots here.
     struct ext_api;
+
+    /// What the client tells a function given to on_life: a world entered or left (no entity), or entities that
+    /// entered or left it.
+    struct ext_life
+    {
+        uint32_t        struct_size;
+        uint32_t        event;
+        uint32_t        count;
+        uint32_t        map_id;
+        const uint64_t* entities;
+        void*           user;
+        const ext_api*  api;
+    };
+
+    struct ext_api
+    {
+        uint32_t abi;
+        uint32_t struct_size;
+        void*    host;
+        void*    setup[4]; ///< component_register, component_find, phase, system_create
+        int32_t (*on_life)(const ext_api* api, uint32_t kinds, void (*fn)(const ext_life* life), void* user);
+        void*    on_field;
+        uint64_t (*self)(const ext_api* api);
+        void*    rest[14]; ///< entity_of to find_table
+    };
 
     struct ext_host_api
     {
@@ -105,6 +131,8 @@ extern "C"
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
+static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
+static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
 static_assert(sizeof(ext_lua_api) == 176 && offsetof(ext_lua_api, as_own) == 168);
 static_assert(sizeof(ext_interface_api) == 56);
 static_assert(sizeof(ext_net_api) == 48);
@@ -171,6 +199,60 @@ namespace wxl::host::client
 
     inline void SetStage(void (*fn)(uint32_t)) { g_host->set_stage(fn); }
     inline void SetFrame(void (*fn)(void)) { g_host->set_frame(fn); }
+
+    namespace world
+    {
+        /// The events of on_life.
+        constexpr uint32_t kWorldEnter = 1, kEnter = 2, kLeave = 3, kWorldLeave = 4;
+        /// The kind of a player, this client's and the others'.
+        constexpr uint32_t kKindPlayer = 1u << 4;
+
+        /// One event of the world: `self` says whether the player of this client is among the entities of a kEnter
+        /// or a kLeave.
+        using Watcher = void (*)(uint32_t event, uint32_t mapId, bool self);
+
+        inline const ext_api* g_table   = nullptr;
+        inline Watcher        g_watcher = nullptr;
+
+        inline void OnLife(const ext_life* life)
+        {
+            if (!life || !g_table || !g_watcher) return;
+            bool self = false;
+            if (life->event == kEnter || life->event == kLeave)
+            {
+                const uint64_t own = g_table->self(g_table);
+                for (uint32_t i = 0; own && !self && i < life->count; ++i) self = life->entities[i] == own;
+            }
+            g_watcher(life->event, life->map_id, self);
+        }
+
+        /// Opens the host's own table and has `fn` told the worlds and the players that enter and leave them, from
+        /// the next frame on. Outside any callback of a table. False when the client opens none, opens one of another
+        /// abi or too short to hold `self`, or refuses the watch: nothing is left open then.
+        inline bool Watch(const char* name, Watcher fn)
+        {
+            const ext_api* table = g_host->open(name);
+            if (!table) return false;
+            if (table->abi == kAbi && table->struct_size >= offsetof(ext_api, self) + sizeof(table->self) &&
+                table->on_life(table, kKindPlayer, &OnLife, nullptr) == 0)
+            {
+                g_table   = table;
+                g_watcher = fn;
+                return true;
+            }
+            g_host->close(table);
+            return false;
+        }
+
+        /// Closes the table: the client calls nothing of it again. Never from inside one of its own callbacks, where
+        /// the client only notes the close and goes on with the batch it is in.
+        inline void Close()
+        {
+            if (g_table) g_host->close(g_table);
+            g_table   = nullptr;
+            g_watcher = nullptr;
+        }
+    }
 
     namespace lua
     {

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // wxl-client-stand-in <mode> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
 // client. It loads the real DLL, gives it the table of ext_host_start and the four tables behind `get`, and tells it
-// stages, frames, interface loads and messages. Its script state is the stand-in of FakeLua.hpp with a protected call
+// stages, frames, interface loads, messages and the events of its world. Its script state is the stand-in of FakeLua.hpp with a protected call
 // whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension.
 //   full     every service, 1000 script errors, a fault, the closing stage then the stop
+//   world    OnWorldEnter and OnWorldLeave: a login, a map change, a logout, the world told before the player, the
+//            player gone and back, a world left before the player came, a handler that faults in each event
+//   world-closing, world-stop, world-left  the client closes from inside the world, with the closing stage or
+//            with the stop alone, and after its own leave of the world
 //   refused  a start with another abi, one with a short table
-//   missing  a client without its "net" table; a stop the closing stage never came before
+//   missing  a client without its "net" table and whose `open` answers null; a stop the closing stage never came before
 //   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
 //   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
@@ -367,10 +371,145 @@ namespace
     std::string g_lacks; ///< a table this client does not have
     int         g_opened = 0, g_setCalls = 0;
 
-    const ext_api* Open(const char*) { ++g_opened; return nullptr; }
-    void           Close(const ext_api*) {}
-    int32_t        IsRunning(const ext_api*) { return 0; }
-    void           SetCall(int32_t (*)(const ext_api*, void (*)(void*), void*)) { ++g_setCalls; }
+    // The world of entities: one table, the one the DLL opens for itself, and the life events as a client gives
+    // them. A world is told to a table at the first frame it exists, then the entities complete in it; a watch counts
+    // from the frame after it was made; a table closed gets no call, before or after.
+    constexpr uint32_t kUnit = 1u << 3, kPlayer = 1u << 4;
+    constexpr uint64_t kSelf = 500, kOtherPlayer = 501, kCreature = 600; ///< entities; the kind of one is IsPlayer
+
+    struct Watch
+    {
+        uint32_t kinds;
+        void (*fn)(const ext_life*);
+        void* user;
+        bool  active;
+    };
+    struct WorldTable
+    {
+        ext_api            api{};
+        std::string        name;
+        std::vector<Watch> watches;
+        bool               open = false, inWorld = false;
+    };
+    WorldTable            g_table;
+    bool                  g_noTables = false;     ///< a client whose `open` answers null
+    bool                  g_worldPresent = false;
+    uint32_t              g_mapId = 0;
+    std::vector<uint64_t> g_announced;            ///< the entities the tables were told
+    int                   g_inCallback = 0;       ///< calls of a watch on the stack
+    int                   g_closed = 0, g_closedInside = 0, g_setupInside = 0, g_wrongSlots = 0, g_callGuards = 0;
+    void (*g_lastWatch)(const ext_life*) = nullptr; ///< kept past the close of its table
+
+    bool     IsPlayer(uint64_t entity) { return entity < kCreature; }
+    void     WrongSlot() { ++g_wrongSlots; }
+    uint64_t TableSelf(const ext_api* api)
+    {
+        if (api != &g_table.api || !g_table.open || !g_table.inWorld) return 0;
+        for (const uint64_t entity : g_announced)
+            if (entity == kSelf) return kSelf;
+        return 0;
+    }
+    int32_t TableOnLife(const ext_api* api, uint32_t kinds, void (*fn)(const ext_life*), void* user)
+    {
+        if (api != &g_table.api || !g_table.open) return -2;
+        if (g_inCallback)
+        {
+            ++g_setupInside;
+            return -2;
+        }
+        if (!fn) return -1;
+        g_table.watches.push_back(Watch{ kinds, fn, user, false });
+        g_lastWatch = fn;
+        return 0;
+    }
+
+    void SendLife(uint32_t event, const std::vector<uint64_t>& entities)
+    {
+        if (!g_table.open) return;
+        const bool world = event == 1 || event == 4;
+        for (size_t i = 0; g_table.open && i < g_table.watches.size(); ++i)
+        {
+            const Watch           watch = g_table.watches[i];
+            std::vector<uint64_t> batch;
+            for (const uint64_t entity : entities)
+                if ((IsPlayer(entity) ? kPlayer : kUnit) & watch.kinds) batch.push_back(entity);
+            if (!watch.active || (!world && batch.empty())) continue;
+            const ext_life life = { sizeof(ext_life), event, world ? 0 : static_cast<uint32_t>(batch.size()), g_mapId,
+                                    world ? nullptr : batch.data(), watch.user, &g_table.api };
+            ++g_inCallback;
+            watch.fn(&life);
+            --g_inCallback;
+        }
+    }
+
+    void WorldEnter(uint32_t mapId) { g_worldPresent = true, g_mapId = mapId; }
+    /// The entities leave, then the world, for a table that was told it.
+    void WorldLeave()
+    {
+        if (!g_worldPresent) return;
+        if (g_table.inWorld)
+        {
+            SendLife(3, g_announced);
+            SendLife(4, {});
+            g_table.inWorld = false;
+        }
+        g_announced.clear();
+        g_worldPresent = false;
+    }
+    /// Entities that go while the world stays.
+    void Leave(const std::vector<uint64_t>& entities)
+    {
+        if (g_table.inWorld) SendLife(3, entities);
+        for (const uint64_t entity : entities)
+            for (size_t i = 0; i < g_announced.size(); ++i)
+                if (g_announced[i] == entity) g_announced.erase(g_announced.begin() + static_cast<ptrdiff_t>(i--));
+    }
+    /// One frame: the watches made since the last one count, the DLL's frame, then the world to a table that was not
+    /// told it, with everything in it, and to the others the entities that became complete.
+    void Frame(const std::vector<uint64_t>& entered = {})
+    {
+        for (Watch& watch : g_table.watches) watch.active = true;
+        if (g_frame) g_frame();
+        if (!g_worldPresent) return;
+        g_announced.insert(g_announced.end(), entered.begin(), entered.end());
+        if (!g_table.open) return;
+        if (!g_table.inWorld)
+        {
+            g_table.inWorld = true;
+            SendLife(1, {});
+            SendLife(2, g_announced);
+        }
+        else
+            SendLife(2, entered);
+    }
+
+    const ext_api* Open(const char* name)
+    {
+        ++g_opened;
+        if (g_noTables || g_table.open || !name) return nullptr;
+        g_table.name = name;
+        g_table.watches.clear();
+        g_table.open = true, g_table.inWorld = false;
+        ext_api& api    = g_table.api;
+        api.abi         = 1;
+        api.struct_size = sizeof(ext_api);
+        api.host        = &g_table;
+        for (void*& slot : api.setup) slot = reinterpret_cast<void*>(&WrongSlot);
+        for (void*& slot : api.rest) slot = reinterpret_cast<void*>(&WrongSlot);
+        api.on_field = reinterpret_cast<void*>(&WrongSlot);
+        api.on_life  = &TableOnLife;
+        api.self     = &TableSelf;
+        return &api;
+    }
+    void Close(const ext_api* table)
+    {
+        if (table != &g_table.api || !g_table.open) return;
+        ++g_closed;
+        if (g_inCallback) ++g_closedInside;
+        g_table.open = false;
+    }
+    int32_t        IsRunning(const ext_api* table) { return table == &g_table.api && g_table.open; }
+    void           SetCall(int32_t (*)(const ext_api*, void (*)(void*), void*)) { ++g_setCalls, ++g_callGuards; }
     void           SetLog(void (*fn)(const ext_api*, const char*, int32_t, const char*)) { g_log = fn; ++g_setCalls; }
     void           SetFrame(void (*fn)(void)) { g_frame = fn; ++g_setCalls; }
     int32_t        InHostCode() { return 0; }
@@ -439,7 +578,10 @@ namespace
 
         // The start: the startup stage loads inside it; the DLL asks for the stages, the frames and the log lines.
         CHECK(g_start(&g_api) == 1);
-        CHECK(g_stage && g_frame && g_log && g_opened == 0);
+        CHECK(g_stage && g_frame && g_log);
+        // One table of the world of entities, its own, with one watch on the players; no call guard is given.
+        CHECK(g_opened == 1 && g_table.open && g_table.name == "wxl-core" && g_table.watches.size() == 1 && g_table.watches[0].kinds == kPlayer &&
+              g_callGuards == 0);
         CHECK(Logged("extensions: 1 loaded at startup") && !Logged("before the archives"));
         CHECK(g_start(&g_api) == 0); // once
         g_stage(1);
@@ -643,10 +785,178 @@ namespace
         g_stage(3);
         g_stop();
         CHECK(Count("unloaded, the last loaded first") == 1 && Logged("wxl-core stopped"));
-        CHECK(!g_frame && !g_stage && !g_log && g_trapped == 0 && g_opened == 0);
+        CHECK(!g_frame && !g_stage && !g_log && g_trapped == 0 && g_opened == 1 && g_closed == 1 && g_closedInside == 0 && g_wrongSlots == 0);
         g_stop(); // twice: nothing
         g_stopped = true;
         CHECK(Call("TA_Add").Printed() == "error the extension host has stopped");
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    // ---- the world ----
+
+    size_t Enters(const char* name, uint32_t map) { return Count(std::string(name) + ": world enter, map " + std::to_string(map)); }
+    size_t Enters(const char* name) { return Count(std::string(name) + ": world enter, map "); }
+    size_t Leaves(const char* name, uint32_t map) { return Count(std::string(name) + ": world leave, map " + std::to_string(map) + ", read 0, hello"); }
+    size_t Leaves(const char* name) { return Count(std::string(name) + ": world leave, map "); }
+    void   FaultInWorld(const char* module, int event)
+    {
+        const auto arm = reinterpret_cast<void (*)(int)>(GetProcAddress(GetModuleHandleA(module), "Test_FaultInWorld"));
+        CHECK(arm);
+        if (arm) arm(event);
+    }
+
+    void StartInWorld(uint32_t map)
+    {
+        g_archive["Data\\note.txt"] = "hello";
+        StageScripted("scripted-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        Frame();
+        WorldEnter(map);
+        Frame();
+        Frame({ kOtherPlayer, kSelf });
+        CHECK(Enters("scripted-a", map) == 1 && Enters("scripted-a") == 1 && Leaves("scripted-a") == 0);
+    }
+
+    void World()
+    {
+        g_archive["Data\\note.txt"] = "hello";
+        StageScripted("scripted-a");
+        StageScripted("scripted-b");
+        StageScripted("scripted-c");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(g_opened == 1 && g_table.open && g_table.watches.size() == 1 && g_callGuards == 0);
+        CHECK(!Logged("host: OnWorldEnter and OnWorldLeave are not raised"));
+        Frame();
+        Frame();
+
+        // A login. The world is told frames before the player of this client is complete in it; another player and a
+        // creature come first. OnWorldEnter waits for the player itself, and is raised once.
+        WorldEnter(0);
+        Frame();
+        Frame();
+        Frame({ kCreature });
+        Frame({ kOtherPlayer });
+        CHECK(g_table.inWorld && Enters("scripted-a") == 0 && Enters("scripted-c") == 0);
+        Frame({ kSelf });
+        CHECK(Enters("scripted-a", 0) == 1 && Enters("scripted-b", 0) == 1 && Enters("scripted-c", 0) == 1);
+        Frame();
+        Frame({ kCreature + 1 });
+        // The player goes and comes back inside the same world, as others do: nothing.
+        Leave({ kOtherPlayer });
+        Leave({ kSelf });
+        Frame();
+        Frame({ kSelf, kOtherPlayer });
+        Leave({ kSelf });
+        Frame({ kSelf });
+        CHECK(Enters("scripted-a") == 1 && Leaves("scripted-a") == 0 && Leaves("scripted-c") == 0);
+
+        // A map change: the leave of the first map while the services answer, then the second world, entered when
+        // the player is in it.
+        WorldLeave();
+        CHECK(Leaves("scripted-a", 0) == 1 && Leaves("scripted-b", 0) == 1 && Leaves("scripted-a") == 1 && Enters("scripted-a") == 1);
+        WorldEnter(571);
+        Frame();
+        Frame({ kOtherPlayer });
+        CHECK(Enters("scripted-a") == 1);
+        Frame({ kSelf });
+        CHECK(Enters("scripted-a", 571) == 1 && Enters("scripted-a") == 2 && Leaves("scripted-a") == 1);
+
+        // A logout, then frames at the character selection.
+        WorldLeave();
+        WorldLeave();
+        Frame();
+        CHECK(Leaves("scripted-a", 571) == 1 && Leaves("scripted-a") == 2 && Enters("scripted-a") == 2);
+
+        // A world left before the player came: no enter, and no leave without one.
+        WorldEnter(1);
+        Frame();
+        Frame({ kOtherPlayer });
+        WorldLeave();
+        Frame();
+        CHECK(Enters("scripted-a") == 2 && Leaves("scripted-a") == 2);
+
+        // A second login, the player complete in the first frame of the world.
+        WorldEnter(1);
+        Frame({ kSelf });
+        CHECK(Enters("scripted-a", 1) == 1 && Enters("scripted-a") == 3 && Enters("scripted-c") == 3);
+        WorldLeave();
+        CHECK(Leaves("scripted-a", 1) == 1 && Leaves("scripted-a") == 3 && Leaves("scripted-c") == 3);
+
+        // A handler that faults in OnWorldEnter: that extension alone is disabled, the others are told, and its
+        // leave does not come. One that faults in OnWorldLeave: the same, and the next world is told as before.
+        FaultInWorld("scripted-a.dll", 1);
+        WorldEnter(530);
+        Frame({ kSelf });
+        CHECK(Logged("extensions: 'scripted-a' is disabled: an access violation") && Logged(" in OnWorldEnter; taken back:"));
+        CHECK(Enters("scripted-a", 530) == 1 && Enters("scripted-b", 530) == 1 && Enters("scripted-c", 530) == 1);
+        FaultInWorld("scripted-b.dll", 2);
+        WorldLeave();
+        CHECK(Logged("extensions: 'scripted-b' is disabled: an access violation") && Logged(" in OnWorldLeave; taken back:"));
+        CHECK(Leaves("scripted-a") == 3 && Leaves("scripted-b", 530) == 1 && Leaves("scripted-c", 530) == 1);
+        CHECK(g_table.open && SelfOf("scripted-c.dll") == 0);
+        WorldEnter(37);
+        Frame();
+        Frame({ kSelf });
+        WorldLeave();
+        CHECK(Enters("scripted-c", 37) == 1 && Leaves("scripted-c", 37) == 1 && Enters("scripted-c") == 5 && Leaves("scripted-c") == 5);
+        CHECK(Enters("scripted-a") == 4 && Enters("scripted-b") == 4 && Leaves("scripted-b") == 4);
+
+        // The client closes after a normal leave: no leave more. The table is closed outside its callbacks.
+        g_stage(3);
+        CHECK(Logged("extensions: 3 unloaded") && Leaves("scripted-c") == 5 && !g_table.open && g_closed == 1);
+        WorldLeave();
+        g_stop();
+        CHECK(Leaves("scripted-c") == 5 && g_closedInside == 0 && g_setupInside == 0 && g_wrongSlots == 0 && g_callGuards == 0 && g_opened == 1);
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    /// The client closes from inside the world. `stage`: the closing stage is told, else the stop comes alone.
+    void WorldClosing(bool stage)
+    {
+        StartInWorld(571);
+        // One leave, with the map entered, before the extension is unloaded and while the services answer it.
+        if (stage) g_stage(3);
+        else g_stop();
+        CHECK(Leaves("scripted-a", 571) == 1 && Leaves("scripted-a") == 1 && !GetModuleHandleA("scripted-a.dll"));
+        CHECK(LoggedInOrder("scripted-a: world leave, map 571, read 0, hello", "scripted-a: unloading: read 0, hello"));
+        CHECK(LoggedInOrder("scripted-a: world leave, map 571", "unloaded, the last loaded first"));
+        CHECK(!g_table.open && g_closed == 1 && g_closedInside == 0);
+        PoisonTables();
+        // The client's own leave of the world comes after it, then another world would: nothing more is raised, even
+        // by a client that still calls the watch of the closed table.
+        WorldLeave();
+        WorldEnter(1);
+        Frame({ kSelf });
+        WorldLeave();
+        if (g_lastWatch)
+        {
+            const uint64_t self = kSelf;
+            const ext_life enter = { sizeof(ext_life), 2, 1, 1, &self, nullptr, &g_table.api };
+            const ext_life leave = { sizeof(ext_life), 4, 0, 1, nullptr, nullptr, &g_table.api };
+            g_lastWatch(&enter);
+            g_lastWatch(&leave);
+        }
+        if (stage) g_stop();
+        g_stop();
+        CHECK(Enters("scripted-a") == 1 && Leaves("scripted-a") == 1 && Count("unloaded, the last loaded first") == 1);
+        CHECK(g_trapped == 0 && g_wrongSlots == 0 && g_setupInside == 0 && g_closed == 1 && Logged("wxl-core stopped"));
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    /// The world leave of the client comes first, in the same frame as the closing stage.
+    void WorldLeftThenClosing()
+    {
+        StartInWorld(571);
+        WorldLeave();
+        CHECK(Leaves("scripted-a", 571) == 1);
+        g_stage(3);
+        WorldLeave();
+        g_stop();
+        CHECK(Enters("scripted-a") == 1 && Leaves("scripted-a") == 1 && g_closed == 1 && g_closedInside == 0 && g_wrongSlots == 0);
         CHECK(FreeLibrary(g_dll));
     }
 
@@ -685,6 +995,7 @@ namespace
 
     void MissingTable()
     {
+        g_noTables = true; // and its `open` answers null: one line, the rest as before
         g_lacks = "net";
         g_archive["Data\\note.txt"] = "hello";
         StageScripted("scripted-a");
@@ -694,6 +1005,7 @@ namespace
         CHECK(Count("host: wxl.net is not published: the client lacks the \"net\" table") == 1 && !Logged("host: wxl.lua "));
         CHECK(Logged("scripted-a: no wxl.net") && !Logged("scripted-a: no wxl.lua") && Logged("scripted-a: loaded"));
         CHECK(!g_receive);
+        CHECK(g_opened == 1 && Count("host: OnWorldEnter and OnWorldLeave are not raised: the client gave no table of its world of entities") == 1);
         BuildInterface(1, { "SHOW" }, "Interface\\GlueXML\\GlueXML.toc");
         CHECK(Call("TA_Add", { fakelua::Number(2), fakelua::Number(3) }).Printed() == "5.0");
         CHECK(Call("TA_Signal", { fakelua::Number(0) }).Printed() == "0.0" && g_signals.size() == 1);
@@ -703,7 +1015,7 @@ namespace
         g_stop();
         CHECK(Count("unloaded, the last loaded first") == 1 && !GetModuleHandleA("scripted-a.dll"));
         // It ran to its end: the services answered it, then what it had not given back was taken.
-        CHECK(Logged("scripted-a: unloading: read 0, hello") && Logged("extensions: 'scripted-a' ends; taken back: 1 subscriptions, "));
+        CHECK(Logged("scripted-a: unloading: read 0, hello") && Logged("extensions: 'scripted-a' ends; taken back: 3 subscriptions, "));
         // The set it registered went with it; the one made of its declared settings is the core's.
         CHECK(Logged("lua: settings set \"ta\" registered (5 key(s))") && Logged(", 1 settings sets"));
         CHECK(!g_eventNames && !g_load && !g_frame && !g_stage && !g_log);
@@ -964,7 +1276,7 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc < 6)
     {
-        std::printf("usage: wxl-client-stand-in <full|refused|missing|older|settings|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
+        std::printf("usage: wxl-client-stand-in <full|world|world-closing|world-stop|world-left|refused|missing|older|settings|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -1009,6 +1321,10 @@ int main(int argc, char** argv)
     }
     int skipped = 0;
     if (mode == "full") Full();
+    else if (mode == "world") World();
+    else if (mode == "world-closing") WorldClosing(true);
+    else if (mode == "world-stop") WorldClosing(false);
+    else if (mode == "world-left") WorldLeftThenClosing();
     else if (mode == "refused") Refused();
     else if (mode == "missing") MissingTable();
     else if (mode == "older") Older();

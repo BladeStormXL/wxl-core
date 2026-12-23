@@ -3,9 +3,11 @@
 // ext_host_start once, early in its start, then tells its stages and each frame; the extensions of Extensions\ load
 // at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says it is closing.
 //
-// The host opens no table of the client's world of entities and gives the client no call guard: its guard is the
-// owners' (runtime/Owners.hpp), around each call it makes into an extension. A line logged through such a table goes
-// to the core's log, which is safe from any thread.
+// The host opens one table of the client's world of entities, its own, for OnWorldEnter and OnWorldLeave
+// (WorldBridge.cpp), and none for an extension. It gives the client no call guard (set_call): the one callback of that
+// table is the host's own code, called like the functions of this file, and the guard is the owners'
+// (runtime/Owners.hpp), around each call the host makes into an extension. A line logged through a table goes to the
+// core's log, which is safe from any thread.
 //
 // The client guards none of its calls into this DLL: a fault in a function of this file ends the client.
 
@@ -36,13 +38,16 @@ namespace
         if (!published) WLOG_WARN("host: %s is not published: the client lacks %s", service, tables);
     }
 
-    /// The extensions go while the client's tables still answer, then the tables are let go: the services answer
-    /// that they are not available and nothing of the client behind `get` is read again. Once.
+    /// A world entered and not left is left first, while the extensions are loaded and every service answers. The
+    /// extensions go while the client's tables still answer, then the tables are let go: the services answer that
+    /// they are not available and nothing of the client behind `get` is read again. Once.
     void Unload()
     {
         if (g_unloaded) return;
         g_unloaded = true;
+        wxl::host::LeaveWorld();
         ext::Unload();
+        wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
         wxl::host::WithdrawInterface();
         wxl::host::WithdrawLuaValues();
@@ -112,6 +117,9 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     client::SetLog(&OnLog);
     client::SetStage(&OnStage);
     client::SetFrame(&OnFrame);
+    // The host's own table of the world of entities: opened outside any callback, its first event comes with a frame.
+    if (!wxl::host::WatchWorld())
+        WLOG_WARN("host: OnWorldEnter and OnWorldLeave are not raised: the client gave no table of its world of entities");
     ext::LoadStartup();
     return 1;
 }

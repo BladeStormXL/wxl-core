@@ -200,6 +200,26 @@ namespace
         if (++g_ticks <= 2) g_api->Log(WXL_LOG_INFO, g_name, "tick %u, dt %s", g_ticks, update->dt >= 0 ? "ok" : "negative");
     }
 
+
+    int g_faultIn = 0; ///< 1: fault in the next OnWorldEnter; 2: in the next OnWorldLeave
+
+    void __cdecl OnWorldEnter(void*, const void* args)
+    {
+        g_api->Log(WXL_LOG_INFO, g_name, "world enter, map %u", static_cast<const wxl::events::WorldEnterArgs*>(args)->mapId);
+        if (g_faultIn == 1) *g_null = 1;
+    }
+
+    /// The leave of a world: the services must still answer it.
+    void __cdecl OnWorldLeave(void*, const void* args)
+    {
+        Bytes              bytes{};
+        const WXL_ByteSink sink{ &bytes, &Keep };
+        const int          status = g_files ? g_files->Read("Data\\note.txt", 64, &sink) : WXL_E_NOT_FOUND;
+        g_api->Log(WXL_LOG_INFO, g_name, "world leave, map %u, read %d, %s", static_cast<const wxl::events::WorldLeaveArgs*>(args)->mapId,
+                   status, bytes.text);
+        if (g_faultIn == 2) *g_null = 1;
+    }
+
     template <class Table>
     const Table* Service(const char* name, uint32_t version)
     {
@@ -390,6 +410,9 @@ extern "C" WXL_EXPORT int Test_OffThread(void* state)
 extern "C" WXL_EXPORT void Test_Arm(int moment) { g_armed = moment, g_lastSignal = -100; }
 extern "C" WXL_EXPORT int  Test_LastSignal(void) { return g_lastSignal; }
 
+/// For the test: a fault in this extension's next OnWorldEnter (1) or OnWorldLeave (2).
+extern "C" WXL_EXPORT void Test_FaultInWorld(int event) { g_faultIn = event; }
+
 /// For the test: the owner the core sees when this DLL is entered without it.
 extern "C" WXL_EXPORT uint32_t Test_Self(void) { return g_api ? g_api->Self() : 0xFFFFFFFF; }
 
@@ -448,6 +471,8 @@ extern "C" WXL_EXPORT int WXL_CDECL WXL_Load(const WXL_Api* api)
     if (g_net) g_net->SetHandler(0x700 + static_cast<uint32_t>(g_letter - 'A'), &OnMessage, nullptr);
     WXL_Connection connection{};
     api->Connect(static_cast<uint32_t>(wxl::events::Event::OnUpdate), WXL_Handle{}, 0, &OnUpdate, nullptr, nullptr, &connection);
+    api->Connect(static_cast<uint32_t>(wxl::events::Event::OnWorldEnter), WXL_Handle{}, 0, &OnWorldEnter, nullptr, nullptr, &connection);
+    api->Connect(static_cast<uint32_t>(wxl::events::Event::OnWorldLeave), WXL_Handle{}, 0, &OnWorldLeave, nullptr, nullptr, &connection);
     Say("loaded");
     return 1;
 }

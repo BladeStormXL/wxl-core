@@ -22,8 +22,17 @@ namespace wxl::host
     /// wxl.files: over the "files" table.
     bool PublishFiles();
 
+    /// OnWorldEnter and OnWorldLeave: over a table of the host's own in the client's world of entities, opened here.
+    bool WatchWorld();
+
     /// The archives are open: wxl.files answers from here on.
     void ArchivesOpen();
+
+    /// The client is closing or stops: OnWorldLeave when a world was entered and not left, while the extensions are
+    /// loaded and every service answers. Neither event is raised from here on.
+    void LeaveWorld();
+    /// Closes the host's own table.
+    void WithdrawWorld();
 
     /// Before the client's tables are let go: takes back every function given to them but the registered script
     /// functions, which answer nothing from then on, and has each service answer that it is not available.
