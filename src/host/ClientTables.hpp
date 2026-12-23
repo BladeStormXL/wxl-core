@@ -254,7 +254,9 @@ namespace wxl::host::client
             if (g_net) g_net->set_receive(fn);
         }
         inline int Connected() { return g_net ? g_net->connected() : 0; }
-        /// 1, or 0 when not connected.
+        /// The longest body Send takes: with the opcode, what a size on two bytes can say.
+        constexpr uint32_t kSendMax = 0x7FFB;
+        /// 1, or 0 when not connected or when the body is longer than kSendMax.
         inline int Send(uint32_t opcode, const void* body, uint32_t size) { return g_net ? g_net->send(opcode, body, size) : 0; }
     }
 

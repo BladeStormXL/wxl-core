@@ -167,6 +167,13 @@ namespace
     {
         g_api->Log(WXL_LOG_INFO, g_name, "message 0x%X: %.*s", opcode, static_cast<int>(size), reinterpret_cast<const char*>(data));
         if (size == 5 && std::memcmp(data, "crash", 5) == 0) *g_null = 1;
+        if (size == 5 && std::memcmp(data, "limit", 5) == 0)
+        {
+            static const uint8_t body[0x7FFC] = {};
+            const int            longest = g_net->Send(opcode + 0x10, body, 0x7FFB), longer = g_net->Send(opcode + 0x10, body, 0x7FFC);
+            g_api->Log(WXL_LOG_INFO, g_name, "limit: %d, one more: %d", longest, longer);
+            return;
+        }
         g_net->Send(opcode + 0x10, data, size);
     }
 

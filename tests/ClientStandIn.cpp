@@ -326,7 +326,7 @@ namespace
     int      Connected() { return g_connected; }
     int      Send(uint32_t opcode, const void* body, uint32_t size)
     {
-        if (!g_connected) return 0;
+        if (!g_connected || size > 0x7FFB) return 0;
         g_sent.push_back(Sent{ opcode, std::string(static_cast<const char*>(body), size) });
         return 1;
     }
@@ -565,6 +565,10 @@ namespace
         CHECK(Receive(0x700, "ping") == 1 && Logged("scripted-a: message 0x700: ping"));
         CHECK(g_sent.size() == 1 && g_sent[0].opcode == 0x710 && g_sent[0].body == "ping");
         CHECK(Receive(0x7FF, "nobody") == 0 && Receive(0x10, "stock") == 0);
+        // The longest message goes, one byte more is refused as a bad argument, not as a lost connection.
+        g_sent.clear();
+        CHECK(Receive(0x700, "limit") == 1 && g_sent.size() == 1 && g_sent[0].body.size() == 0x7FFB);
+        CHECK(Logged("scripted-a: limit: " + std::to_string(WXL_OK) + ", one more: " + std::to_string(WXL_E_INVALID_ARGUMENT)));
 
         // The frames: OnUpdate. Two were told above, for the event raised from a frame.
         g_frame();

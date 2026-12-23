@@ -24,7 +24,11 @@ namespace
     }
 
     bool Connected() { return cn::Connected() != 0; }
-    int  Send(uint32_t opcode, const void* data, uint32_t size) { return cn::Send(opcode, data, size) ? WXL_OK : WXL_E_NOT_FOUND; }
+    int  Send(uint32_t opcode, const void* data, uint32_t size)
+    {
+        if (size > cn::kSendMax) return WXL_E_INVALID_ARGUMENT;
+        return cn::Send(opcode, data, size) ? WXL_OK : WXL_E_NOT_FOUND;
+    }
 
     const net::Host g_host = { &Connected, &Send };
 }
