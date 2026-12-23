@@ -5,6 +5,13 @@
 // Raising. The event's name and its arguments are pushed as the client's own code, then the client dispatches. The
 // extension's push function runs contained, as a registered script function does (LuaBridge.cpp): the owners' guard,
 // the client's protected call, a function of ours, the owners' guard again, the extension's function.
+//
+// All of it runs inside one more protected call, the outermost, and as the client's own code inside that: the push of
+// the name makes a string, which may run a collection step and with it a finalizer that raises, or find no memory.
+// Raised from a frame or a message handler, outside any script, such an error would have nowhere to go. It jumps to
+// the outer protected call, over the client's function that sets the taint aside, and the protected call puts the
+// taint back as it found it. The frames it crosses hold no object with a destructor, and the current owner is not
+// changed where the name is pushed.
 
 #include "host/Bridges.hpp"
 
@@ -71,7 +78,7 @@ namespace
         r->status = lua::Protect(r->state, 0, &PushTrampoline, r);
     }
 
-    /// Runs as the client's own code.
+    /// Runs as the client's own code, inside the outer protected call.
     void RaiseOwn(void* context)
     {
         auto*       r     = static_cast<Raising*>(context);
@@ -82,7 +89,7 @@ namespace
             r->answer = WXL_E_INVALID_ARGUMENT;
             return;
         }
-        lua::PushLString(state, r->name, std::strlen(r->name));
+        lua::PushLString(state, r->name, std::strlen(r->name)); // may raise: to the outer protected call
         if (r->push)
         {
             if (!owners::Call(r->owner, "WXL_InterfaceApi::Signal", &CallProtected, r))
@@ -110,12 +117,28 @@ namespace
         lua::SetTop(state, top);
     }
 
+    /// What the outer protected call calls: no result, the stack of its frame left empty.
+    int OwnTrampoline(void* state, void* context)
+    {
+        static_cast<Raising*>(context)->state = state;
+        lua::AsOwn(&RaiseOwn, context);
+        return 0;
+    }
+
     int Raise(uint32_t index, const char* name, owners::Id owner, WXL_PushArguments push, void* user)
     {
         void* const state = lua::State();
         if (!state) return WXL_E_NOT_FOUND;
-        Raising r{ index, name, owner, push, user, state, state, 0, 0, false, false, WXL_OK };
-        lua::AsOwn(&RaiseOwn, &r);
+        const int top = lua::Top(state);
+        Raising   r{ index, name, owner, push, user, state, state, 0, 0, false, false, WXL_OK };
+        if (lua::Protect(state, 0, &OwnTrampoline, &r) < 0)
+        {
+            const char* message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
+            WLOG_WARN("interface: event %s is not raised, a script error was raised while it was pushed: %s", name,
+                      message ? message : "?");
+            lua::SetTop(state, top);
+            return WXL_E_INVALID_ARGUMENT;
+        }
         return r.answer;
     }
 

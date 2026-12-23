@@ -6,6 +6,7 @@
 //   full     every service, 1000 script errors, a fault, the closing stage then the stop
 //   refused  a start with another abi, one with a short table
 //   missing  a client without its "net" table; a stop the closing stage never came before
+//   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -82,6 +83,7 @@ namespace
     jmp_buf*    g_jump  = nullptr;  ///< the innermost protected call
     int         g_trapped = 0;      ///< calls of a table after it was let go
     const char* g_where = "Test.lua:7:";
+    int         g_wrongUses = 0;    ///< calls of protect without a function or with arguments the stack does not hold
 
     struct Registered
     {
@@ -127,6 +129,13 @@ namespace
     {
         static Frame frames[64];
         static int   depth = 0;
+        // A wrong use: a message on top, nothing called.
+        if (!fn || args < 0 || static_cast<size_t>(args) > g.stack.size() - g.base)
+        {
+            ++g_wrongUses;
+            g.stack.push_back(fakelua::String("protect: no function, or arguments the stack does not hold"));
+            return -1;
+        }
         Frame&       frame = frames[depth++];
         frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint };
         jmp_buf here;
@@ -136,9 +145,26 @@ namespace
             g_jump = &here;
             g.base = frame.newBase;
             answer = fn(s, user);
-            // The results, from the top, take the place of the arguments.
-            const size_t first = g.stack.size() - static_cast<size_t>(answer);
-            g.stack.erase(g.stack.begin() + static_cast<ptrdiff_t>(frame.newBase), g.stack.begin() + static_cast<ptrdiff_t>(first));
+            const size_t held = g.stack.size() - frame.newBase;
+            if (answer == -1)
+            {
+                // The value on top is the error.
+                const Value error = held ? g.stack.back() : fakelua::Nil();
+                g.stack.resize(frame.newBase);
+                g.stack.push_back(error);
+            }
+            else if (answer < 0 || static_cast<size_t>(answer) > held)
+            {
+                g.stack.resize(frame.newBase);
+                g.stack.push_back(fakelua::String("a function answered more results than its stack holds"));
+                answer = -1;
+            }
+            else
+            {
+                // The results, from the top, take the place of the arguments.
+                const size_t first = g.stack.size() - static_cast<size_t>(answer);
+                g.stack.erase(g.stack.begin() + static_cast<ptrdiff_t>(frame.newBase), g.stack.begin() + static_cast<ptrdiff_t>(first));
+            }
         }
         else
         {
@@ -177,6 +203,7 @@ namespace
     std::vector<std::string> g_signals;  ///< "NAME(arg,arg)" for each event raised
     std::vector<std::string> g_executed; ///< "name|source" for each script run
     bool                     g_stopped = false;
+    int                      g_refusedTables = 0; ///< tables of event names that moved one of the client's
 
     int RegisterFunction(const char* name, ext_lua_fn fn, void* user)
     {
@@ -209,7 +236,7 @@ namespace
     void SetLoad(void (*fn)(uint32_t, int, const char*, const char*)) { g_load = fn; }
     void Execute(const char* source, const char* name) { g_executed.push_back(std::string(name) + "|" + source); }
 
-    ext_interface_api g_interface = { sizeof(ext_interface_api), 1, &RegisterFunction, &SetEventNames, &EventIndex,
+    ext_interface_api g_interface = { sizeof(ext_interface_api), 2, &RegisterFunction, &SetEventNames, &EventIndex,
                                       &SignalEvent, &SetLoad, &Execute };
 
     /// A script context built again: the event table from the client's names and what the DLL adds, then the load.
@@ -221,6 +248,15 @@ namespace
         const char* const* names = own.data();
         uint32_t           count = static_cast<uint32_t>(own.size());
         if (g_eventNames) g_eventNames(where, &names, &count);
+        // A table that is shorter, or whose first names are not the client's own pointers, is refused whole.
+        bool followed = names && count >= own.size();
+        for (size_t i = 0; followed && i < own.size(); ++i) followed = names[i] == own[i];
+        if (!followed)
+        {
+            ++g_refusedTables;
+            names = own.data();
+            count = static_cast<uint32_t>(own.size());
+        }
         g_events.assign(names, names + count);
         if (g_load) g_load(where, 0, toc, nullptr);
         if (g_load) g_load(where, 1, toc, nullptr);
@@ -301,15 +337,25 @@ namespace
     }
 
     std::map<std::string, std::string> g_archive;
-    int ReadArchive(const char* name, uint32_t maxSize, void (*write)(void*, const void*, uint32_t), void* user)
+    std::vector<uint32_t> g_readFlags; ///< the flags of each read
+    bool                  g_reading = false; ///< inside a read: the client holds the file
+    int                   g_calledBack = 0;  ///< calls of a table made from inside the write of a read
+    int ReadArchive(const char* name, uint32_t flags, uint32_t maxSize, void (*write)(void*, const void*, uint32_t), void* user)
     {
+        g_readFlags.push_back(flags);
+        if (g_reading) ++g_calledBack;
         const auto found = g_archive.find(name);
         if (found == g_archive.end()) return 1;
         if (found->second.size() > maxSize) return 2;
+        g_reading = true;
         if (!found->second.empty()) write(user, found->second.data(), static_cast<uint32_t>(found->second.size()));
+        g_reading = false;
         return 0;
     }
-    ext_files_api g_files = { sizeof(ext_files_api), 1, &ReadArchive };
+    int  FileExists(const char* name, uint32_t) { return g_archive.count(name) ? 1 : 0; }
+    int  g_resolvers = 0;
+    void SetResolver(ext_file_resolver) { ++g_resolvers; }
+    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver };
 
     // ---- the table of ext_host_start ----
 
@@ -327,14 +373,19 @@ namespace
     void           SetFrame(void (*fn)(void)) { g_frame = fn; ++g_setCalls; }
     int32_t        InHostCode() { return 0; }
     void           SetStage(void (*fn)(uint32_t)) { g_stage = fn; ++g_setCalls; }
+    bool           g_older = false; ///< a client of before: its tables are given whatever the version asked for
+    std::map<std::string, uint32_t> g_asked; ///< the version each table was asked with
     const void*    Get(const char* name, uint32_t version)
     {
-        if (version != 1 || g_lacks == name) return nullptr;
-        if (!std::strcmp(name, "lua")) return &g_lua;
-        if (!std::strcmp(name, "interface")) return &g_interface;
-        if (!std::strcmp(name, "net")) return &g_net;
-        if (!std::strcmp(name, "files")) return &g_files;
-        return nullptr;
+        g_asked[name] = version;
+        if (g_lacks == name) return nullptr;
+        const void*    table = nullptr;
+        uint32_t       has   = 0;
+        if (!std::strcmp(name, "lua")) table = &g_lua, has = g_lua.version;
+        if (!std::strcmp(name, "interface")) table = &g_interface, has = g_interface.version;
+        if (!std::strcmp(name, "net")) table = &g_net, has = g_net.version;
+        if (!std::strcmp(name, "files")) table = &g_files, has = g_files.version;
+        return g_older || version == has ? table : nullptr;
     }
     ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
 
@@ -399,6 +450,17 @@ namespace
         CHECK(Count("loaded at engine start") == 1);
         CHECK(Logged("scripted-a: loaded") && Logged("scripted-b: loaded") && !Logged("scripted-a: no wxl."));
         CHECK(g_functions.size() >= 16 && g_eventNames && g_load && g_receive);
+        // Each table was asked for with its own version.
+        CHECK(g_asked["lua"] == 1 && g_asked["interface"] == 2 && g_asked["net"] == 1 && g_asked["files"] == 2 && g_resolvers == 0);
+
+        // The main thread is the one that called the start: before any table of names or load, the services refuse
+        // another thread.
+        {
+            const auto off = reinterpret_cast<int (*)(void*)>(GetProcAddress(GetModuleHandleA("scripted-a.dll"), "Test_OffThread"));
+            CHECK(off && off(&g_state) == 0);
+            CHECK(Logged("interface: AddEvent called by 'core' from thread") && Logged("lua-values: ReadValue called by 'core' off the main thread") &&
+                  Logged("files: Read of 'Data\\note.txt' called by 'core' off the main thread"));
+        }
 
         // The glue screens: the declared events after the client's own, a load told to the handlers.
         BuildInterface(1, { "SHOW", "HIDE", "UPDATE" }, "Interface\\GlueXML\\GlueXML.toc");
@@ -408,6 +470,11 @@ namespace
 
         // A function call, and whose code the core sees inside and outside it.
         CHECK(Call("TA_Add", { fakelua::Number(2), fakelua::Number(3) }).Printed() == "5.0");
+        // A count of results that is not one of the values pushed: a script error that names the function.
+        CHECK(Call("TA_Miscount", { fakelua::Number(1) }).Printed() == "'one'" && Call("TA_Miscount", { fakelua::Number(2) }).Printed() == "2.0,'one'");
+        CHECK(Call("TA_Miscount", { fakelua::Number(-1) }).Printed() == "error Test.lua:7: TA_Miscount: it answered -1 result(s) with 2 value(s) on its stack");
+        CHECK(Call("TA_Miscount", { fakelua::Number(3) }).Printed() == "error Test.lua:7: TA_Miscount: it answered 3 result(s) with 2 value(s) on its stack");
+        CHECK(SelfOf("scripted-a.dll") == 0 && !g_jump && g.stack.empty());
         const std::string a = Call("TA_Self").Printed(), b = Call("TB_Self").Printed();
         CHECK(a != b && a != "0.0" && b != "0.0");
         CHECK(SelfOf("scripted-a.dll") == 0);
@@ -452,6 +519,34 @@ namespace
         CHECK(Call("TA_Signal", { fakelua::Number(2) }).Printed() == "0.0" && g_signals.size() == 1 && g_signals[0] == "TEST_EVENT_A(1.0,2.0)");
         CHECK(Call("TA_Signal", { fakelua::Number(-1) }).Printed() != "0.0" && g_signals.size() == 1);
         CHECK(Logged("interface: event TEST_EVENT_A is not raised, 'scripted-a' raised a script error in its arguments: Test.lua:7: no arguments"));
+        // A script error while the event's name is pushed, outside any script function: from a frame, then during
+        // a load notice under an addon's taint. It comes back as a status; nothing is raised, and the stack, the
+        // taint and the current owner are as before. Then the same event goes through.
+        {
+            const HMODULE module = GetModuleHandleA("scripted-a.dll");
+            const auto    arm    = reinterpret_cast<void (*)(int)>(GetProcAddress(module, "Test_Arm"));
+            const auto    last   = reinterpret_cast<int (*)(void)>(GetProcAddress(module, "Test_LastSignal"));
+            CHECK(arm && last);
+            const std::vector<const char*> glue = { "SHOW", "HIDE", "UPDATE" };
+            for (int moment = 1; arm && last && moment <= 2; ++moment)
+            {
+                const char* const taint = moment == 2 ? "SomeAddon" : nullptr;
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    const size_t signals = g_signals.size();
+                    arm(moment);
+                    g_taint = taint;
+                    if (pass == 0) g.failAt = g.allocations + 1;
+                    if (moment == 1) g_frame();
+                    else BuildInterface(1, glue, "Interface\\GlueXML\\GlueXML.toc");
+                    g.failAt = 0;
+                    CHECK(last() == (pass == 0 ? WXL_E_INVALID_ARGUMENT : WXL_OK) && g_signals.size() == signals + static_cast<size_t>(pass));
+                    CHECK(!g_jump && g_taint == taint && g.stack.empty() && g.base == 0 && SelfOf("scripted-a.dll") == 0);
+                    g_taint = nullptr;
+                }
+            }
+            CHECK(Count("interface: event TEST_EVENT_A is not raised, a script error was raised while it was pushed: Test.lua:7: not enough memory") == 2);
+        }
         CHECK(g.stack.empty());
 
         // A file: read whole, refused above the limit, absent, empty.
@@ -459,6 +554,9 @@ namespace
         CHECK(Call("TA_ReadFile", { fakelua::String("Data\\large.txt"), fakelua::Number(64) }).Printed() == fakelua::Print(fakelua::Number(WXL_E_DENIED)) + ",''");
         CHECK(Call("TA_ReadFile", { fakelua::String("Data\\none.txt"), fakelua::Number(64) }).Printed() == fakelua::Print(fakelua::Number(WXL_E_NOT_FOUND)) + ",''");
         CHECK(Call("TA_ReadFile", { fakelua::String("Data\\empty.txt"), fakelua::Number(64) }).Printed() == "0.0,''");
+        // Every read asked for the copy the client would open, and nothing of the client was called from inside one.
+        CHECK(!g_readFlags.empty() && g_calledBack == 0);
+        for (const uint32_t flags : g_readFlags) CHECK(flags == 0);
 
         // A message received by the one that took its opcode, and sent back; one nobody took is left to the client.
         g_connected = true;
@@ -466,10 +564,10 @@ namespace
         CHECK(g_sent.size() == 1 && g_sent[0].opcode == 0x710 && g_sent[0].body == "ping");
         CHECK(Receive(0x7FF, "nobody") == 0 && Receive(0x10, "stock") == 0);
 
-        // The frames: OnUpdate.
+        // The frames: OnUpdate. Two were told above, for the event raised from a frame.
         g_frame();
         g_frame();
-        CHECK(Logged("scripted-a: tick 1, dt ok") && Logged("scripted-b: tick 2, dt ok") && Count("wxl-test-current: tick") == 4);
+        CHECK(Logged("scripted-a: tick 1, dt ok") && Logged("scripted-b: tick 2, dt ok") && Count("wxl-test-current: tick") == 8);
 
         // A fault in a script function: a script error, that extension alone disabled, the owner and the stack as before.
         {
@@ -533,7 +631,7 @@ namespace
         g_frame();
         g_log(nullptr, "late", 0, "a line after the tables were closed");
         CHECK(Logged("late: a line after the tables were closed"));
-        CHECK(g_trapped == 0);
+        CHECK(g_trapped == 0 && g_wrongUses == 0 && g_refusedTables == 0);
         g_stage(3);
         g_stop();
         CHECK(Count("unloaded, the last loaded first") == 1 && Logged("wxl-core stopped"));
@@ -604,6 +702,31 @@ namespace
         CHECK(g_trapped == 0 && FreeLibrary(g_dll));
     }
 
+    // ---- a client of before ----
+
+    void Older()
+    {
+        // Its "interface" and "files" tables carry version 1, and it gives them whatever the version asked for.
+        g_older             = true;
+        g_interface.version = 1;
+        g_files.version     = 1;
+        g_archive["Data\\note.txt"] = "hello";
+        StageScripted("scripted-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count("host: wxl.interface is not published") == 1 && Count("host: wxl.files is not published") == 1 &&
+              Count("host: wxl.lua is not published") == 1 && !Logged("host: wxl.net "));
+        CHECK(Logged("scripted-a: no wxl.interface") && Logged("scripted-a: no wxl.files") && Logged("scripted-a: no wxl.lua") &&
+              !Logged("scripted-a: no wxl.net") && Logged("scripted-a: loaded"));
+        // Nothing of the two tables was called: no function registered, no callback given, no file read.
+        CHECK(g_functions.empty() && !g_eventNames && !g_load && g_readFlags.empty() && g_receive);
+        g_frame();
+        g_stage(3);
+        g_stop();
+        CHECK(!GetModuleHandleA("scripted-a.dll") && FreeLibrary(g_dll));
+    }
+
     // ---- an extension given by path ----
 
     int Given(const std::string& path)
@@ -653,7 +776,7 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc < 6)
     {
-        std::printf("usage: wxl-client-stand-in <full|refused|missing|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
+        std::printf("usage: wxl-client-stand-in <full|refused|missing|older|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -700,6 +823,7 @@ int main(int argc, char** argv)
     if (mode == "full") Full();
     else if (mode == "refused") Refused();
     else if (mode == "missing") MissingTable();
+    else if (mode == "older") Older();
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

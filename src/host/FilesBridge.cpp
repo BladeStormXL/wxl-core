@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The wxl.files service over a 64-bit client's "files" table: the client reads the whole file and hands its bytes
-// over in one call, which goes to the caller's sink as the caller's code. A fault in the sink is caught before any
-// frame of the client is left.
+// The wxl.files service over a 64-bit client's "files" table: the client reads the whole file, the copy it would open
+// itself, and hands its bytes over in one call, which goes to the caller's sink as the caller's code. A fault in the
+// sink is caught before any frame of the client is left. The client is in the middle of its read then: nothing here
+// calls a function of its tables or raises a script error, and what a fault takes back from the extension is the
+// core's own lists.
 
 #include "host/Bridges.hpp"
 
@@ -55,7 +57,7 @@ namespace
         }
         if (!owners::Running(owner)) return WXL_E_DENIED;
         Reading r{ owner, sink, nullptr, 0, false };
-        switch (cf::Read(name, maxSize, &Write, &r))
+        switch (cf::Read(name, 0, maxSize, &Write, &r))
         {
             case cf::kOk:       return r.faulted ? WXL_E_DENIED : WXL_OK;
             case cf::kNotFound: return WXL_E_NOT_FOUND;

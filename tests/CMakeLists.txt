@@ -123,7 +123,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in ExtensionHost wxl-test-scripted wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
-        foreach(mode full refused missing given)
+        foreach(mode full refused missing older given)
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:ExtensionHost>" "${client_built}"
                              "${CMAKE_CURRENT_BINARY_DIR}/built/current" "${CMAKE_CURRENT_BINARY_DIR}/scratch-client-${mode}"

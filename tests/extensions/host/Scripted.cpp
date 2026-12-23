@@ -101,6 +101,14 @@ namespace
         return 1;
     }
 
+    /// Miscount(n): pushes one value and answers n results.
+    int __cdecl Miscount(void* state)
+    {
+        const int count = static_cast<int>(g_lua->ToNumber(state, 1));
+        g_lua->PushString(state, "one");
+        return count;
+    }
+
     int __cdecl Late(void* state)
     {
         g_lua->PushString(state, "late");
@@ -161,13 +169,25 @@ namespace
         g_net->Send(opcode + 0x10, data, size);
     }
 
+    int g_armed      = 0;    ///< 1: raise the event at the next frame; 2: at the next load notice
+    int g_lastSignal = -100; ///< what that Signal answered
+
+    void SignalWhenArmed(int moment)
+    {
+        if (g_armed != moment || !g_ui) return;
+        g_armed      = 0;
+        g_lastSignal = g_ui->Signal(g_event, nullptr, nullptr);
+    }
+
     void __cdecl OnLoad(void*, const WXL_InterfaceLoad* load)
     {
         g_api->Log(WXL_LOG_INFO, g_name, "load of %u, moment %u, %s", load->where, load->when, load->toc);
+        SignalWhenArmed(2);
     }
 
     void __cdecl OnUpdate(void*, const void* args)
     {
+        SignalWhenArmed(1);
         const auto* update = static_cast<const wxl::events::UpdateArgs*>(args);
         if (++g_ticks <= 2) g_api->Log(WXL_LOG_INFO, g_name, "tick %u, dt %s", g_ticks, update->dt >= 0 ? "ok" : "negative");
     }
@@ -187,6 +207,60 @@ namespace
         g_lua->RegisterFunction(name, fn);
     }
 }
+
+namespace
+{
+    struct OffThread
+    {
+        void* state;
+        int   wrong;
+    };
+
+    void __cdecl Ignore(void*, const void*, unsigned int) {}
+    int __cdecl  PushNone(void*, void*) { return 0; }
+
+    /// Every call of the script and files services, from a thread that is not the client's: how many were not refused.
+    DWORD WINAPI CallOffThread(LPVOID context)
+    {
+        auto*               off    = static_cast<OffThread*>(context);
+        WXL_InterfaceEvent  event  = 0;
+        const WXL_LuaValue* values = nullptr;
+        uint32_t            count  = 0;
+        WXL_LuaValue        one{};
+        const WXL_ByteSink  sink{ nullptr, &Ignore };
+        if (g_ui)
+        {
+            off->wrong += g_ui->AddEvent("TEST_EVENT_OFF_THREAD", WXL_INTERFACE_GAME, &event) != WXL_E_DENIED;
+            off->wrong += g_ui->EventReady(g_event) != 0;
+            off->wrong += g_ui->Signal(g_event, &PushNone, nullptr) != WXL_E_DENIED;
+            off->wrong += g_ui->AddScript("off-thread", "", WXL_INTERFACE_GAME, WXL_INTERFACE_AFTER_LOAD) != WXL_E_DENIED;
+            off->wrong += g_ui->OnLoad(WXL_INTERFACE_GAME, &OnLoad, nullptr) != WXL_E_DENIED;
+        }
+        if (g_values)
+        {
+            off->wrong += g_values->ReadValue(off->state, 1, 0, 0, &values, &count) != WXL_E_DENIED;
+            off->wrong += g_values->PushValue(off->state, &one, 1) != WXL_E_DENIED;
+            off->wrong += g_values->IsSecure(off->state) != 0;
+        }
+        if (g_files) off->wrong += g_files->Read("Data\\note.txt", 64, &sink) != WXL_E_DENIED;
+        return 0;
+    }
+}
+
+/// For the test: how many calls of the services another thread was not refused; -1 when the thread did not run.
+extern "C" WXL_EXPORT int Test_OffThread(void* state)
+{
+    OffThread    off{ state, 0 };
+    const HANDLE thread = CreateThread(nullptr, 0, &CallOffThread, &off, 0, nullptr);
+    if (!thread) return -1;
+    const bool ended = WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0;
+    CloseHandle(thread);
+    return ended ? off.wrong : -1;
+}
+
+/// For the test: raises this extension's event outside any script function, at the next frame (1) or load notice (2).
+extern "C" WXL_EXPORT void Test_Arm(int moment) { g_armed = moment, g_lastSignal = -100; }
+extern "C" WXL_EXPORT int  Test_LastSignal(void) { return g_lastSignal; }
 
 /// For the test: the owner the core sees when this DLL is entered without it.
 extern "C" WXL_EXPORT uint32_t Test_Self(void) { return g_api ? g_api->Self() : 0xFFFFFFFF; }
@@ -209,6 +283,7 @@ extern "C" WXL_EXPORT int WXL_CDECL WXL_Load(const WXL_Api* api)
     if (g_lua)
     {
         Function("Add", &Add);
+        Function("Miscount", &Miscount);
         Function("Fail", &Fail);
         Function("Crash", &Crash);
         Function("Self", &Self);

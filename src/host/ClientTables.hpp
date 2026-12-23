@@ -4,9 +4,11 @@
 // one that names a member of them, and the rest of the host calls the functions of wxl::host::client below. A member
 // the client renames is then renamed here alone; a layout that moves stops the build at the sizes.
 //
-// Every function of every table is called on the main thread, the one that called ext_host_start. What `get` answered
-// works until the call of the closing stage has returned (until ext_host_stop when that stage is never told): the
-// tables are then let go (Release), and each function below does nothing and answers 0, null, or what it says.
+// Every function of every table is called on the main thread, the one that called ext_host_start; from another one
+// the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files". What
+// `get` answered works until the call of the closing stage has returned (until ext_host_stop when that stage is never
+// told): the tables are then let go (Release), and each function below does nothing and answers 0, null, or what it
+// says.
 
 #pragma once
 
@@ -33,8 +35,8 @@ extern "C"
         const void* (*get)(const char* name, uint32_t version);
     };
 
-    /// A function the client calls from its Lua: the arguments are 1 to top, the answer how many values from the top
-    /// are its results.
+    /// A function the client calls from its Lua, on a frame of its own: the arguments are 1 to top, the answer how
+    /// many values from the top are its results, or -1 to raise the value on top as a script error.
     using ext_lua_fn = int (*)(void* state, void* user);
 
     struct ext_lua_api
@@ -87,12 +89,17 @@ extern "C"
         void (*set_character_create)(void (*fn)(void));
     };
 
+    /// Writes another name into `other` (`size` bytes) and answers nonzero for the client to look for that one.
+    using ext_file_resolver = int (*)(const char* name, char* other, uint32_t size);
+
     struct ext_files_api
     {
         uint32_t struct_size;
         uint32_t version;
-        int (*read)(const char* name, uint32_t max_size, void (*write)(void* user, const void* bytes, uint32_t size),
-                    void* user);
+        int (*read)(const char* name, uint32_t flags, uint32_t max_size,
+                    void (*write)(void* user, const void* bytes, uint32_t size), void* user);
+        int (*exists)(const char* name, uint32_t flags);
+        void (*set_resolver)(ext_file_resolver fn);
     };
 }
 
@@ -101,11 +108,14 @@ static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_lua_api) == 176 && offsetof(ext_lua_api, as_own) == 168);
 static_assert(sizeof(ext_interface_api) == 56);
 static_assert(sizeof(ext_net_api) == 48);
-static_assert(sizeof(ext_files_api) == 16);
+static_assert(sizeof(ext_files_api) == 32 && offsetof(ext_files_api, set_resolver) == 24);
 
 namespace wxl::host::client
 {
     constexpr uint32_t kAbi = 1;
+
+    /// The version each table is asked for, and carries.
+    constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -125,21 +135,22 @@ namespace wxl::host::client
         return api && api->abi == kAbi && api->struct_size >= sizeof(ext_host_api);
     }
 
-    /// One table of the client: null when it has none of that name and version, or a shorter one than declared here.
+    /// One table of the client: null when it has none of that name and version, one that carries another version,
+    /// or a shorter one than declared here.
     template <class Table>
-    const Table* Get(const char* name)
+    const Table* Get(const char* name, uint32_t version)
     {
-        const auto* table = static_cast<const Table*>(g_host->get(name, 1));
-        return table && table->version == 1 && table->struct_size >= sizeof(Table) ? table : nullptr;
+        const auto* table = static_cast<const Table*>(g_host->get(name, version));
+        return table && table->version == version && table->struct_size >= sizeof(Table) ? table : nullptr;
     }
 
     inline void Bind(const ext_host_api* api)
     {
         g_host      = api;
-        g_lua       = Get<ext_lua_api>("lua");
-        g_interface = Get<ext_interface_api>("interface");
-        g_net       = Get<ext_net_api>("net");
-        g_files     = Get<ext_files_api>("files");
+        g_lua       = Get<ext_lua_api>("lua", kLuaVersion);
+        g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
+        g_net       = Get<ext_net_api>("net", kNetVersion);
+        g_files     = Get<ext_files_api>("files", kFilesVersion);
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
@@ -188,13 +199,17 @@ namespace wxl::host::client
 
         /// Calls fn(state, user) in a protected call, through a function of the client's own code. The top `args`
         /// values are its arguments and are removed. Answers the number of results, now on top, or -1 with the error
-        /// value on top. An error's jump crosses the frames of `fn`. The taint is left as found.
+        /// value on top: a script error raised in `fn`, an answer of -1 from it (the value on its top is the error),
+        /// or more results than its stack holds. A wrong use (no function, `args` under 0 or above the top) answers
+        /// -1 with a message on top and calls nothing. An error's jump crosses the frames of `fn`. The taint is left
+        /// as found.
         inline int Protect(void* s, int args, Function fn, void* user) { return g_lua ? g_lua->protect(s, args, fn, user) : 0; }
 
         /// Nonzero when no addon's taint is on the code that runs.
         inline int IsSecure(void* s) { return g_lua ? g_lua->is_secure(s) : 0; }
 
-        /// Runs fn(user) as the client's own code: the taint set aside, then put back as found.
+        /// Runs fn(user) as the client's own code: the taint set aside, unable to rise while it runs, then put back
+        /// as found. `fn` must return: a script error that left it would leave the taint aside.
         inline void AsOwn(void (*fn)(void*), void* user) { if (g_lua) g_lua->as_own(fn, user); }
     }
 
@@ -203,14 +218,17 @@ namespace wxl::host::client
         /// The values of `where`, the same as the wxl.interface service's.
         constexpr uint32_t kGlue = 1, kGame = 2, kAddon = 4;
 
-        /// A global function in every script context from now on, the one in place included. The client calls
-        /// fn(state, user) from a function of its own; an answer of -1 raises the value on top as the script error.
+        /// A global function in every script context from now on, the one in place included; the client writes it
+        /// again, over its own functions, before the first file of each glue and game load. The client calls
+        /// fn(state, user) from a function of its own, unprotected: Protect is the first thing `fn` does. An answer of
+        /// -1 raises the value on top as the script error.
         inline int RegisterFunction(const char* name, lua::Function fn, void* user)
         {
             return g_interface ? g_interface->register_function(name, fn, user) : 0;
         }
         /// `fn` sees each table of event names before the client makes its events of it, and may put a longer one
-        /// in place, the client's names first and unmoved. Null: none.
+        /// in place, the client's names first and unmoved: the same pointers. A table that does not follow this is
+        /// refused whole. The client copies the added names during the call. Null: none.
         inline void SetEventNames(void (*fn)(uint32_t where, const char* const** names, uint32_t* count))
         {
             if (g_interface) g_interface->set_event_names(fn);
@@ -218,7 +236,8 @@ namespace wxl::host::client
         inline int32_t EventIndex(const char* name, int32_t hint) { return g_interface ? g_interface->event_index(name, hint) : -1; }
         /// On the stack the event's name then its arguments, `count` counting both; they stay there.
         inline void SignalEvent(void* s, uint32_t index, int count) { if (g_interface) g_interface->signal_event(s, index, count); }
-        /// `fn` is called before the first file of a load (`after` 0) and after its last (1). Null: none.
+        /// `fn` is called before the first file of a load (`after` 0) and after its last (1), as the client's own
+        /// code. Null: none.
         inline void SetLoad(void (*fn)(uint32_t where, int after, const char* toc, const char* addon))
         {
             if (g_interface) g_interface->set_load(fn);
@@ -243,10 +262,23 @@ namespace wxl::host::client
     {
         enum : int { kOk = 0, kNotFound = 1, kTooLarge = 2, kNotRead = 3 };
 
-        /// The whole file in one call of `write`, none for an empty file.
-        inline int Read(const char* name, uint32_t maxSize, void (*write)(void*, const void*, uint32_t), void* user)
+        /// For Read and Exists: the file of this very name, the resolver of names not asked.
+        constexpr uint32_t kRaw = 1;
+        /// The size of `other` in a resolver of names.
+        constexpr uint32_t kNameSize = 260;
+
+        /// The whole file in one call of `write`, none for an empty file; with no flag, the copy the client itself
+        /// would open. Any thread. `write` runs while the client reads: it raises no script error and calls no
+        /// function of the client.
+        inline int Read(const char* name, uint32_t flags, uint32_t maxSize, void (*write)(void*, const void*, uint32_t),
+                        void* user)
         {
-            return g_files ? g_files->read(name, maxSize, write, user) : kNotFound;
+            return g_files ? g_files->read(name, flags, maxSize, write, user) : kNotFound;
         }
+        /// Nonzero when the client would find the file. Any thread.
+        inline int Exists(const char* name, uint32_t flags) { return g_files ? g_files->exists(name, flags) : 0; }
+        /// One resolver for every name the client looks for; it runs on any thread, two at once. Null: none. Main
+        /// thread, never from a resolver.
+        inline void SetResolver(ext_file_resolver fn) { if (g_files) g_files->set_resolver(fn); }
     }
 }
