@@ -11,6 +11,8 @@
 //  - A fault in the extension's function is caught by the inner guard, before any frame of the client's Lua is left:
 //    the extension is disabled and Trampoline raises a script error.
 //  - The function of a disabled extension is not called: a script error says so.
+//  - The count the function answers is checked against its stack: a negative one, or more than the values there, is
+//    a script error that names the function. The client would take -1 as the order to raise the value on top.
 // No frame the jump crosses holds an object with a destructor.
 
 #include "host/Bridges.hpp"
@@ -83,6 +85,14 @@ namespace
         {
             char message[160];
             std::snprintf(message, sizeof message, "%s: its extension faulted and is disabled", c->entry->name);
+            lua::Error(state, message);
+        }
+        const int held = lua::Top(state);
+        if (c->results < 0 || c->results > held)
+        {
+            char message[160];
+            std::snprintf(message, sizeof message, "%s: it answered %d result(s) with %d value(s) on its stack", c->entry->name,
+                          c->results, held);
             lua::Error(state, message);
         }
         return c->results;
