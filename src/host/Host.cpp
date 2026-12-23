@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ExtensionHost.dll: the core for a 64-bit client that loads it by itself and gives it its tables. The client calls
+// ext_host_start once, early in its start, then tells its stages and each frame; the extensions of Extensions\ load
+// at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says it is closing.
+//
+// The host opens no table of the client's world of entities and gives the client no call guard: its guard is the
+// owners' (runtime/Owners.hpp), around each call it makes into an extension. A line logged through such a table goes
+// to the core's log, which is safe from any thread.
+//
+// The client guards none of its calls into this DLL: a fault in a function of this file ends the client.
+
+#include "host/Bridges.hpp"
+#include "host/ClientTables.hpp"
+
+#include "common/Log.hpp"
+#include "engine/events/Event.hpp"
+#include "runtime/extensions/Extensions.hpp"
+#include "wxl/abi/Common.h"
+
+#include <windows.h>
+
+namespace
+{
+    namespace client = wxl::host::client;
+    namespace ext    = wxl::runtime::extensions;
+    namespace ev     = wxl::events;
+
+    bool     g_ran      = false; ///< ext_host_start was accepted once: it is not accepted again
+    bool     g_started  = false; ///< between an accepted start and the stop
+    bool     g_unloaded = false;
+    int64_t  g_lastFrame = 0; ///< the performance counter at the last frame; 0 before the first
+
+    void Missing(bool published, const char* service, const char* tables)
+    {
+        if (!published) WLOG_WARN("host: %s is not published: the client lacks %s", service, tables);
+    }
+
+    /// The extensions go while the client's tables still answer, then the tables are let go: the services answer
+    /// that they are not available and nothing of the client behind `get` is read again. Once.
+    void Unload()
+    {
+        if (g_unloaded) return;
+        g_unloaded = true;
+        ext::Unload();
+        wxl::host::WithdrawNet();
+        wxl::host::WithdrawInterface();
+        wxl::host::WithdrawLuaValues();
+        wxl::host::ArchivesClosed();
+        client::Release();
+    }
+
+    /// A line of an extension table of the client. Any thread, two at once, and possibly after the table is closed:
+    /// `table` is never read, the name is the one given, and the log takes its own lock.
+    void OnLog(const ext_api*, const char* name, int32_t level, const char* text)
+    {
+        const wxl::log::Level severity = level >= 2 ? wxl::log::Level::Error
+                                         : level == 1 ? wxl::log::Level::Warn : wxl::log::Level::Info;
+        if (wxl::log::Enabled(severity)) wxl::log::Write(severity, "%s: %s", name ? name : "extension", text ? text : "");
+    }
+
+    void OnStage(uint32_t stage)
+    {
+        switch (stage)
+        {
+            case client::kStageArchives: ext::LoadBeforeArchives(); break;
+            case client::kStageEngine:
+                wxl::host::ArchivesOpen();
+                ext::LoadEngine();
+                break;
+            case client::kStageClosing:
+                WLOG_INFO("host: the client is closing");
+                Unload();
+                break;
+            default: break; // a later client may tell more
+        }
+    }
+
+    /// Once in every frame, login screen included: OnUpdate, each handler under its owner's guard.
+    void OnFrame()
+    {
+        if (g_unloaded) return;
+        LARGE_INTEGER now, frequency;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&frequency);
+        const float dt = g_lastFrame ? float(double(now.QuadPart - g_lastFrame) / double(frequency.QuadPart)) : 0.0f;
+        g_lastFrame    = now.QuadPart;
+        const ev::UpdateArgs args{ dt, GetTickCount() };
+        ev::Emit<ev::Event::OnUpdate>(args);
+    }
+}
+
+extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
+{
+    // Refused before anything is opened or started: nothing to stop, nothing to give back.
+    if (g_ran || !client::Accepts(api)) return 0;
+    g_ran = g_started = true;
+    wxl::log::Open("Logs\\wxl-core.log");
+    WLOG_INFO("wxl-core starting as the extension host of a 64-bit client (build %s %s)", __DATE__, __TIME__);
+
+    client::Bind(api);
+    ext::Install();
+    Missing(wxl::host::PublishLua(), "wxl.lua", "the \"lua\" or the \"interface\" table");
+    Missing(wxl::host::PublishInterface(), "wxl.interface", "the \"interface\" or the \"lua\" table");
+    Missing(wxl::host::PublishLuaValues(), "wxl.lua-values", "the \"lua\" table");
+    Missing(wxl::host::PublishNet(), "wxl.net", "the \"net\" table");
+    Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");
+
+    client::SetLog(&OnLog);
+    client::SetStage(&OnStage);
+    client::SetFrame(&OnFrame);
+    ext::LoadStartup();
+    return 1;
+}
+
+extern "C" WXL_EXPORT void ext_host_stop(void)
+{
+    if (!g_started) return;
+    g_started = false;
+    Unload(); // only when the closing stage was never told
+    client::SetFrame(nullptr);
+    client::SetStage(nullptr);
+    client::SetLog(nullptr);
+    client::Unbind();
+    // A line that still arrives finds the log closed and is dropped.
+    wxl::log::Close("wxl-core stopped");
+}

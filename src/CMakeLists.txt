@@ -11,7 +11,7 @@ target_compile_definitions(wxl_common PRIVATE ${WXL_DEFS})
 
 # The common part: the log and the configuration, the owners and their guard, the event bus, the manifest and its
 # JSON, the loader and its stages, the services, the WXL_Api table, the settings store and service, the interface
-# service's registry. It includes no
+# service's registry, the net service's table. It includes no
 # client address and nothing of client/: a host that links it calls the load stages itself
 # (runtime/extensions/Extensions.hpp).
 set(WXL_CORE_COMMON_SRC
@@ -23,6 +23,8 @@ set(WXL_CORE_COMMON_SRC
     runtime/extensions/Loader.cpp
     runtime/extensions/Manifest.cpp
     runtime/extensions/Services.cpp
+    runtime/net/Messages.cpp
+    runtime/net/NetService.cpp
     runtime/script/Interface.cpp
     runtime/script/LuaValues.cpp
     runtime/settings/Command.cpp
@@ -37,6 +39,15 @@ target_include_directories(wxl_core_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(wxl_core_common PUBLIC WarcraftXL::sdk)
 target_compile_definitions(wxl_core_common PRIVATE ${WXL_DEFS})
 
+# ExtensionHost.dll: the common part behind the tables a 64-bit client gives the DLL it loads (host/).
+if(WXL_ARCH STREQUAL "x64")
+    file(GLOB WXL_HOST_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/*.cpp")
+    add_library(ExtensionHost SHARED ${WXL_HOST_SRC})
+    set_target_properties(ExtensionHost PROPERTIES OUTPUT_NAME "ExtensionHost" PREFIX "")
+    target_link_libraries(ExtensionHost PRIVATE wxl_core_common)
+    target_compile_definitions(ExtensionHost PRIVATE ${WXL_DEFS})
+endif()
+
 # The rest is the 32-bit client's.
 if(NOT WXL_ARCH STREQUAL "x86")
     return()
@@ -44,7 +55,7 @@ endif()
 
 # WarcraftXL.dll: the common part, and every other .cpp under src/ but common/ and patcher/.
 file(GLOB_RECURSE WXL_CORE_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
-list(FILTER WXL_CORE_SRC EXCLUDE REGEX "/src/common/|/src/patcher/")
+list(FILTER WXL_CORE_SRC EXCLUDE REGEX "/src/common/|/src/patcher/|/src/host/")
 list(REMOVE_ITEM WXL_CORE_SRC ${WXL_CORE_COMMON_SRC})
 
 add_library(WarcraftXL SHARED ${WXL_CORE_SRC})

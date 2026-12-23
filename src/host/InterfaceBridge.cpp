@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The wxl.interface service over a 64-bit client's "interface" and "lua" tables: the client tells each table of event
+// names and each load, the registry (runtime/script/Interface.hpp) answers.
+//
+// Raising. The event's name and its arguments are pushed as the client's own code, then the client dispatches. The
+// extension's push function runs contained, as a registered script function does (LuaBridge.cpp): the owners' guard,
+// the client's protected call, a function of ours, the owners' guard again, the extension's function.
+
+#include "host/Bridges.hpp"
+
+#include "common/Log.hpp"
+#include "host/ClientTables.hpp"
+#include "runtime/extensions/Services.hpp"
+#include "runtime/script/Interface.hpp"
+
+#include <cstring>
+
+namespace
+{
+    namespace lua    = wxl::host::client::lua;
+    namespace ui     = wxl::host::client::ui;
+    namespace iface  = wxl::runtime::iface;
+    namespace owners = wxl::runtime::owners;
+
+    static_assert(ui::kGlue == WXL_INTERFACE_GLUE && ui::kGame == WXL_INTERFACE_GAME && ui::kAddon == WXL_INTERFACE_ADDON);
+
+    /// One Signal in progress; a Signal made from inside another has its own.
+    struct Raising
+    {
+        uint32_t          index;
+        const char*       name;
+        owners::Id        owner;
+        WXL_PushArguments push;
+        void*             user;
+        void*             state;
+        void*             inner;    ///< the state the push runs with
+        int               said;     ///< the count `push` answered
+        int               status;   ///< the protected call's: the count of results, or -1
+        bool              returned; ///< `push` came back, without a fault
+        bool              miscount; ///< what it answered is not what it pushed
+        int               answer;
+    };
+
+    void CallPush(void* context)
+    {
+        auto* r = static_cast<Raising*>(context);
+        r->said = r->push(r->user, r->inner);
+    }
+
+    /// What the protected call calls. Its results are the arguments: the last `said` values pushed, and all of them
+    /// when the count answered is not one it can have pushed. A script error leaves it by a jump.
+    int PushTrampoline(void* state, void* context)
+    {
+        auto* r        = static_cast<Raising*>(context);
+        r->inner       = state;
+        r->returned    = owners::Call(r->owner, "WXL_PushArguments", &CallPush, r);
+        const int pushed = lua::Top(state);
+        if (!r->returned)
+        {
+            lua::SetTop(state, 0);
+            return 0;
+        }
+        if (r->said == pushed) return pushed;
+        r->miscount = true;
+        return r->said < 0 || r->said > pushed ? pushed : r->said;
+    }
+
+    void CallProtected(void* context)
+    {
+        auto* r   = static_cast<Raising*>(context);
+        r->status = lua::Protect(r->state, 0, &PushTrampoline, r);
+    }
+
+    /// Runs as the client's own code.
+    void RaiseOwn(void* context)
+    {
+        auto*       r     = static_cast<Raising*>(context);
+        void* const state = r->state;
+        const int   top   = lua::Top(state);
+        if (!lua::CheckStack(state, 4))
+        {
+            r->answer = WXL_E_INVALID_ARGUMENT;
+            return;
+        }
+        lua::PushLString(state, r->name, std::strlen(r->name));
+        if (r->push)
+        {
+            if (!owners::Call(r->owner, "WXL_InterfaceApi::Signal", &CallProtected, r))
+            {
+                // A fault outside the extension's function, in the protected call itself: its frames are gone.
+                WLOG_ERROR("interface: event %s: a fault in the protected call around the arguments of '%s'; the "
+                           "script state may not recover",
+                           r->name, owners::Name(r->owner));
+                r->answer = WXL_E_INVALID_ARGUMENT;
+            }
+            else if (r->status < 0)
+            {
+                const char* message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
+                WLOG_WARN("interface: event %s is not raised, '%s' raised a script error in its arguments: %s", r->name,
+                          owners::Name(r->owner), message ? message : "?");
+                r->answer = WXL_E_INVALID_ARGUMENT;
+            }
+            else if (!r->returned)
+                r->answer = WXL_E_INVALID_ARGUMENT; // the fault disabled the extension, and the log says so
+            else if (r->miscount)
+                WLOG_WARN("interface: event %s: '%s' answered %d argument(s) and pushed another count; %d passed", r->name,
+                          owners::Name(r->owner), r->said, lua::Top(state) - top - 1);
+        }
+        if (r->answer == WXL_OK) ui::SignalEvent(state, r->index, lua::Top(state) - top);
+        lua::SetTop(state, top);
+    }
+
+    int Raise(uint32_t index, const char* name, owners::Id owner, WXL_PushArguments push, void* user)
+    {
+        void* const state = lua::State();
+        if (!state) return WXL_E_NOT_FOUND;
+        Raising r{ index, name, owner, push, user, state, state, 0, 0, false, false, WXL_OK };
+        lua::AsOwn(&RaiseOwn, &r);
+        return r.answer;
+    }
+
+    int32_t IndexOf(const char* name, int32_t hint) { return ui::EventIndex(name, hint); }
+    void    Execute(const char* name, const char* source) { ui::Execute(source, name); }
+    void    AsOwn(void (*fn)(void*), void* context) { lua::AsOwn(fn, context); }
+
+    const iface::Host g_host = { &IndexOf, &Raise, &Execute, &AsOwn };
+
+    /// The client is about to make the events of an interface from `names`.
+    void OnEventNames(uint32_t where, const char* const** names, uint32_t* count)
+    {
+        if (!names || !count) return;
+        const char** table = const_cast<const char**>(*names);
+        uint32_t     n     = *count;
+        if (!iface::Extend(table, n, where)) return;
+        *names = table;
+        *count = n;
+    }
+
+    void OnLoad(uint32_t where, int after, const char* toc, const char* addon)
+    {
+        iface::Load(where, after ? WXL_INTERFACE_AFTER_LOAD : WXL_INTERFACE_BEFORE_LOAD, toc, addon);
+    }
+}
+
+namespace wxl::host
+{
+    bool PublishInterface()
+    {
+        if (!client::g_lua || !client::g_interface) return false;
+        iface::Bind(&g_host);
+        ui::SetEventNames(&OnEventNames);
+        ui::SetLoad(&OnLoad);
+        runtime::extensions::PublishInterface(WXL_INTERFACE_API_NAME, WXL_INTERFACE_API_VERSION,
+                                              const_cast<WXL_InterfaceApi*>(iface::Api()));
+        return true;
+    }
+
+    void WithdrawInterface()
+    {
+        ui::SetEventNames(nullptr);
+        ui::SetLoad(nullptr);
+        iface::Bind(nullptr);
+    }
+}

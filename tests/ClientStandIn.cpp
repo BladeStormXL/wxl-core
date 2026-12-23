@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// wxl-client-stand-in <mode> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
+// client. It loads the real DLL, gives it the table of ext_host_start and the four tables behind `get`, and tells it
+// stages, frames, interface loads and messages. Its script state is the stand-in of FakeLua.hpp with a protected call
+// whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension.
+//   full     every service, 1000 script errors, a fault, the closing stage then the stop
+//   refused  a start with another abi, one with a short table
+//   missing  a client without its "net" table; a stop the closing stage never came before
+//   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
+
+#include "host/ClientTables.hpp"
+#include "tests/FakeLua.hpp"
+#include "wxl/abi/Plugin.h"
+
+#include <windows.h>
+
+#include <csetjmp>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    int g_failures = 0;
+#define CHECK(cond) do { if (!(cond)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); ++g_failures; } } while (0)
+
+    using fakelua::g;
+    using fakelua::Value;
+
+    std::string g_root;
+
+    std::string ReadFile(const std::string& path)
+    {
+        std::ifstream     f(path, std::ios::binary);
+        std::stringstream s;
+        s << f.rdbuf();
+        return s.str();
+    }
+    std::string Log() { return ReadFile(g_root + "\\Logs\\wxl-core.log"); }
+    bool        Logged(const std::string& text) { return Log().find(text) != std::string::npos; }
+    /// Whether `first` comes before `second` in the log, both present.
+    bool LoggedInOrder(const std::string& first, const std::string& second)
+    {
+        const std::string log = Log();
+        const size_t      a = log.find(first), b = log.find(second);
+        return a != std::string::npos && b != std::string::npos && a < b;
+    }
+    size_t Count(const std::string& text)
+    {
+        const std::string log = Log();
+        size_t            n   = 0;
+        for (size_t at = log.find(text); at != std::string::npos; at = log.find(text, at + 1)) ++n;
+        return n;
+    }
+
+    void Stage(const std::string& name, const std::string& dll, const std::string& manifest)
+    {
+        const std::string dir = g_root + "\\Extensions\\" + name;
+        CreateDirectoryA(dir.c_str(), nullptr);
+        CHECK(CopyFileA(dll.c_str(), (dir + "\\" + name + ".dll").c_str(), FALSE));
+        std::ofstream f(dir + "\\wxl.json", std::ios::binary | std::ios::trunc);
+        f << manifest;
+    }
+    /// The manifest a build wrote, with `load` as its stage when given.
+    std::string ManifestOf(const std::string& path, const char* load = nullptr)
+    {
+        std::string text = ReadFile(path);
+        const size_t at  = text.find("\"arch\"");
+        if (load && at != std::string::npos) text.insert(at, std::string("\"load\" : \"") + load + "\", ");
+        return text;
+    }
+
+    // ---- the script state: FakeLua's stack, and a protected call whose errors jump ----
+
+    int         g_state;            ///< its address is the state
+    const char* g_taint = nullptr;  ///< whose code runs; null for the client's own
+    jmp_buf*    g_jump  = nullptr;  ///< the innermost protected call
+    int         g_trapped = 0;      ///< calls of a table after it was let go
+    const char* g_where = "Test.lua:7:";
+
+    struct Registered
+    {
+        std::string name;
+        ext_lua_fn  fn;
+        void*       user;
+    };
+    std::vector<Registered> g_functions; ///< what register_function was given: in every context, built again or not
+    int                     g_contexts = 0;
+
+    void* LuaState() { return &g_state; }
+    void  SetField(void* s, int index, const char* key)
+    {
+        const Value table = *fakelua::Slot(index);
+        const Value value = g.stack.back();
+        g.stack.pop_back();
+        fakelua::Set(table, fakelua::String(key), value);
+        (void)s;
+    }
+    /// Raises: the message with the position of the calling script, then the jump to the protected call.
+    void Error(void*, const char* message)
+    {
+        if (!g_jump)
+        {
+            std::printf("FATAL a script error outside a protected call: %s\n", message);
+            ExitProcess(86);
+        }
+        {
+            const std::string text = std::string(g_where) + " " + message;
+            g.stack.push_back(fakelua::String(text));
+        }
+        longjmp(*g_jump, 1);
+    }
+    void RaiseMemory() { Error(nullptr, "not enough memory"); }
+
+    struct Frame
+    {
+        size_t      base, newBase;
+        jmp_buf*    jump;
+        const char* taint;
+    };
+    int Protect(void* s, int args, ext_lua_fn fn, void* user)
+    {
+        static Frame frames[64];
+        static int   depth = 0;
+        Frame&       frame = frames[depth++];
+        frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint };
+        jmp_buf here;
+        int     answer;
+        if (setjmp(here) == 0)
+        {
+            g_jump = &here;
+            g.base = frame.newBase;
+            answer = fn(s, user);
+            // The results, from the top, take the place of the arguments.
+            const size_t first = g.stack.size() - static_cast<size_t>(answer);
+            g.stack.erase(g.stack.begin() + static_cast<ptrdiff_t>(frame.newBase), g.stack.begin() + static_cast<ptrdiff_t>(first));
+        }
+        else
+        {
+            const Value error = g.stack.back();
+            g.stack.resize(frame.newBase);
+            g.stack.push_back(error);
+            answer = -1;
+        }
+        g.base  = frame.base;
+        g_jump  = frame.jump;
+        g_taint = frame.taint;
+        --depth;
+        return answer;
+    }
+    int  IsSecure(void*) { return g_taint == nullptr; }
+    void AsOwn(void (*fn)(void*), void* user)
+    {
+        const char* found = g_taint;
+        g_taint           = nullptr;
+        fn(user);
+        g_taint = found;
+    }
+
+    ext_lua_api g_lua = {
+        sizeof(ext_lua_api), 1, &LuaState, &fakelua::GetTop, &fakelua::SetTop, &fakelua::CheckStack, &fakelua::Type,
+        &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &fakelua::Next, &fakelua::RawGetI, &fakelua::RawSet,
+        &SetField, &fakelua::PushNil, &fakelua::PushBoolean, &fakelua::PushNumber, &fakelua::PushLString,
+        &fakelua::CreateTable, &Error, &Protect, &IsSecure, &AsOwn,
+    };
+
+    // ---- the interface ----
+
+    void (*g_eventNames)(uint32_t, const char* const**, uint32_t*)    = nullptr;
+    void (*g_load)(uint32_t, int, const char*, const char*)           = nullptr;
+    std::vector<std::string> g_events;   ///< the event table in place
+    std::vector<std::string> g_signals;  ///< "NAME(arg,arg)" for each event raised
+    std::vector<std::string> g_executed; ///< "name|source" for each script run
+    bool                     g_stopped = false;
+
+    int RegisterFunction(const char* name, ext_lua_fn fn, void* user)
+    {
+        for (Registered& known : g_functions)
+            if (known.name == name)
+            {
+                known.fn   = fn;
+                known.user = user;
+                return 1;
+            }
+        g_functions.push_back(Registered{ name, fn, user });
+        return 1;
+    }
+    void    SetEventNames(void (*fn)(uint32_t, const char* const**, uint32_t*)) { g_eventNames = fn; }
+    int32_t EventIndex(const char* name, int32_t hint)
+    {
+        if (hint >= 0 && static_cast<size_t>(hint) < g_events.size() && _stricmp(g_events[hint].c_str(), name) == 0) return hint;
+        for (size_t i = 0; i < g_events.size(); ++i)
+            if (_stricmp(g_events[i].c_str(), name) == 0) return static_cast<int32_t>(i);
+        return -1;
+    }
+    void SignalEvent(void*, uint32_t index, int count)
+    {
+        std::string line = (index < g_events.size() ? g_events[index] : "?") + "(";
+        for (int i = count - 1; i >= 1; --i) line += fakelua::Print(g.stack[g.stack.size() - static_cast<size_t>(i)]) + (i > 1 ? "," : "");
+        g_signals.push_back(line + ")");
+        // The name comes first.
+        CHECK(count >= 1 && fakelua::Print(g.stack[g.stack.size() - static_cast<size_t>(count)]) == "'" + g_events[index] + "'");
+    }
+    void SetLoad(void (*fn)(uint32_t, int, const char*, const char*)) { g_load = fn; }
+    void Execute(const char* source, const char* name) { g_executed.push_back(std::string(name) + "|" + source); }
+
+    ext_interface_api g_interface = { sizeof(ext_interface_api), 1, &RegisterFunction, &SetEventNames, &EventIndex,
+                                      &SignalEvent, &SetLoad, &Execute };
+
+    /// A script context built again: the event table from the client's names and what the DLL adds, then the load.
+    void BuildInterface(uint32_t where, std::vector<const char*> own, const char* toc)
+    {
+        ++g_contexts;
+        g.stack.clear();
+        g.base = 0;
+        const char* const* names = own.data();
+        uint32_t           count = static_cast<uint32_t>(own.size());
+        if (g_eventNames) g_eventNames(where, &names, &count);
+        g_events.assign(names, names + count);
+        if (g_load) g_load(where, 0, toc, nullptr);
+        if (g_load) g_load(where, 1, toc, nullptr);
+    }
+
+    /// A script calls a global function: what the client's own script function does with the function registered.
+    /// The results, or the script error raised.
+    struct Outcome
+    {
+        bool               raised = false;
+        std::string        error;
+        std::vector<Value> results;
+        std::string        Printed() const
+        {
+            std::string out;
+            for (const Value& v : results) out += (out.empty() ? "" : ",") + fakelua::Print(v);
+            return raised ? "error " + error : out;
+        }
+    };
+    Outcome Call(const char* name, const std::vector<Value>& args = {})
+    {
+        Outcome out;
+        for (const Registered& known : g_functions)
+        {
+            if (known.name != name) continue;
+            if (g_stopped)
+            {
+                out.raised = true;
+                out.error  = "the extension host has stopped";
+                return out;
+            }
+            const size_t base = g.base, size = g.stack.size();
+            g.base = size;
+            for (const Value& v : args) g.stack.push_back(v);
+            const int answer = known.fn(&g_state, known.user);
+            if (answer < 0)
+            {
+                out.raised = true;
+                out.error  = g.stack.size() > size && g.stack.back().type == 4 ? *g.stack.back().text : "?";
+            }
+            else
+                out.results.assign(g.stack.end() - answer, g.stack.end());
+            g.stack.resize(size);
+            g.base = base;
+            return out;
+        }
+        out.raised = true;
+        out.error  = "attempt to call a nil value";
+        return out;
+    }
+
+    // ---- the network and the files ----
+
+    int (*g_receive)(uint32_t, uint32_t, const uint8_t*, uint32_t) = nullptr;
+    bool g_connected = false;
+    struct Sent
+    {
+        uint32_t    opcode;
+        std::string body;
+    };
+    std::vector<Sent> g_sent;
+
+    uint32_t FirstOpcode() { return 0x51F; }
+    void     SetReceive(int (*fn)(uint32_t, uint32_t, const uint8_t*, uint32_t)) { g_receive = fn; }
+    int      Connected() { return g_connected; }
+    int      Send(uint32_t opcode, const void* body, uint32_t size)
+    {
+        if (!g_connected) return 0;
+        g_sent.push_back(Sent{ opcode, std::string(static_cast<const char*>(body), size) });
+        return 1;
+    }
+    void SetCharacterCreate(void (*)(void)) {}
+    ext_net_api g_net = { sizeof(ext_net_api), 1, &FirstOpcode, &SetReceive, &Connected, &Send, &SetCharacterCreate };
+
+    int Receive(uint32_t opcode, const std::string& body)
+    {
+        return g_receive ? g_receive(opcode, 1234, reinterpret_cast<const uint8_t*>(body.data()), static_cast<uint32_t>(body.size())) : 0;
+    }
+
+    std::map<std::string, std::string> g_archive;
+    int ReadArchive(const char* name, uint32_t maxSize, void (*write)(void*, const void*, uint32_t), void* user)
+    {
+        const auto found = g_archive.find(name);
+        if (found == g_archive.end()) return 1;
+        if (found->second.size() > maxSize) return 2;
+        if (!found->second.empty()) write(user, found->second.data(), static_cast<uint32_t>(found->second.size()));
+        return 0;
+    }
+    ext_files_api g_files = { sizeof(ext_files_api), 1, &ReadArchive };
+
+    // ---- the table of ext_host_start ----
+
+    void (*g_frame)(void)                                         = nullptr;
+    void (*g_stage)(uint32_t)                                     = nullptr;
+    void (*g_log)(const ext_api*, const char*, int32_t, const char*) = nullptr;
+    std::string g_lacks; ///< a table this client does not have
+    int         g_opened = 0, g_setCalls = 0;
+
+    const ext_api* Open(const char*) { ++g_opened; return nullptr; }
+    void           Close(const ext_api*) {}
+    int32_t        IsRunning(const ext_api*) { return 0; }
+    void           SetCall(int32_t (*)(const ext_api*, void (*)(void*), void*)) { ++g_setCalls; }
+    void           SetLog(void (*fn)(const ext_api*, const char*, int32_t, const char*)) { g_log = fn; ++g_setCalls; }
+    void           SetFrame(void (*fn)(void)) { g_frame = fn; ++g_setCalls; }
+    int32_t        InHostCode() { return 0; }
+    void           SetStage(void (*fn)(uint32_t)) { g_stage = fn; ++g_setCalls; }
+    const void*    Get(const char* name, uint32_t version)
+    {
+        if (version != 1 || g_lacks == name) return nullptr;
+        if (!std::strcmp(name, "lua")) return &g_lua;
+        if (!std::strcmp(name, "interface")) return &g_interface;
+        if (!std::strcmp(name, "net")) return &g_net;
+        if (!std::strcmp(name, "files")) return &g_files;
+        return nullptr;
+    }
+    ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
+
+    /// After the closing stage the tables behind `get` are gone: every function of theirs becomes this one.
+    void Trap() { ++g_trapped; }
+    template <class Table>
+    void Poison(Table& table)
+    {
+        auto** slots = reinterpret_cast<void (**)()>(reinterpret_cast<char*>(&table) + 8);
+        for (size_t i = 0; i < (sizeof(Table) - 8) / sizeof(void*); ++i) slots[i] = &Trap;
+    }
+    void PoisonTables()
+    {
+        Poison(g_lua);
+        Poison(g_interface);
+        Poison(g_net);
+        Poison(g_files);
+    }
+
+    HMODULE g_dll = nullptr;
+    int32_t (*g_start)(const ext_host_api*) = nullptr;
+    void (*g_stop)(void)                    = nullptr;
+
+    uint32_t SelfOf(const char* module)
+    {
+        const auto self = reinterpret_cast<uint32_t (*)(void)>(GetProcAddress(GetModuleHandleA(module), "Test_Self"));
+        return self ? self() : 0xFFFFFFFF;
+    }
+
+    std::string g_built, g_current;
+
+    void StageScripted(const char* name)
+    {
+        Stage(name, g_built + "\\wxl-test-scripted\\wxl-test-scripted.dll", ManifestOf(g_built + "\\wxl-test-scripted\\wxl.json"));
+    }
+
+    // ---- full ----
+
+    void Full()
+    {
+        const std::string current = g_current + "\\wxl-test-current.dll", manifest = g_current + "\\wxl.json";
+        Stage("early", current, ManifestOf(manifest, "startup"));
+        Stage("middle", current, ManifestOf(manifest, "before-archives"));
+        StageScripted("scripted-a");
+        StageScripted("scripted-b");
+        g_archive["Data\\note.txt"]  = "hello";
+        g_archive["Data\\large.txt"] = std::string(100, 'x');
+        g_archive["Data\\empty.txt"] = "";
+
+        // The start: the startup stage loads inside it; the DLL asks for the stages, the frames and the log lines.
+        CHECK(g_start(&g_api) == 1);
+        CHECK(g_stage && g_frame && g_log && g_opened == 0);
+        CHECK(Logged("extensions: 1 loaded at startup") && !Logged("before the archives"));
+        CHECK(g_start(&g_api) == 0); // once
+        g_stage(1);
+        CHECK(Logged("extensions: 1 loaded before the archives") && !Logged("at engine start"));
+        g_stage(99); // a stage of a later client
+        g_stage(2);
+        CHECK(Logged("extensions: 2 loaded at engine start"));
+        CHECK(LoggedInOrder("loaded at startup", "loaded before the archives") && LoggedInOrder("loaded before the archives", "loaded at engine start"));
+        g_stage(2);
+        CHECK(Count("loaded at engine start") == 1);
+        CHECK(Logged("scripted-a: loaded") && Logged("scripted-b: loaded") && !Logged("scripted-a: no wxl."));
+        CHECK(g_functions.size() >= 16 && g_eventNames && g_load && g_receive);
+
+        // The glue screens: the declared events after the client's own, a load told to the handlers.
+        BuildInterface(1, { "SHOW", "HIDE", "UPDATE" }, "Interface\\GlueXML\\GlueXML.toc");
+        CHECK(g_events.size() == 5 && g_events[0] == "SHOW" && g_events[3] == "TEST_EVENT_A" && g_events[4] == "TEST_EVENT_B");
+        CHECK(Logged("scripted-a: load of 1, moment 1, Interface\\GlueXML\\GlueXML.toc") && Logged("scripted-a: load of 1, moment 2"));
+        CHECK(g_executed.empty());
+
+        // A function call, and whose code the core sees inside and outside it.
+        CHECK(Call("TA_Add", { fakelua::Number(2), fakelua::Number(3) }).Printed() == "5.0");
+        const std::string a = Call("TA_Self").Printed(), b = Call("TB_Self").Printed();
+        CHECK(a != b && a != "0.0" && b != "0.0");
+        CHECK(SelfOf("scripted-a.dll") == 0);
+
+        // A script error: the message with the script's position, and nothing left behind. 1000 times, then under
+        // an addon's taint.
+        CHECK(Call("TA_Fail", { fakelua::String("boom") }).Printed() == "error Test.lua:7: boom");
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            g_taint            = pass ? "SomeAddon" : nullptr;
+            const size_t stack = g.stack.size(), base = g.base;
+            int          wrong = 0;
+            for (int i = 0; i < 1000; ++i)
+            {
+                const Outcome out = Call(i % 2 ? "TA_Fail" : "TB_Fail", { fakelua::String("again") });
+                if (!out.raised || out.error != "Test.lua:7: again") ++wrong;
+                if (SelfOf("scripted-a.dll") != 0 || g.stack.size() != stack || g.base != base || g_jump) ++wrong;
+                if (g_taint != (pass ? "SomeAddon" : nullptr)) ++wrong;
+            }
+            CHECK(wrong == 0);
+        }
+        g_taint = nullptr;
+        // An allocation that fails inside a push of the extension is a script error like another.
+        g.raise  = &RaiseMemory;
+        g.failAt = g.allocations + 1;
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\note.txt"), fakelua::Number(64) }).Printed() == "error Test.lua:7: not enough memory");
+        g.failAt = 0;
+        CHECK(SelfOf("scripted-a.dll") == 0 && !g_jump);
+
+        // Values: a table in a table read and pushed again; the caller's taint seen.
+        Value inner = fakelua::NewTable(), outer = fakelua::NewTable();
+        fakelua::Set(inner, fakelua::String("k"), fakelua::Boolean(true));
+        fakelua::Set(outer, fakelua::Number(1), fakelua::String("one"));
+        fakelua::Set(outer, fakelua::String("in"), inner);
+        CHECK(Call("TA_Echo", { outer }).Printed() == fakelua::Print(outer) + ",true");
+        g_taint = "SomeAddon";
+        const Outcome tainted = Call("TA_Echo", { fakelua::Number(4) });
+        CHECK(tainted.results.size() == 2 && !tainted.results[1].boolean);
+        g_taint = nullptr;
+
+        // An event: its arguments pushed by the extension; a script error in the push raises nothing.
+        CHECK(Call("TA_Signal", { fakelua::Number(2) }).Printed() == "0.0" && g_signals.size() == 1 && g_signals[0] == "TEST_EVENT_A(1.0,2.0)");
+        CHECK(Call("TA_Signal", { fakelua::Number(-1) }).Printed() != "0.0" && g_signals.size() == 1);
+        CHECK(Logged("interface: event TEST_EVENT_A is not raised, 'scripted-a' raised a script error in its arguments: Test.lua:7: no arguments"));
+        CHECK(g.stack.empty());
+
+        // A file: read whole, refused above the limit, absent, empty.
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\note.txt"), fakelua::Number(64) }).Printed() == "0.0,'hello'");
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\large.txt"), fakelua::Number(64) }).Printed() == fakelua::Print(fakelua::Number(WXL_E_DENIED)) + ",''");
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\none.txt"), fakelua::Number(64) }).Printed() == fakelua::Print(fakelua::Number(WXL_E_NOT_FOUND)) + ",''");
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\empty.txt"), fakelua::Number(64) }).Printed() == "0.0,''");
+
+        // A message received by the one that took its opcode, and sent back; one nobody took is left to the client.
+        g_connected = true;
+        CHECK(Receive(0x700, "ping") == 1 && Logged("scripted-a: message 0x700: ping"));
+        CHECK(g_sent.size() == 1 && g_sent[0].opcode == 0x710 && g_sent[0].body == "ping");
+        CHECK(Receive(0x7FF, "nobody") == 0 && Receive(0x10, "stock") == 0);
+
+        // The frames: OnUpdate.
+        g_frame();
+        g_frame();
+        CHECK(Logged("scripted-a: tick 1, dt ok") && Logged("scripted-b: tick 2, dt ok") && Count("wxl-test-current: tick") == 4);
+
+        // A fault in a script function: a script error, that extension alone disabled, the owner and the stack as before.
+        {
+            const size_t  stack = g.stack.size();
+            const Outcome out   = Call("TB_Crash");
+            CHECK(out.raised && out.error == "Test.lua:7: TB_Crash: its extension faulted and is disabled");
+            CHECK(Logged("extensions: 'scripted-b' is disabled: an access violation writing 0x00000000 at 0x") && Logged("(scripted-b.dll+0x"));
+            CHECK(Logged(" in TB_Crash; taken back:"));
+            CHECK(SelfOf("scripted-a.dll") == 0 && g.stack.size() == stack && !g_jump);
+            CHECK(Call("TB_Add", { fakelua::Number(1), fakelua::Number(1) }).Printed() == "error Test.lua:7: TB_Add: its extension is disabled");
+            CHECK(Receive(0x701, "ping") == 0); // its opcode was taken back
+            int wrong = 0;
+            for (int i = 0; i < 1000; ++i)
+                if (Call("TA_Fail", { fakelua::String("after") }).Printed() != "error Test.lua:7: after" || SelfOf("scripted-a.dll") != 0) ++wrong;
+            CHECK(wrong == 0);
+            CHECK(Call("TA_Add", { fakelua::Number(20), fakelua::Number(22) }).Printed() == "42.0");
+        }
+
+        // The game interface: a context built again. The functions are the client's to write again; the events get
+        // other indexes; the script of the load runs; a function registered now is there, and one registered twice
+        // is one function.
+        const size_t functions = g_functions.size();
+        BuildInterface(2, { "A", "B", "C", "D", "E" }, "Interface\\FrameXML\\FrameXML.toc");
+        CHECK(g_events.size() == 7 && g_events[5] == "TEST_EVENT_A");
+        CHECK(g_executed.size() == 1 && g_executed[0] == "scripted-a|-- before the game interface, A");
+        CHECK(Call("TA_Signal", { fakelua::Number(1) }).Printed() == "0.0" && g_signals.back() == "TEST_EVENT_A(1.0)");
+        CHECK(Call("TA_Late").raised);
+        CHECK(Call("TA_Register").Printed() == "true" && Call("TA_Late").Printed() == "'late'");
+        CHECK(Call("TA_Register").Printed() == "true" && g_functions.size() == functions + 1);
+        BuildInterface(2, { "A", "B", "C", "D", "E" }, "Interface\\FrameXML\\FrameXML.toc"); // a reload
+        CHECK(Call("TA_Late").Printed() == "'late'" && g_executed.size() == 2);
+
+        // A handler that faults: the message counts as handled, the next one goes to the client.
+        CHECK(Receive(0x700, "crash") == 1 && Logged("'scripted-a' is disabled: an access violation") && Logged(" in a message handler"));
+        CHECK(Receive(0x700, "ping") == 0);
+
+        // The log lines of the client's extension tables: two threads at once, a table that is only an address.
+        {
+            const auto* table = reinterpret_cast<const ext_api*>(static_cast<uintptr_t>(0x10));
+            std::thread one([&] { for (int i = 0; i < 500; ++i) g_log(table, "one", 0, "a line of the first thread"); });
+            std::thread two([&] { for (int i = 0; i < 500; ++i) g_log(nullptr, "two", 1, "a line of the second thread"); });
+            one.join();
+            two.join();
+            CHECK(Count("one: a line of the first thread\n") + Count("one: a line of the first thread\r\n") == 500);
+            CHECK(Count("two: a line of the second thread") == 500);
+        }
+
+        // The closing stage: the extensions unloaded once, the last loaded first, while the tables still answer. Then
+        // the tables are gone: nothing of them is called again, a registered function answers nothing.
+        CHECK(GetModuleHandleA("scripted-a.dll") && GetModuleHandleA("early.dll"));
+        g_stage(3);
+        CHECK(Logged("extensions: 4 unloaded") && !GetModuleHandleA("scripted-a.dll") && !GetModuleHandleA("scripted-b.dll") &&
+              !GetModuleHandleA("early.dll") && !GetModuleHandleA("middle.dll"));
+        CHECK(Count("extensions: 'wxl-test-current' ends; taken back: 1 subscriptions") == 2);
+        CHECK(!g_eventNames && !g_load && !g_receive && g_frame && g_stage);
+        PoisonTables();
+        const Outcome late = Call("TA_Add", { fakelua::Number(1), fakelua::Number(1) });
+        CHECK(!late.raised && late.results.empty());
+        g_frame();
+        g_log(nullptr, "late", 0, "a line after the tables were closed");
+        CHECK(Logged("late: a line after the tables were closed"));
+        CHECK(g_trapped == 0);
+        g_stage(3);
+        g_stop();
+        CHECK(Count("unloaded, the last loaded first") == 1 && Logged("wxl-core stopped"));
+        CHECK(!g_frame && !g_stage && !g_log && g_trapped == 0 && g_opened == 0);
+        g_stop(); // twice: nothing
+        g_stopped = true;
+        CHECK(Call("TA_Add").Printed() == "error the extension host has stopped");
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    // ---- refused ----
+
+    void Refused()
+    {
+        StageScripted("scripted-a");
+        ext_host_api other = g_api;
+        other.abi          = 2;
+        CHECK(g_start(&other) == 0);
+        ext_host_api shorter = g_api;
+        shorter.struct_size  = static_cast<uint32_t>(offsetof(ext_host_api, get));
+        CHECK(g_start(&shorter) == 0);
+        CHECK(g_start(nullptr) == 0);
+        // Nothing was asked of the client, nothing loaded, no file opened, no thread left: the DLL goes at once.
+        CHECK(g_setCalls == 0 && g_opened == 0 && !g_stage && !g_frame && !g_log);
+        CHECK(!GetModuleHandleA("scripted-a.dll") && GetFileAttributesA("Logs\\wxl-core.log") == INVALID_FILE_ATTRIBUTES);
+        g_stop(); // a stop that no start came before
+        CHECK(FreeLibrary(g_dll) && !GetModuleHandleA("ExtensionHost.dll"));
+        // A longer table of the same abi is taken.
+        g_dll   = LoadLibraryA("ExtensionHost.dll");
+        g_start = reinterpret_cast<int32_t (*)(const ext_host_api*)>(GetProcAddress(g_dll, "ext_host_start"));
+        g_stop  = reinterpret_cast<void (*)(void)>(GetProcAddress(g_dll, "ext_host_stop"));
+        struct Longer
+        {
+            ext_host_api api;
+            void*        more[2];
+        } longer{ g_api, {} };
+        longer.api.struct_size = sizeof longer;
+        CHECK(g_start && g_start(&longer.api) == 1 && g_stage);
+        g_stop();
+    }
+
+    // ---- missing ----
+
+    void MissingTable()
+    {
+        g_lacks = "net";
+        StageScripted("scripted-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count("host: wxl.net is not published: the client lacks the \"net\" table") == 1 && !Logged("host: wxl.lua "));
+        CHECK(Logged("scripted-a: no wxl.net") && !Logged("scripted-a: no wxl.lua") && Logged("scripted-a: loaded"));
+        CHECK(!g_receive);
+        BuildInterface(1, { "SHOW" }, "Interface\\GlueXML\\GlueXML.toc");
+        CHECK(Call("TA_Add", { fakelua::Number(2), fakelua::Number(3) }).Printed() == "5.0");
+        CHECK(Call("TA_Signal", { fakelua::Number(0) }).Printed() == "0.0" && g_signals.size() == 1);
+        g_frame();
+        // The client gives up without telling that it closes: the stop unloads, once, while the tables answer.
+        CHECK(GetModuleHandleA("scripted-a.dll") != nullptr);
+        g_stop();
+        CHECK(Count("unloaded, the last loaded first") == 1 && !GetModuleHandleA("scripted-a.dll"));
+        CHECK(!g_eventNames && !g_load && !g_frame && !g_stage && !g_log);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
+    // ---- an extension given by path ----
+
+    int Given(const std::string& path)
+    {
+        if (path.empty() || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            std::printf("no extension given: skipped\n");
+            return 77;
+        }
+        const size_t slash = path.find_last_of("\\/");
+        const std::string folder = path.substr(0, slash), name = path.substr(slash + 1, path.size() - slash - 5);
+        Stage(name, path, ReadFile(folder + "\\wxl.json"));
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Logged("extensions: loaded '" + name + "'"));
+        BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
+        g_frame();
+        CHECK(g_sent.empty()); // nothing before the server speaks
+        // The server's handshake on opcode 0x600, channel 0: an 8-byte header (channel, version 1, flags 1, request 0),
+        // then a MessagePack map { op = 1, proto = 1, channels = {}, data = 0 }.
+        g_connected = true;
+        static const char bytes[] = "\x00\x00\x01\x01\x00\x00\x00\x00" "\x84" "\xA2op\x01" "\xA5proto\x01" "\xA8" "channels\x90" "\xA4" "data\x00";
+        const std::string hello(bytes, sizeof bytes - 1);
+        CHECK(Receive(0x600, hello) == 1);
+        g_frame();
+        // Its answer: one message on 0x601, channel 0, a map that says its own op and proto.
+        CHECK(g_sent.size() == 1);
+        if (g_sent.size() == 1)
+        {
+            const std::string& body = g_sent[0].body;
+            CHECK(g_sent[0].opcode == 0x601 && body.size() > 8 && body[0] == 0 && body[1] == 0);
+            CHECK(body.find("\xA2op\x01") != std::string::npos && body.find("\xA5proto\x01") != std::string::npos);
+            std::printf("handshake answered: %zu bytes on 0x%X\n", body.size(), g_sent[0].opcode);
+        }
+        CHECK(!Logged("is disabled"));
+        g_stage(3);
+        CHECK(!GetModuleHandleA((name + ".dll").c_str()));
+        g_stop();
+        return 0;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    if (argc < 6)
+    {
+        std::printf("usage: wxl-client-stand-in <full|refused|missing|given> <ExtensionHost.dll> <built> <current> <scratch> [extension.dll]\n");
+        return 2;
+    }
+    const std::string mode = argv[1];
+    std::string       dll = argv[2], given = argc > 6 ? argv[6] : "";
+    g_built   = argv[3];
+    g_current = argv[4];
+    g_root    = argv[5];
+    for (std::string* s : { &dll, &g_built, &g_current, &g_root, &given })
+        for (char& c : *s)
+            if (c == '/') c = '\\';
+
+    // The client's folder, made anew: its executable's DLL, Extensions\ and Logs\ under it.
+    for (const char* sub : { "", "\\Extensions", "\\Logs" }) CreateDirectoryA((g_root + sub).c_str(), nullptr);
+    CHECK(SetCurrentDirectoryA(g_root.c_str()));
+    DeleteFileA("Logs\\wxl-core.log");
+    WIN32_FIND_DATAA entry{};
+    for (HANDLE search = FindFirstFileA("Extensions\\*", &entry); search != INVALID_HANDLE_VALUE;)
+    {
+        if (entry.cFileName[0] != '.')
+        {
+            const std::string dir = std::string("Extensions\\") + entry.cFileName;
+            for (const char* file : { ".dll", ".ini" }) DeleteFileA((dir + "\\" + entry.cFileName + file).c_str());
+            DeleteFileA((dir + "\\wxl.json").c_str());
+            RemoveDirectoryA(dir.c_str());
+        }
+        if (!FindNextFileA(search, &entry))
+        {
+            FindClose(search);
+            break;
+        }
+    }
+    CHECK(CopyFileA(dll.c_str(), "ExtensionHost.dll", FALSE));
+    g.tainted = &g_taint;
+
+    g_dll   = LoadLibraryA("ExtensionHost.dll");
+    g_start = g_dll ? reinterpret_cast<int32_t (*)(const ext_host_api*)>(GetProcAddress(g_dll, "ext_host_start")) : nullptr;
+    g_stop  = g_dll ? reinterpret_cast<void (*)(void)>(GetProcAddress(g_dll, "ext_host_stop")) : nullptr;
+    if (!g_start || !g_stop)
+    {
+        std::printf("FAIL the DLL does not load or lacks an export (error %lu)\n", GetLastError());
+        return 1;
+    }
+    int skipped = 0;
+    if (mode == "full") Full();
+    else if (mode == "refused") Refused();
+    else if (mode == "missing") MissingTable();
+    else if (mode == "given") skipped = Given(given);
+    else return 2;
+    if (skipped) return skipped;
+    std::printf("%s: %d failure(s)\n", mode.c_str(), g_failures);
+    // Without this process's static destructors, as a client that exits.
+    ExitProcess(g_failures == 0 ? 0 : 1);
+}
