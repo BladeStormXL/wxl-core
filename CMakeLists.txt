@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # WarcraftXL: the runtime the 3.3.5a client (build 12340, 32-bit) loads, and the patcher that makes it load it. Its
-# common part (no client address) is a static library, which an x64 configure builds alone, for a host that links it.
+# common part (no client address) is a static library; an x64 configure builds it with ExtensionHost.dll, the core for a
+# 64-bit client.
 
 cmake_minimum_required(VERSION 3.20)
 project(WarcraftXL LANGUAGES CXX C) # C: MinHook
@@ -21,7 +22,7 @@ else()
     find_package(WarcraftXL 1.2 CONFIG REQUIRED)
 endif()
 
-# x86: the whole core, for the 32-bit client. x64: the common part, for a host that links it.
+# x86: the whole core, for the 32-bit client. x64: the common part and ExtensionHost.dll, for a 64-bit client.
 wxl_target_arch(WXL_ARCH)
 if(NOT WXL_ARCH)
     message(FATAL_ERROR "WarcraftXL targets x86 and x86-64 Windows: configure with one of the SDK's toolchain files "
