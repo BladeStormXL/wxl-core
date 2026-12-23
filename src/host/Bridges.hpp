@@ -22,6 +22,14 @@ namespace wxl::host
     /// wxl.files: over the "files" table.
     bool PublishFiles();
 
+    /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
+    /// call the client makes into one. Before the first extension loads.
+    bool PublishEcs();
+    /// No table is opened from here on; those of the extensions are closed by then, each with its owner.
+    void WithdrawEcs();
+    /// The host stops: the client calls its tables by itself again, and no fault is asked about.
+    void ReleaseEcs();
+
     /// OnWorldEnter and OnWorldLeave: over a table of the host's own in the client's world of entities, opened here.
     bool WatchWorld();
 

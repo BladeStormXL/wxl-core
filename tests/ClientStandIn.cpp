@@ -8,6 +8,11 @@
 //            player gone and back, a world left before the player came, a handler that faults in each event
 //   world-closing, world-stop, world-left  the client closes from inside the world, with the closing stage or
 //            with the stop alone, and after its own leave of the world
+//   entities, entities-stop, entities-left  wxl.ecs: a table for each extension, the same at a second call, a name the
+//            client does not take, one it opens nothing for, a load refused; each call into a table as its extension's
+//            code; a fault in a life handler, a field handler and a system; a line logged late; the example; the
+//            end with the closing stage inside the world, with the stop alone, and once the world was left
+//   entities-client-fault  the client faults inside a function of a table: a child process ends on it
 //   refused  a start with another abi, one with a short table
 //   missing  a client without its "net" table and whose `open` answers null; a stop the closing stage never came before
 //   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
@@ -17,10 +22,12 @@
 
 #include "host/ClientTables.hpp"
 #include "tests/FakeLua.hpp"
+#include "wxl/abi/Ecs.h"
 #include "wxl/abi/Plugin.h"
 
 #include <windows.h>
 
+#include <atomic>
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
@@ -368,14 +375,20 @@ namespace
     void (*g_frame)(void)                                         = nullptr;
     void (*g_stage)(uint32_t)                                     = nullptr;
     void (*g_log)(const ext_api*, const char*, int32_t, const char*) = nullptr;
+    int32_t (*g_call)(const ext_api*, void (*)(void*), void*)     = nullptr;
     std::string g_lacks; ///< a table this client does not have
     int         g_opened = 0, g_setCalls = 0;
 
-    // The world of entities: one table, the one the DLL opens for itself, and the life events as a client gives
-    // them. A world is told to a table at the first frame it exists, then the entities complete in it; a watch counts
-    // from the frame after it was made; a table closed gets no call, before or after.
+    // The world of entities: the table the DLL opens for itself and one for each extension that asks, and what a
+    // client does with them. A world is told to a table at the first frame it exists, then the entities complete in
+    // it; a watch counts from the frame after it was made; a table closed gets no call, before or after, and its
+    // place is given to no other. Every call into a table goes through the function of set_call, one for one batch.
+    // A frame is: the DLL's frame, the lives, the field changes, the systems of "Update".
     constexpr uint32_t kUnit = 1u << 3, kPlayer = 1u << 4;
     constexpr uint64_t kSelf = 500, kOtherPlayer = 501, kCreature = 600; ///< entities; the kind of one is IsPlayer
+    constexpr uint64_t kGuidBase = 0x0F00000000000000ull;                ///< the GUID of an entity is this plus it
+    constexpr uint64_t kGuidId = 1, kKindId = 2, kTransformId = 3;       ///< the client's components
+    constexpr uint64_t kPhaseUpdate = 5;
 
     struct Watch
     {
@@ -384,135 +397,628 @@ namespace
         void* user;
         bool  active;
     };
+    struct FieldWatch
+    {
+        uint32_t       kinds, first, count;
+        WXL_EcsFieldFn fn;
+        void*          user;
+    };
+    struct Component
+    {
+        std::string name;
+        uint32_t    size, kinds;
+        std::map<uint64_t, std::vector<uint8_t>> values; ///< by entity
+    };
+    struct System
+    {
+        std::vector<WXL_EcsTerm> terms;
+        WXL_EcsSystemFn          fn;
+        void*                    user;
+        bool                     ran;
+    };
     struct WorldTable
     {
-        ext_api            api{};
-        std::string        name;
-        std::vector<Watch> watches;
-        bool               open = false, inWorld = false;
+        WXL_EcsTable            table{};
+        const ext_api*          api = reinterpret_cast<const ext_api*>(&table);
+        std::string             name;
+        std::vector<Watch>      watches;
+        std::vector<FieldWatch> fieldWatches;
+        std::vector<Component>  components;
+        std::vector<System>     systems;
+        bool used = false, open = false, inWorld = false, faulted = false;
+        int  mode = 0;            ///< inside a callback: 1 one that only reads (a leave), 2 one that may write
+        int  closes = 0, calls = 0;
+        bool closedInside = false; ///< closed while a call into a table was on the stack
+        bool closedLoaded = false; ///< closed while a DLL of its name was loaded
+        const char* lastError = "";
     };
-    WorldTable            g_table;
+    constexpr size_t      kTables = 12;
+    WorldTable            g_slots[kTables];
+    WorldTable&           g_table = g_slots[0];   ///< the DLL's own: the first it opens
     bool                  g_noTables = false;     ///< a client whose `open` answers null
+    std::string           g_refuses;              ///< a name `open` answers null for
     bool                  g_worldPresent = false;
     uint32_t              g_mapId = 0;
     std::vector<uint64_t> g_announced;            ///< the entities the tables were told
-    int                   g_inCallback = 0;       ///< calls of a watch on the stack
+    std::map<uint64_t, std::vector<uint32_t>> g_fields;
+    std::vector<WXL_EcsFieldChange>           g_changes; ///< of this frame, told at the next
+    std::vector<std::string>                  g_closeOrder;
+    int                   g_inCallback = 0;       ///< calls into a table on the stack
     int                   g_closed = 0, g_closedInside = 0, g_setupInside = 0, g_wrongSlots = 0, g_callGuards = 0;
+    int                   g_invokes = 0;          ///< calls made into the tables of extensions
+    bool                  g_getFaults = false;    ///< the client faults in `get`, inside its own code
+    std::atomic<int>      g_droppedLines{ 0 };
+    thread_local int      t_hostDepth = 0;
     void (*g_lastWatch)(const ext_life*) = nullptr; ///< kept past the close of its table
+    int* volatile         g_nowhere = nullptr;
+
+    /// Marks a function of a table for in_host_code.
+    struct HostCode
+    {
+        HostCode() { ++t_hostDepth; }
+        ~HostCode() { --t_hostDepth; }
+    };
 
     bool     IsPlayer(uint64_t entity) { return entity < kCreature; }
-    void     WrongSlot() { ++g_wrongSlots; }
-    uint64_t TableSelf(const ext_api* api)
+    uint32_t KindOfEntity(uint64_t entity) { return IsPlayer(entity) ? kPlayer : kUnit; }
+    bool     Announced(uint64_t entity)
     {
-        if (api != &g_table.api || !g_table.open || !g_table.inWorld) return 0;
-        for (const uint64_t entity : g_announced)
-            if (entity == kSelf) return kSelf;
-        return 0;
+        for (const uint64_t each : g_announced)
+            if (each == entity) return true;
+        return false;
     }
-    int32_t TableOnLife(const ext_api* api, uint32_t kinds, void (*fn)(const ext_life*), void* user)
+    std::vector<uint32_t>& FieldsOf(uint64_t entity)
     {
-        if (api != &g_table.api || !g_table.open) return -2;
-        if (g_inCallback)
-        {
-            ++g_setupInside;
-            return -2;
-        }
-        if (!fn) return -1;
-        g_table.watches.push_back(Watch{ kinds, fn, user, false });
-        g_lastWatch = fn;
-        return 0;
+        std::vector<uint32_t>& fields = g_fields[entity];
+        if (fields.empty()) fields.assign(entity == kSelf ? 1326 : IsPlayer(entity) ? 324 : 148, 0);
+        return fields;
+    }
+    /// A packet changes one word of an entity: told to the field watches at the next frame.
+    void SetFieldOf(uint64_t entity, uint32_t field, uint32_t value)
+    {
+        uint32_t& word = FieldsOf(entity)[field];
+        if (word != value) g_changes.push_back(WXL_EcsFieldChange{ entity, field, word, value, 0 });
+        word = value;
     }
 
-    void SendLife(uint32_t event, const std::vector<uint64_t>& entities)
+    /// The table of a call, open and not faulted, or null. The DLL's own table may call on_life and self alone.
+    WorldTable* Of(const WXL_EcsTable* api, bool own = false)
     {
-        if (!g_table.open) return;
-        const bool world = event == 1 || event == 4;
-        for (size_t i = 0; g_table.open && i < g_table.watches.size(); ++i)
+        for (WorldTable& t : g_slots)
+            if (&t.table == api)
+            {
+                if (&t == &g_table && !own) ++g_wrongSlots;
+                return t.open && !t.faulted ? &t : nullptr;
+            }
+        return nullptr;
+    }
+    WorldTable* Setup(const WXL_EcsTable* api, bool own = false)
+    {
+        WorldTable* t = Of(api, own);
+        if (t && g_inCallback)
         {
-            const Watch           watch = g_table.watches[i];
+            ++g_setupInside;
+            t->lastError = "setup is not allowed inside a callback";
+            return nullptr;
+        }
+        return t;
+    }
+    Component* ComponentOf(WorldTable& t, uint64_t id)
+    {
+        const uint64_t base = (uint64_t(&t - g_slots) + 1) * 1000;
+        return id > base && id <= base + t.components.size() ? &t.components[id - base - 1] : nullptr;
+    }
+
+    uint64_t TableSelf(const WXL_EcsTable* api)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api, true);
+        return t && t->inWorld && Announced(kSelf) ? kSelf : 0;
+    }
+    int32_t TableOnLife(const WXL_EcsTable* api, uint32_t kinds, WXL_EcsLifeFn fn, void* user)
+    {
+        HostCode    mark;
+        WorldTable* t = Setup(api, true);
+        if (!t) return -2;
+        if (!fn) return -1;
+        t->watches.push_back(Watch{ kinds, reinterpret_cast<void (*)(const ext_life*)>(fn), user, false });
+        if (t == &g_table) g_lastWatch = t->watches.back().fn;
+        return 0;
+    }
+    int32_t TableOnField(const WXL_EcsTable* api, uint32_t kinds, uint32_t first, uint32_t count, WXL_EcsFieldFn fn,
+                         void* user)
+    {
+        HostCode    mark;
+        WorldTable* t = Setup(api);
+        if (!t) return -2;
+        if (!fn || !count) return -1;
+        t->fieldWatches.push_back(FieldWatch{ kinds, first, count, fn, user });
+        return 0;
+    }
+    uint64_t TableRegister(const WXL_EcsTable* api, const char* name, uint32_t size, uint32_t align, uint32_t kinds)
+    {
+        HostCode    mark;
+        WorldTable* t = Setup(api);
+        if (!t) return 0;
+        const bool power = align && !(align & (align - 1));
+        if (!name || std::strncmp(name, (t->name + ".").c_str(), t->name.size() + 1) != 0 || !size || size > 4096 ||
+            !power || align > 16)
+        {
+            t->lastError = "a component needs a name of the table, a size up to 4096 and an alignment up to 16";
+            return 0;
+        }
+        for (const Component& c : t->components)
+            if (c.name == name) return 0;
+        t->components.push_back(Component{ name, size, kinds, {} });
+        if (t->inWorld)
+            for (const uint64_t entity : g_announced)
+                if (KindOfEntity(entity) & kinds) t->components.back().values[entity].assign(size, 0);
+        return (uint64_t(t - g_slots) + 1) * 1000 + t->components.size();
+    }
+    uint64_t TableFind(const WXL_EcsTable* api, const char* name)
+    {
+        HostCode    mark;
+        WorldTable* t = Setup(api);
+        if (!t || !name) return 0;
+        if (!std::strcmp(name, "client.Guid.1")) return kGuidId;
+        if (!std::strcmp(name, "client.Kind.1")) return kKindId;
+        if (!std::strcmp(name, "client.Transform.1")) return kTransformId;
+        for (size_t i = 0; i < t->components.size(); ++i)
+            if (t->components[i].name == name) return (uint64_t(t - g_slots) + 1) * 1000 + i + 1;
+        return 0;
+    }
+    uint64_t TablePhase(const WXL_EcsTable* api, const char* name)
+    {
+        HostCode mark;
+        static const char* const names[] = { "BeginFrame", "AfterNetwork",  "AfterMove",   "BeforeCamera",
+                                             "Update",     "AfterEntities", "AfterAnimate" };
+        if (!Setup(api) || !name) return 0;
+        for (uint64_t i = 0; i < 7; ++i)
+            if (!std::strcmp(name, names[i])) return i + 1;
+        return 0;
+    }
+    int32_t TableSystem(const WXL_EcsTable* api, const char* name, uint64_t phase, const WXL_EcsTerm* terms,
+                        uint32_t count, WXL_EcsSystemFn fn, void* user)
+    {
+        HostCode    mark;
+        WorldTable* t = Setup(api);
+        if (!t) return -2;
+        if (!name || !fn || !terms || count < 1 || count > 16 || phase < 1 || phase > 7) return -1;
+        bool plain = false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const bool known = terms[i].component >= kGuidId && terms[i].component <= kTransformId;
+            if (!known && !ComponentOf(*t, terms[i].component)) return -1;
+            if ((terms[i].access & 1) && known) return -4;
+            if (!(terms[i].access & 6)) plain = true;
+        }
+        if (!plain) return -1;
+        if (phase == kPhaseUpdate) t->systems.push_back(System{ { terms, terms + count }, fn, user, false });
+        return 0;
+    }
+    uint64_t TableEntityOf(const WXL_EcsTable* api, uint64_t guid)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        return t && t->inWorld && guid > kGuidBase && Announced(guid - kGuidBase) ? guid - kGuidBase : 0;
+    }
+    uint64_t TableGuidOf(const WXL_EcsTable* api, uint64_t entity)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        return t && t->inWorld && Announced(entity) ? kGuidBase + entity : 0;
+    }
+    uint32_t TableKindOf(const WXL_EcsTable* api, uint64_t entity)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        return t && t->inWorld && Announced(entity) ? KindOfEntity(entity) : 0;
+    }
+    int32_t TableIsAlive(const WXL_EcsTable* api, uint64_t entity)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        return t && t->inWorld && Announced(entity);
+    }
+    const void* TableGet(const WXL_EcsTable* api, uint64_t entity, uint64_t component)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        if (g_getFaults) *g_nowhere = 1; // a fault of the client's own, inside a function of a table
+        if (!t || !t->inWorld || !Announced(entity)) return nullptr;
+        static WXL_EcsGuid      guid;
+        static WXL_EcsKind      kind;
+        static WXL_EcsTransform transform;
+        if (component == kGuidId) return guid = WXL_EcsGuid{ kGuidBase + entity }, &guid;
+        if (component == kKindId) return kind = WXL_EcsKind{ KindOfEntity(entity), entity == kSelf ? 1u : 0u }, &kind;
+        if (component == kTransformId) return transform = WXL_EcsTransform{ 1, 2, 3, 0, 1, 0, 0 }, &transform;
+        Component* c = ComponentOf(*t, component);
+        const auto at = c ? c->values.find(entity) : std::map<uint64_t, std::vector<uint8_t>>::iterator();
+        return c && at != c->values.end() ? at->second.data() : nullptr;
+    }
+    uint32_t TableFieldCount(const WXL_EcsTable* api, uint64_t entity)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        return t && t->inWorld && Announced(entity) ? uint32_t(FieldsOf(entity).size()) : 0;
+    }
+    uint32_t TableField(const WXL_EcsTable* api, uint64_t entity, uint32_t field)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        if (!t || !t->inWorld || !Announced(entity)) return 0;
+        const std::vector<uint32_t>& fields = FieldsOf(entity);
+        return field < fields.size() ? fields[field] : 0;
+    }
+    uint32_t TableCopyFields(const WXL_EcsTable* api, uint64_t entity, uint32_t first, uint32_t count, uint32_t* out)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        if (!t || !out || !t->inWorld || !Announced(entity)) return 0;
+        const std::vector<uint32_t>& fields = FieldsOf(entity);
+        uint32_t                     copied = 0;
+        for (; copied < count && first + copied < fields.size(); ++copied) out[copied] = fields[first + copied];
+        return copied;
+    }
+    /// The component of a write, or null with the reason noted: only in a callback that may write, only the
+    /// table's own.
+    Component* Written(WorldTable* t, uint64_t entity, uint64_t component, int32_t& status)
+    {
+        status = -2;
+        if (!t) return nullptr;
+        if (t->mode != 2)
+            return t->lastError = "writing is only allowed in enter, world enter, field and system callbacks", nullptr;
+        status = -3;
+        if (!Announced(entity)) return nullptr;
+        status = -4;
+        Component* c = ComponentOf(*t, component);
+        if (c) status = 0;
+        return c;
+    }
+    int32_t TableSet(const WXL_EcsTable* api, uint64_t entity, uint64_t component, const void* value)
+    {
+        HostCode   mark;
+        int32_t    status = 0;
+        Component* c      = Written(Of(api), entity, component, status);
+        if (!c) return status;
+        std::vector<uint8_t>& bytes = c->values[entity];
+        bytes.assign(c->size, 0);
+        if (value) std::memcpy(bytes.data(), value, c->size);
+        return 0;
+    }
+    void* TableEdit(const WXL_EcsTable* api, uint64_t entity, uint64_t component)
+    {
+        HostCode   mark;
+        int32_t    status = 0;
+        Component* c      = Written(Of(api), entity, component, status);
+        const auto at     = c ? c->values.find(entity) : std::map<uint64_t, std::vector<uint8_t>>::iterator();
+        return c && at != c->values.end() ? at->second.data() : nullptr;
+    }
+    int32_t TableUnset(const WXL_EcsTable* api, uint64_t entity, uint64_t component)
+    {
+        HostCode   mark;
+        int32_t    status = 0;
+        Component* c      = Written(Of(api), entity, component, status);
+        if (c) c->values.erase(entity);
+        return status;
+    }
+    /// Any thread: the slots never move, and a line for a table that is closed is dropped.
+    void TableLog(const WXL_EcsTable* api, int32_t level, const char* text)
+    {
+        HostCode mark;
+        for (WorldTable& t : g_slots)
+            if (&t.table == api)
+            {
+                if (!t.open) ++g_droppedLines;
+                else if (g_log) g_log(t.api, t.name.c_str(), level, text);
+                return;
+            }
+    }
+    const char* TableLastError(const WXL_EcsTable* api)
+    {
+        HostCode    mark;
+        WorldTable* t = Of(api);
+        return t ? t->lastError : "the table was removed";
+    }
+    const void* TableFindTable(const WXL_EcsTable* api, const char*, uint32_t)
+    {
+        HostCode mark;
+        Of(api);
+        return nullptr;
+    }
+
+    /// One call into a table, through the function of set_call. False when the table gets no call, or faulted in it.
+    bool Invoke(WorldTable& t, int mode, void (*thunk)(void*), void* data)
+    {
+        if (!t.open || t.faulted) return false;
+        const int depth = t_hostDepth, previous = t.mode;
+        t_hostDepth = 0;
+        t.mode      = mode;
+        ++g_inCallback;
+        ++t.calls;
+        if (&t != &g_table) ++g_invokes;
+        bool ok = true;
+        if (g_call) ok = g_call(t.api, thunk, data) != 0;
+        else thunk(data);
+        --g_inCallback;
+        t.mode      = previous;
+        t_hostDepth = depth;
+        if (!ok) t.faulted = true;
+        return ok;
+    }
+
+    struct LifeCall
+    {
+        void (*fn)(const ext_life*);
+        ext_life life;
+    };
+    void SendLife(WorldTable& t, uint32_t event, const std::vector<uint64_t>& entities)
+    {
+        const bool world = event == 1 || event == 4;
+        for (size_t i = 0; t.open && !t.faulted && i < t.watches.size(); ++i)
+        {
+            const Watch           watch = t.watches[i];
             std::vector<uint64_t> batch;
             for (const uint64_t entity : entities)
-                if ((IsPlayer(entity) ? kPlayer : kUnit) & watch.kinds) batch.push_back(entity);
+                if (KindOfEntity(entity) & watch.kinds) batch.push_back(entity);
             if (!watch.active || (!world && batch.empty())) continue;
-            const ext_life life = { sizeof(ext_life), event, world ? 0 : static_cast<uint32_t>(batch.size()), g_mapId,
-                                    world ? nullptr : batch.data(), watch.user, &g_table.api };
-            ++g_inCallback;
-            watch.fn(&life);
-            --g_inCallback;
+            LifeCall call{ watch.fn,
+                           { sizeof(ext_life), event, world ? 0 : static_cast<uint32_t>(batch.size()), g_mapId,
+                             world ? nullptr : batch.data(), watch.user, t.api } };
+            Invoke(
+                t, event <= 2 ? 2 : 1, [](void* p) { static_cast<LifeCall*>(p)->fn(&static_cast<LifeCall*>(p)->life); },
+                &call);
         }
+    }
+    /// The components of their kinds, filled with zeros, on entities that come.
+    void Attach(WorldTable& t, const std::vector<uint64_t>& entities)
+    {
+        for (Component& c : t.components)
+            for (const uint64_t entity : entities)
+                if (KindOfEntity(entity) & c.kinds) c.values[entity].assign(c.size, 0);
+    }
+    void Detach(const std::vector<uint64_t>& entities)
+    {
+        for (WorldTable& t : g_slots)
+            for (Component& c : t.components)
+                for (const uint64_t entity : entities) c.values.erase(entity);
     }
 
     void WorldEnter(uint32_t mapId) { g_worldPresent = true, g_mapId = mapId; }
-    /// The entities leave, then the world, for a table that was told it.
+    /// The entities leave, then the world, for each table that was told it.
     void WorldLeave()
     {
         if (!g_worldPresent) return;
-        if (g_table.inWorld)
+        for (WorldTable& t : g_slots)
         {
-            SendLife(3, g_announced);
-            SendLife(4, {});
-            g_table.inWorld = false;
+            if (!t.inWorld) continue;
+            SendLife(t, 3, g_announced);
+            SendLife(t, 4, {});
+            t.inWorld = false;
         }
+        Detach(g_announced);
         g_announced.clear();
+        g_changes.clear();
         g_worldPresent = false;
     }
     /// Entities that go while the world stays.
     void Leave(const std::vector<uint64_t>& entities)
     {
-        if (g_table.inWorld) SendLife(3, entities);
+        for (WorldTable& t : g_slots)
+            if (t.inWorld) SendLife(t, 3, entities);
+        Detach(entities);
         for (const uint64_t entity : entities)
             for (size_t i = 0; i < g_announced.size(); ++i)
                 if (g_announced[i] == entity) g_announced.erase(g_announced.begin() + static_cast<ptrdiff_t>(i--));
     }
-    /// One frame: the watches made since the last one count, the DLL's frame, then the world to a table that was not
-    /// told it, with everything in it, and to the others the entities that became complete.
+
+    struct FieldCall
+    {
+        WXL_EcsFieldFn      fn;
+        WXL_EcsFieldChanges changes;
+    };
+    void SendFields(WorldTable& t)
+    {
+        for (size_t i = 0; t.open && !t.faulted && i < t.fieldWatches.size(); ++i)
+        {
+            const FieldWatch                watch = t.fieldWatches[i];
+            std::vector<WXL_EcsFieldChange> batch;
+            for (const WXL_EcsFieldChange& change : g_changes)
+                if ((KindOfEntity(change.entity) & watch.kinds) && change.field >= watch.first &&
+                    change.field < watch.first + watch.count && change.before != change.now && Announced(change.entity))
+                    batch.push_back(change);
+            if (batch.empty()) continue;
+            FieldCall call{ watch.fn,
+                            { sizeof(WXL_EcsFieldChanges), static_cast<uint32_t>(batch.size()), batch.data(),
+                              watch.user, &t.table } };
+            Invoke(t, 2, [](void* p) { static_cast<FieldCall*>(p)->fn(&static_cast<FieldCall*>(p)->changes); }, &call);
+        }
+    }
+
+    struct RowsCall
+    {
+        WXL_EcsSystemFn fn;
+        WXL_EcsRows     rows;
+    };
+    /// One batch for a system: every announced entity that has what its terms ask. The client's components come as
+    /// values side by side, the table's own as an array of pointers.
+    void RunSystems(WorldTable& t)
+    {
+        for (size_t s = 0; t.open && !t.faulted && s < t.systems.size(); ++s)
+        {
+            const System          system = t.systems[s];
+            std::vector<uint64_t> rows;
+            for (const uint64_t entity : g_announced)
+            {
+                bool matches = true;
+                for (const WXL_EcsTerm& term : system.terms)
+                {
+                    Component* c   = ComponentOf(t, term.component);
+                    const bool has = !c || c->values.count(entity);
+                    if (term.access & 2) continue;
+                    if (((term.access & 4) != 0) == has) matches = false;
+                }
+                if (matches) rows.push_back(entity);
+            }
+            if (rows.empty()) continue;
+            std::vector<WXL_EcsColumn>        columns;
+            std::vector<std::vector<void*>>   pointers(system.terms.size());
+            std::vector<std::vector<uint8_t>> values(system.terms.size());
+            for (size_t i = 0; i < system.terms.size(); ++i)
+            {
+                const WXL_EcsTerm& term = system.terms[i];
+                Component*         c    = ComponentOf(t, term.component);
+                if (term.access & 4) columns.push_back(WXL_EcsColumn{ nullptr, 0, 0 });
+                else if (c)
+                {
+                    bool all = true;
+                    for (const uint64_t entity : rows)
+                    {
+                        const auto at = c->values.find(entity);
+                        all           = all && at != c->values.end();
+                        pointers[i].push_back(at != c->values.end() ? at->second.data() : nullptr);
+                    }
+                    columns.push_back(all ? WXL_EcsColumn{ pointers[i].data(), 0, c->size }
+                                          : WXL_EcsColumn{ nullptr, 0, 0 });
+                }
+                else if (term.component == kGuidId)
+                {
+                    values[i].resize(rows.size() * sizeof(WXL_EcsGuid));
+                    for (size_t r = 0; r < rows.size(); ++r)
+                    {
+                        const WXL_EcsGuid guid{ kGuidBase + rows[r] };
+                        std::memcpy(values[i].data() + r * sizeof guid, &guid, sizeof guid);
+                    }
+                    columns.push_back(WXL_EcsColumn{ values[i].data(), sizeof(WXL_EcsGuid), sizeof(WXL_EcsGuid) });
+                }
+                else
+                    columns.push_back(WXL_EcsColumn{ nullptr, 0, 0 });
+            }
+            RowsCall call{ system.fn,
+                           { sizeof(WXL_EcsRows), static_cast<uint32_t>(rows.size()), rows.data(), columns.data(),
+                             static_cast<uint32_t>(columns.size()), system.ran ? 0.25f : 0.0f, system.user,
+                             &t.table } };
+            t.systems[s].ran = true;
+            Invoke(t, 2, [](void* p) { static_cast<RowsCall*>(p)->fn(&static_cast<RowsCall*>(p)->rows); }, &call);
+        }
+    }
+
+    /// One frame: the watches made since the last one count, the DLL's frame, then the world to each table that was not
+    /// told it, with everything in it, and to the others the entities that became complete; the field changes; the
+    /// systems.
     void Frame(const std::vector<uint64_t>& entered = {})
     {
-        for (Watch& watch : g_table.watches) watch.active = true;
+        for (WorldTable& t : g_slots)
+            for (Watch& watch : t.watches) watch.active = true;
         if (g_frame) g_frame();
         if (!g_worldPresent) return;
         g_announced.insert(g_announced.end(), entered.begin(), entered.end());
-        if (!g_table.open) return;
-        if (!g_table.inWorld)
+        for (WorldTable& t : g_slots)
         {
-            g_table.inWorld = true;
-            SendLife(1, {});
-            SendLife(2, g_announced);
+            if (!t.open || t.faulted) continue;
+            if (!t.inWorld)
+            {
+                t.inWorld = true;
+                Attach(t, g_announced);
+                SendLife(t, 1, {});
+                SendLife(t, 2, g_announced);
+            }
+            else
+            {
+                Attach(t, entered);
+                SendLife(t, 2, entered);
+            }
         }
-        else
-            SendLife(2, entered);
+        for (WorldTable& t : g_slots)
+            if (t.inWorld) SendFields(t);
+        g_changes.clear();
+        for (WorldTable& t : g_slots)
+            if (t.inWorld) RunSystems(t);
     }
 
+    bool NameFits(const char* name)
+    {
+        size_t length = 0;
+        for (; name[length]; ++length)
+            if (!std::strchr("abcdefghijklmnopqrstuvwxyz0123456789_-", name[length])) return false;
+        return length >= 1 && length <= 31;
+    }
     const ext_api* Open(const char* name)
     {
         ++g_opened;
-        if (g_noTables || g_table.open || !name) return nullptr;
-        g_table.name = name;
-        g_table.watches.clear();
-        g_table.open = true, g_table.inWorld = false;
-        ext_api& api    = g_table.api;
-        api.abi         = 1;
-        api.struct_size = sizeof(ext_api);
-        api.host        = &g_table;
-        for (void*& slot : api.setup) slot = reinterpret_cast<void*>(&WrongSlot);
-        for (void*& slot : api.rest) slot = reinterpret_cast<void*>(&WrongSlot);
-        api.on_field = reinterpret_cast<void*>(&WrongSlot);
-        api.on_life  = &TableOnLife;
-        api.self     = &TableSelf;
-        return &api;
+        if (g_noTables || !name || !NameFits(name) || g_refuses == name) return nullptr;
+        WorldTable* free = nullptr;
+        for (WorldTable& t : g_slots)
+        {
+            if (t.open && t.name == name) return nullptr;
+            if (!t.used && !free) free = &t;
+        }
+        if (!free) return nullptr;
+        WorldTable& t = *free;
+        t.name = name;
+        t.used = t.open = true;
+        t.table = WXL_EcsTable{ 1,
+                                sizeof(WXL_EcsTable),
+                                &t,
+                                &TableRegister,
+                                &TableFind,
+                                &TablePhase,
+                                &TableSystem,
+                                &TableOnLife,
+                                &TableOnField,
+                                &TableSelf,
+                                &TableEntityOf,
+                                &TableGuidOf,
+                                &TableKindOf,
+                                &TableIsAlive,
+                                &TableGet,
+                                &TableFieldCount,
+                                &TableField,
+                                &TableCopyFields,
+                                &TableSet,
+                                &TableEdit,
+                                &TableUnset,
+                                &TableLog,
+                                &TableLastError,
+                                &TableFindTable };
+        return t.api;
     }
+    /// What the table registered goes; no call is made into it again. Its place stays, for a line logged late.
     void Close(const ext_api* table)
     {
-        if (table != &g_table.api || !g_table.open) return;
-        ++g_closed;
-        if (g_inCallback) ++g_closedInside;
-        g_table.open = false;
+        for (WorldTable& t : g_slots)
+        {
+            if (t.api != table || !t.open) continue;
+            ++g_closed;
+            ++t.closes;
+            if (g_inCallback)
+            {
+                t.closedInside = true;
+                if (&t == &g_table) ++g_closedInside;
+            }
+            t.closedLoaded = GetModuleHandleA((t.name + ".dll").c_str()) != nullptr;
+            g_closeOrder.push_back(t.name);
+            t.open = t.inWorld = false;
+            t.watches.clear();
+            t.fieldWatches.clear();
+            t.systems.clear();
+        }
     }
-    int32_t        IsRunning(const ext_api* table) { return table == &g_table.api && g_table.open; }
-    void           SetCall(int32_t (*)(const ext_api*, void (*)(void*), void*)) { ++g_setCalls, ++g_callGuards; }
+    int32_t IsRunning(const ext_api* table)
+    {
+        for (const WorldTable& t : g_slots)
+            if (t.api == table) return t.open && !t.faulted;
+        return 0;
+    }
+    void SetCall(int32_t (*fn)(const ext_api*, void (*)(void*), void*))
+    {
+        g_call = fn;
+        ++g_setCalls;
+        if (fn) ++g_callGuards;
+    }
     void           SetLog(void (*fn)(const ext_api*, const char*, int32_t, const char*)) { g_log = fn; ++g_setCalls; }
     void           SetFrame(void (*fn)(void)) { g_frame = fn; ++g_setCalls; }
-    int32_t        InHostCode() { return 0; }
+    int32_t        InHostCode() { return t_hostDepth != 0; }
     void           SetStage(void (*fn)(uint32_t)) { g_stage = fn; ++g_setCalls; }
     bool           g_older = false; ///< a client of before: its tables are given whatever the version asked for
     std::map<std::string, uint32_t> g_asked; ///< the version each table was asked with
@@ -558,6 +1064,8 @@ namespace
 
     std::string g_built, g_current;
 
+    void StageEntities(const std::string& name);
+
     void StageScripted(const char* name)
     {
         Stage(name, g_built + "\\wxl-test-scripted\\wxl-test-scripted.dll", ManifestOf(g_built + "\\wxl-test-scripted\\wxl.json"));
@@ -581,7 +1089,7 @@ namespace
         CHECK(g_stage && g_frame && g_log);
         // One table of the world of entities, its own, with one watch on the players; no call guard is given.
         CHECK(g_opened == 1 && g_table.open && g_table.name == "wxl-core" && g_table.watches.size() == 1 && g_table.watches[0].kinds == kPlayer &&
-              g_callGuards == 0);
+              g_callGuards == 1 && g_call);
         CHECK(Logged("extensions: 1 loaded at startup") && !Logged("before the archives"));
         CHECK(g_start(&g_api) == 0); // once
         g_stage(1);
@@ -785,7 +1293,8 @@ namespace
         g_stage(3);
         g_stop();
         CHECK(Count("unloaded, the last loaded first") == 1 && Logged("wxl-core stopped"));
-        CHECK(!g_frame && !g_stage && !g_log && g_trapped == 0 && g_opened == 1 && g_closed == 1 && g_closedInside == 0 && g_wrongSlots == 0);
+        CHECK(!g_frame && !g_stage && !g_log && !g_call && g_trapped == 0 && g_opened == 1 && g_closed == 1 &&
+              g_closedInside == 0 && g_wrongSlots == 0);
         g_stop(); // twice: nothing
         g_stopped = true;
         CHECK(Call("TA_Add").Printed() == "error the extension host has stopped");
@@ -828,7 +1337,7 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(g_opened == 1 && g_table.open && g_table.watches.size() == 1 && g_callGuards == 0);
+        CHECK(g_opened == 1 && g_table.open && g_table.watches.size() == 1 && g_callGuards == 1);
         CHECK(!Logged("host: OnWorldEnter and OnWorldLeave are not raised"));
         Frame();
         Frame();
@@ -910,7 +1419,8 @@ namespace
         CHECK(Logged("extensions: 3 unloaded") && Leaves("scripted-c") == 5 && !g_table.open && g_closed == 1);
         WorldLeave();
         g_stop();
-        CHECK(Leaves("scripted-c") == 5 && g_closedInside == 0 && g_setupInside == 0 && g_wrongSlots == 0 && g_callGuards == 0 && g_opened == 1);
+        CHECK(Leaves("scripted-c") == 5 && g_closedInside == 0 && g_setupInside == 0 && g_wrongSlots == 0 &&
+              g_callGuards == 1 && !g_call && g_opened == 1);
         CHECK(FreeLibrary(g_dll));
     }
 
@@ -935,8 +1445,8 @@ namespace
         if (g_lastWatch)
         {
             const uint64_t self = kSelf;
-            const ext_life enter = { sizeof(ext_life), 2, 1, 1, &self, nullptr, &g_table.api };
-            const ext_life leave = { sizeof(ext_life), 4, 0, 1, nullptr, nullptr, &g_table.api };
+            const ext_life enter = { sizeof(ext_life), 2, 1, 1, &self, nullptr, g_table.api };
+            const ext_life leave = { sizeof(ext_life), 4, 0, 1, nullptr, nullptr, g_table.api };
             g_lastWatch(&enter);
             g_lastWatch(&leave);
         }
@@ -999,13 +1509,18 @@ namespace
         g_lacks = "net";
         g_archive["Data\\note.txt"] = "hello";
         StageScripted("scripted-a");
+        StageEntities("entities-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
         CHECK(Count("host: wxl.net is not published: the client lacks the \"net\" table") == 1 && !Logged("host: wxl.lua "));
         CHECK(Logged("scripted-a: no wxl.net") && !Logged("scripted-a: no wxl.lua") && Logged("scripted-a: loaded"));
         CHECK(!g_receive);
-        CHECK(g_opened == 1 && Count("host: OnWorldEnter and OnWorldLeave are not raised: the client gave no table of its world of entities") == 1);
+        CHECK(g_opened == 2 && Count("host: OnWorldEnter and OnWorldLeave are not raised: the client gave no table of "
+                                     "its world of entities") == 1);
+        // An extension that asks for its table gets none, and is told why once.
+        CHECK(Count("ecs: 'entities-a' gets no table of entities: the client opened none under that name") == 1);
+        CHECK(Logged("entities-a: no table: status 6, again 6, pointers null"));
         BuildInterface(1, { "SHOW" }, "Interface\\GlueXML\\GlueXML.toc");
         CHECK(Call("TA_Add", { fakelua::Number(2), fakelua::Number(3) }).Printed() == "5.0");
         CHECK(Call("TA_Signal", { fakelua::Number(0) }).Printed() == "0.0" && g_signals.size() == 1);
@@ -1227,6 +1742,233 @@ namespace
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }
 
+    // ---- the tables of entities of the extensions ----
+
+    template <class Fn>
+    Fn Export(const std::string& module, const char* name)
+    {
+        return reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleA((module + ".dll").c_str()), name));
+    }
+    void StageEntities(const std::string& name)
+    {
+        Stage(name, g_built + "\\wxl-test-entities\\wxl-test-entities.dll",
+              ManifestOf(g_built + "\\wxl-test-entities\\wxl.json"));
+    }
+    WorldTable* TableNamed(const std::string& name)
+    {
+        for (WorldTable& t : g_slots)
+            if (t.used && t.name == name) return &t;
+        return nullptr;
+    }
+    uint32_t Told(const std::string& module, int what)
+    {
+        const auto count = Export<uint32_t (*)(int)>(module, "Test_Count");
+        return count ? count(what) : 0xFFFFFFFF;
+    }
+    void FaultIn(const std::string& module, int what)
+    {
+        const auto arm = Export<void (*)(int)>(module, "Test_FaultIn");
+        CHECK(arm);
+        if (arm) arm(what);
+    }
+    /// The extension is disabled by a fault in a batch of its table, which is closed there, once, its DLL loaded.
+    void CheckFaulted(const std::string& name)
+    {
+        WorldTable* t = TableNamed(name);
+        const std::string log = Log(),
+                          start = "extensions: '" + name + "' is disabled: an access violation writing 0x00000000";
+        const size_t      at = log.find(start), end = log.find('\n', at == std::string::npos ? 0 : at);
+        CHECK(Count(start) == 1);
+        CHECK(at != std::string::npos &&
+              log.substr(at, end - at).find(" in a callback of its table of entities; taken back: ") !=
+                  std::string::npos &&
+              log.substr(at, end - at).find("1 tables of entities") != std::string::npos);
+        CHECK(t && !t->open && t->closes == 1 && t->closedInside && t->closedLoaded && t->faulted);
+        CHECK(GetModuleHandleA((name + ".dll").c_str()) != nullptr);
+    }
+    int g_ran = 0;
+    void Ran(void*) { ++g_ran; }
+
+    /// `ending`: 0 the closing stage inside the world, 1 the stop alone inside the world, 2 the closing stage once the
+    /// world was left.
+    void Entities(int ending)
+    {
+        g_refuses = "entities-t";
+        for (const char* name :
+             { "entities-a", "entities-b", "entities-c", "entities-d", "entities-r", "entities-t", "EntitiesX" })
+            StageEntities(name);
+        Stage("wxl-ecs", g_built + "\\wxl-ecs\\wxl-ecs.dll", ManifestOf(g_built + "\\wxl-ecs\\wxl.json"));
+        CHECK(g_start(&g_api) == 1);
+        CHECK(g_callGuards == 1 && g_call);
+        g_stage(1);
+        g_stage(2);
+
+        // One table each, the same at a second call; the DLL's own table first.
+        WorldTable *a = TableNamed("entities-a"), *b = TableNamed("entities-b"), *c = TableNamed("entities-c"),
+                   *d = TableNamed("entities-d"), *r = TableNamed("entities-r"), *example = TableNamed("wxl-ecs");
+        CHECK(a && b && c && d && r && example && g_table.name == "wxl-core");
+        if (!a || !b || !c || !d || !r || !example) return;
+        for (const char* name : { "entities-a", "entities-b", "entities-c", "entities-d", "entities-r" })
+        {
+            CHECK(Count(std::string(name) + ": table of abi 1, 184 bytes, again the same") == 1);
+            CHECK(Count(std::string(name) +
+                        ": registered: component 1, guid 1, life 0, field 0, system 0, find_table null") == 1);
+            CHECK(Count(std::string("ecs: a table of entities is open for '") + name + "'") == 1);
+        }
+        CHECK(Export<const void* (*)()>("entities-a", "Test_Table")() == &a->table);
+        CHECK(Export<const void* (*)()>("entities-b", "Test_Table")() == &b->table && a != b);
+        // The DLL's own, five test extensions, the example, and the two the client answered null for: one `open` each.
+        CHECK(g_opened == 8 && g_closed == 1);
+        // A name the client does not take is not asked for; one the client opens nothing for: the reason once, the same
+        // answer at the second call.
+        CHECK(Count("ecs: 'EntitiesX' gets no table of entities: the client takes a name of 1 to 31 characters") == 1);
+        CHECK(Logged("EntitiesX: no table: status 7, again 7, pointers null") && !TableNamed("EntitiesX"));
+        CHECK(Count("ecs: 'entities-t' gets no table of entities: the client opened none under that name") == 1);
+        CHECK(Logged("entities-t: no table: status 6, again 6, pointers null") && !TableNamed("entities-t"));
+        // A load that is refused: the table it opened is closed, once, and the extension gets no call.
+        CHECK(Logged("extensions: 'entities-r' is disabled: it declined to initialise") && r->closes == 1 && !r->open &&
+              !r->closedInside);
+        CHECK(Logged("1 tables of entities"));
+        // Asked by the core's own code, and from another thread: refused.
+        CHECK(Export<int (*)()>("entities-a", "Test_Open")() == WXL_E_DENIED);
+        CHECK(Export<int (*)()>("entities-a", "Test_OpenOnThread")() == WXL_E_DENIED);
+
+        // A world: every table is told, each call as its extension's code.
+        Frame();
+        WorldEnter(530);
+        Frame({ kCreature, kSelf, kOtherPlayer });
+        CHECK(Told("entities-a", 1) == 2 && Told("entities-b", 1) == 2 && r->calls == 0);
+        CHECK(Logged("entities-a: life 1, 0 entities, map 530, owner " +
+                     std::to_string(Export<uint32_t (*)()>("entities-a", "Test_Owner")())));
+        CHECK(Logged("entities-b: life 2, 3 entities, map 530, owner " +
+                     std::to_string(Export<uint32_t (*)()>("entities-b", "Test_Owner")())));
+        CHECK(Export<uint32_t (*)()>("entities-a", "Test_Owner")() !=
+              Export<uint32_t (*)()>("entities-b", "Test_Owner")());
+        CHECK(Told("entities-a", 3) == 1 && Told("entities-b", 3) == 1);
+        SetFieldOf(kCreature, 24, 900);
+        SetFieldOf(kSelf, 24, 1200);
+        SetFieldOf(kSelf, 25, 7); // not watched
+        Frame();
+        CHECK(Told("entities-a", 2) == 1 && Logged("entities-a: field 24 of 600: 0 to 900") &&
+              Logged("entities-b: field 24 of 500: 0 to 1200"));
+        CHECK(!Logged("field 25 of"));
+        SetFieldOf(kCreature, 24, 850);
+        Frame({ kCreature + 1 });
+
+        // A line through a table from another thread reaches the log under the table's name.
+        CHECK(Export<int (*)(const char*)>("entities-a", "Test_LogOnThread")("a line from a thread") == 1);
+        CHECK(Logged("entities-a: a line from a thread") && g_droppedLines == 0);
+
+        // A fault in a life handler, in a field handler, in a system: that extension alone is disabled, its table
+        // closed where it faulted, and the others are told the same batch and the next.
+        const uint32_t livesB = Told("entities-b", 1), fieldsB = Told("entities-b", 2), runsB = Told("entities-b", 3);
+        FaultIn("entities-a", 1);
+        Leave({ kCreature + 1 });
+        CheckFaulted("entities-a");
+        CHECK(Told("entities-b", 1) == livesB + 1 && b->open && c->open && d->open && g_table.open);
+        FaultIn("entities-c", 2);
+        SetFieldOf(kCreature, 24, 800);
+        Frame();
+        CheckFaulted("entities-c");
+        CHECK(Told("entities-b", 2) == fieldsB + 1 && Told("entities-d", 2) == Told("entities-b", 2));
+        FaultIn("entities-d", 3);
+        Frame();
+        CheckFaulted("entities-d");
+        CHECK(Told("entities-b", 3) == runsB + 2 && b->open && IsRunning(b->api) && !IsRunning(d->api));
+        CHECK(!Logged("extensions: 'entities-b' is disabled") && !Logged("extensions: 'wxl-ecs' is disabled"));
+        // Nothing more reaches a disabled one, whatever the client asks: its table is known and gets no call.
+        const uint32_t livesA = Told("entities-a", 1), runsD = Told("entities-d", 3);
+        Frame({ kCreature + 2 });
+        Leave({ kCreature + 2 });
+        g_ran = 0;
+        CHECK(g_call(a->api, &Ran, nullptr) == 0 && g_call(d->api, &Ran, nullptr) == 0 && g_ran == 0);
+        CHECK(g_call(b->api, &Ran, nullptr) == 1 && g_call(g_table.api, &Ran, nullptr) == 1 && g_ran == 2);
+        CHECK(Told("entities-a", 1) == livesA && Told("entities-d", 3) == runsD && a->closes == 1 && d->closes == 1);
+        // A line logged from a thread through a closed table is dropped.
+        CHECK(Export<int (*)(const char*)>("entities-a", "Test_LogOnThread")("a late line") == 1);
+        CHECK(g_droppedLines == 1 && !Logged("a late line"));
+        // The world goes on for the host's own events and for the example.
+        CHECK(Logged("wxl-ecs: #1 start: a component, a life handler, a field handler, a system"));
+        CHECK(Logged("wxl-ecs: #2 world enter, map 530") &&
+              Logged("the player of this client came, GUID f000000000001f4, health 0"));
+        CHECK(Logged("health of f00000000000258: 0 to 900") && Logged("the system runs: 3 row(s) in its first batch"));
+
+        if (ending == 2)
+        {
+            WorldLeave();
+            CHECK(Logged("wxl-ecs: #") && Logged("world leave, map 530: 4 change(s) of health") &&
+                  Logged("map 530: 2 player(s) came and went"));
+            CHECK(Logged("map 530: 3 unit(s) came and went"));
+        }
+        // The end. Each extension stops while its table answers, then its table is closed, once, its DLL gone; the
+        // host's own table is the last. The disabled ones were closed before and are not closed again.
+        const int invokes = g_invokes;
+        if (ending == 1) g_stop();
+        else g_stage(3);
+        CHECK(Logged("entities-b: stopping: the table answers") && !Logged("the table is closed"));
+        CHECK(b->closes == 1 && !b->closedInside && !b->closedLoaded && example->closes == 1 && !example->closedLoaded);
+        CHECK(a->closes == 1 && c->closes == 1 && d->closes == 1 && r->closes == 1 && g_table.closes == 1 &&
+              g_closed == 7);
+        CHECK(g_closeOrder.size() == 7 && g_closeOrder[4] == "wxl-ecs" && g_closeOrder[5] == "entities-b" &&
+              g_closeOrder[6] == "wxl-core");
+        CHECK(Logged(ending == 2 ? " stop, 0 line(s) marked wrong"
+                                 : " stop inside a world (the client closes from it), 0 line(s) marked wrong"));
+        CHECK(Logged("extensions: 'entities-b' ends; taken back: 1 tables of entities"));
+        CHECK(!GetModuleHandleA("entities-b.dll") && !GetModuleHandleA("entities-a.dll") &&
+              !GetModuleHandleA("wxl-ecs.dll"));
+        // The leaves a client still tells reach no extension, and a call it would still ask for is not made.
+        PoisonTables();
+        WorldLeave();
+        WorldEnter(1);
+        Frame({ kSelf });
+        WorldLeave();
+        g_ran = 0;
+        if (g_call) CHECK(g_call(b->api, &Ran, nullptr) == 0 && g_call(example->api, &Ran, nullptr) == 0 && g_ran == 0);
+        if (ending != 1) g_stop();
+        g_stop();
+        CHECK(g_invokes == invokes && !g_call && g_closed == 7 && g_opened == 8 && g_trapped == 0 && g_wrongSlots == 0);
+        CHECK(!Logged("WRONG") && Logged("wxl-core stopped"));
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    /// The child of EntitiesClientFault: the client faults inside a function of a table an extension called from its
+    /// life handler. The fault is the client's: nothing catches it and this process ends there.
+    void EntitiesClientFaultChild()
+    {
+        StageEntities("entities-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        WorldEnter(1);
+        Frame({ kSelf });
+        FaultIn("entities-a", 4);
+        g_getFaults = true;
+        std::printf("the client faults now\n");
+        Leave({ kSelf });
+        std::printf("FAIL the fault of the client was caught\n");
+        ExitProcess(3);
+    }
+
+    /// Runs this program again in `mode` and answers its exit code; 0xFFFFFFFF when it did not end in a minute.
+    DWORD RunChild(const std::string& mode, const std::string& dll, const std::string& root)
+    {
+        char self[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, self, MAX_PATH);
+        std::string command = std::string("\"") + self + "\" " + mode + " \"" + dll + "\" \"" + g_built + "\" \"" +
+                              g_current + "\" \"" + root + "\"";
+        STARTUPINFOA        startup{};
+        PROCESS_INFORMATION process{};
+        startup.cb = sizeof startup;
+        if (!CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process))
+            return 0xFFFFFFFF;
+        DWORD code = 0xFFFFFFFF;
+        if (WaitForSingleObject(process.hProcess, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+        else TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return code;
+    }
+
     // ---- an extension given by path ----
 
     int Given(const std::string& path)
@@ -1276,7 +2018,10 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc < 6)
     {
-        std::printf("usage: wxl-client-stand-in <full|world|world-closing|world-stop|world-left|refused|missing|older|settings|given> <WarcraftXL.dll> <built> <current> <scratch> [extension.dll]\n");
+        std::printf("usage: wxl-client-stand-in "
+                    "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
+                    "client-fault|refused|missing|older|settings|given> <WarcraftXL.dll> <built> <current> <scratch> "
+                    "[extension.dll]\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -1329,6 +2074,20 @@ int main(int argc, char** argv)
     else if (mode == "missing") MissingTable();
     else if (mode == "older") Older();
     else if (mode == "settings") Settings();
+    else if (mode == "entities") Entities(0);
+    else if (mode == "entities-stop") Entities(1);
+    else if (mode == "entities-left") Entities(2);
+    else if (mode == "entities-client-fault")
+    {
+        // Nothing catches the fault: the child ends on it, and its log holds no extension disabled for it.
+        const DWORD code = RunChild("entities-client-fault-child", dll, g_root + "\\child");
+        std::printf("the child ended with 0x%08lX\n", code);
+        const std::string log = ReadFile(g_root + "\\child\\Logs\\wxl-core.log");
+        CHECK(code == 0xC0000005);
+        CHECK(log.find("entities-a: life 3, 1 entities") != std::string::npos &&
+              log.find("is disabled") == std::string::npos);
+    }
+    else if (mode == "entities-client-fault-child") EntitiesClientFaultChild();
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

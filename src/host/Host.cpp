@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The 64-bit WarcraftXL.dll: the core for a 64-bit client that loads it by itself and gives it its tables. The
 // client calls ext_host_start once, early in its start, then tells its stages and each frame; the extensions of
-// Extensions\ load at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says it is closing.
+// Extensions\ load at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says
+// it is closing.
 //
 // The host opens one table of the client's world of entities, its own, for OnWorldEnter and OnWorldLeave
-// (WorldBridge.cpp), and none for an extension. It gives the client no call guard (set_call): the one callback of that
-// table is the host's own code, called like the functions of this file, and the guard is the owners'
-// (runtime/Owners.hpp), around each call the host makes into an extension. A line logged through a table goes to the
-// core's log, which is safe from any thread.
+// (WorldBridge.cpp), and one for each extension that asks for its own through wxl.ecs (EcsBridge.cpp). It gives the
+// client a call guard (set_call): a call into an extension's table runs under the owners' guard
+// (runtime/Owners.hpp), as each call the host itself makes into an extension does, and a call into the host's own
+// table is the host's code, called like the functions of this file. A fault raised inside a function of a table is
+// the client's and is let through. A line logged through a table goes to the core's log, which is safe from any
+// thread.
 //
 // The client guards none of its calls into this DLL: a fault in a function of this file ends the client.
 
@@ -40,13 +43,15 @@ namespace
 
     /// A world entered and not left is left first, while the extensions are loaded and every service answers. The
     /// extensions go while the client's tables still answer, then the tables are let go: the services answer that
-    /// they are not available and nothing of the client behind `get` is read again. Once.
+    /// they are not available and nothing of the client behind `get` is read again. An extension's table of entities
+    /// is closed as its DLL goes, before the host's own: the leaves the client still tells reach no extension. Once.
     void Unload()
     {
         if (g_unloaded) return;
         g_unloaded = true;
         wxl::host::LeaveWorld();
         ext::Unload();
+        wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
         wxl::host::WithdrawInterface();
@@ -114,6 +119,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishNet(), "wxl.net", "the \"net\" table");
     Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");
 
+    wxl::host::PublishEcs();
     client::SetLog(&OnLog);
     client::SetStage(&OnStage);
     client::SetFrame(&OnFrame);
@@ -129,6 +135,7 @@ extern "C" WXL_EXPORT void ext_host_stop(void)
     if (!g_started) return;
     g_started = false;
     Unload(); // only when the closing stage was never told
+    wxl::host::ReleaseEcs();
     client::SetFrame(nullptr);
     client::SetStage(nullptr);
     client::SetLog(nullptr);

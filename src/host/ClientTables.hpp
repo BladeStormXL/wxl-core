@@ -18,7 +18,8 @@
 extern "C"
 {
     /// The table of one extension in the client's world of entities. The host opens one, its own, for the events of
-    /// the world; of its functions it calls on_life and self alone, and the others are slots here.
+    /// the world, and one for each extension that asks for its own (wxl.ecs), which calls it directly; of its
+    /// functions the host calls on_life and self alone, and the others are slots here.
     struct ext_api;
 
     /// What the client tells a function given to on_life: a world entered or left (no entity), or entities that
@@ -199,6 +200,34 @@ namespace wxl::host::client
 
     inline void SetStage(void (*fn)(uint32_t)) { g_host->set_stage(fn); }
     inline void SetFrame(void (*fn)(void)) { g_host->set_frame(fn); }
+
+    /// Every call of the client into a table goes through `fn`, one call for one batch of rows, of lives or of field
+    /// changes: it calls thunk(data) and answers 1, or 0 when the extension of that table faulted. `table` is an
+    /// address to tell the tables apart. Null: the client just calls.
+    inline void SetCall(int32_t (*fn)(const ext_api* table, void (*thunk)(void* data), void* data))
+    {
+        g_host->set_call(fn);
+    }
+
+    /// Whether a function of an extension table runs on the calling thread. Any thread.
+    inline bool InHostCode() { return g_host && g_host->in_host_code() != 0; }
+
+    namespace tables
+    {
+        /// What a table must be for an extension to call it: this abi, and at least as long as declared here.
+        inline bool Accepts(const ext_api* table)
+        {
+            return table->abi == kAbi && table->struct_size >= sizeof(ext_api);
+        }
+
+        /// One table under `name` ([a-z0-9_-], 1 to 31 characters, not open yet); null otherwise.
+        inline const ext_api* Open(const char* name) { return g_host ? g_host->open(name) : nullptr; }
+
+        /// The client removes what the table registered, at once outside a phase of its frame, at the next frame
+        /// inside one, and calls nothing of it again, from the call on. The table is not used after, but for a line
+        /// logged from another thread, which the client drops.
+        inline void Close(const ext_api* table) { if (g_host && table) g_host->close(table); }
+    }
 
     namespace world
     {

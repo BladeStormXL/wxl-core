@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "wxl/abi/Common.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -37,6 +39,14 @@ namespace wxl::runtime::owners
     /// it: the owner is then disabled and false returned, and the caller goes on as if the call had
     /// returned. The core's own code runs unguarded. `what` names the call for the log ("WXL_Load").
     bool Call(Id owner, const char* what, void (*fn)(void* context), void* context);
+
+#if !defined(WXL_ARCH_X86)
+    /// For a host whose own functions an extension calls directly. The guard asks `fn` at the moment of a fault, on
+    /// the thread that faulted and before any frame is unwound: true says the fault was raised inside the host's own
+    /// code. The guard then lets it through as if it were not there: the owner is not disabled and the fault goes to
+    /// whatever is outside. `fn` only reads. Null: none.
+    void SetHostFault(bool (*fn)());
+#endif
 
     template <class F>
     bool Run(Id owner, const char* what, F&& f)

@@ -91,6 +91,34 @@ namespace wxl::runtime::owners
             }
         }
 
+#if !defined(WXL_ARCH_X86)
+        std::atomic<bool (*)()> g_hostFault{ nullptr };
+
+        /// The filter of the guard, run where the fault was raised, before any frame is unwound. A fault of the
+        /// host's own code keeps searching: nothing is recorded and nothing unwound.
+        int FaultFilter(seh::x64::Frame& frame, EXCEPTION_POINTERS* raised) noexcept
+        {
+            const auto hostFault = g_hostFault.load(std::memory_order_acquire);
+            if (hostFault && hostFault()) return EXCEPTION_CONTINUE_SEARCH;
+            return seh::x64::Filter(frame, raised);
+        }
+
+        /// The owner's code is reached by a call of its own (seh::Called), which is what the guard covers.
+        __declspec(noinline) bool Guarded(void (*fn)(void*), void* context, seh::Fault* fault)
+        {
+            seh::x64::Frame frame{ seh::Catch::Any, {} };
+            __try
+            {
+                seh::Called(fn, context);
+                return true;
+            }
+            __except (FaultFilter(frame, GetExceptionInformation()))
+            {
+                *fault = frame.fault;
+                return false;
+            }
+        }
+#else
         /// Holds no object with a destructor: the guard may leave it through a longjmp. The owner's code is
         /// reached by a call of its own (seh::Called), which is what the x86-64 guard covers.
         __declspec(noinline) bool Guarded(void (*fn)(void*), void* context, seh::Fault* fault)
@@ -106,6 +134,7 @@ namespace wxl::runtime::owners
                 return false;
             }
         }
+#endif
     }
 
     Id Add(const char* name, const char* folder)
@@ -153,6 +182,10 @@ namespace wxl::runtime::owners
     }
 
     Id Current() { return g_current; }
+
+#if !defined(WXL_ARCH_X86)
+    void SetHostFault(bool (*fn)()) { g_hostFault.store(fn, std::memory_order_release); }
+#endif
 
     bool Call(Id owner, const char* what, void (*fn)(void*), void* context)
     {
