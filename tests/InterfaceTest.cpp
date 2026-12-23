@@ -295,17 +295,24 @@ namespace
         count = 1;
         CHECK(iface::Extend(names, count, WXL_INTERFACE_GAME) && count == 3);
         CHECK(Api()->EventReady(mine) && Api()->EventReady(shared));
-        CHECK(Api()->Signal(mine, &PushNothing, nullptr) == WXL_E_INVALID_ARGUMENT && g_raised.size() == 3);
+        CHECK(Api()->Signal(mine, &PushNothing, nullptr) == WXL_E_DENIED && g_raised.size() == 3);
         CHECK(Api()->Signal(shared, &PushNothing, nullptr) == WXL_OK && g_raised.size() == 4 && g_raised[3].owner == b);
-        // A disabled extension declares nothing more.
+        // A disabled extension raises nothing, whatever the event, and declares nothing more.
         WXL_InterfaceEvent late = 0;
-        int                declared = -1, scripted = -1, handled = -1;
+        int                declared = -1, scripted = -1, handled = -1, signalled = -1, none = -1;
         owners::Run(a, "declare", [&] {
+            signalled = Api()->Signal(shared, &PushNothing, nullptr);
+            none      = Api()->Signal(9999, &PushNothing, nullptr);
             declared = Api()->AddEvent("CHECK_LATE", WXL_INTERFACE_GAME, &late);
             scripted = Api()->AddScript("n", "x", WXL_INTERFACE_GAME, WXL_INTERFACE_AFTER_LOAD);
             handled  = Api()->OnLoad(WXL_INTERFACE_GAME, &Handler, nullptr);
         });
         CHECK(declared == WXL_E_DENIED && late == 0 && scripted == WXL_E_DENIED && handled == WXL_E_DENIED);
+        CHECK(signalled == WXL_E_DENIED && none == WXL_E_DENIED && g_raised.size() == 4);
+        // An event nobody declared, and one a running extension did not declare, are still a wrong argument.
+        CHECK(Api()->Signal(9999, &PushNothing, nullptr) == WXL_E_INVALID_ARGUMENT);
+        owners::Run(c, "signal", [&] { answer = Api()->Signal(mine, &PushNothing, nullptr); });
+        CHECK(answer == WXL_E_INVALID_ARGUMENT);
     }
 
     void CheckLoads()

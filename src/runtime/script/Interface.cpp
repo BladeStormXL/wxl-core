@@ -85,24 +85,27 @@ namespace wxl::runtime::iface
             return false;
         }
 
-        /// Whose code raises the event: the caller when it declared it and still runs; for the core's own stack
-        /// (a detour of an extension runs there), the first of its declarers still running. False: nobody.
-        bool Raiser(const Event& event, owners::Id* out)
+        /// Whose code raises the event: the caller when it declared it; for the core's own stack (a detour of an
+        /// extension runs there), the first of its declarers still running. WXL_OK; WXL_E_INVALID_ARGUMENT when the
+        /// caller did not declare it; WXL_E_DENIED when the extensions it would be raised for are all disabled.
+        int Raiser(const Event& event, owners::Id* out)
         {
             const owners::Id caller = owners::Current();
-            if (caller != owners::kCore)
-            {
-                *out = caller;
-                return Declares(event, caller) && owners::Running(caller);
-            }
+            *out                    = caller;
+            if (caller != owners::kCore) return Declares(event, caller) ? WXL_OK : WXL_E_INVALID_ARGUMENT;
+            bool disabled = false;
             for (const owners::Id id : event.declarers)
-                if (id != owners::kCore && owners::Running(id))
+            {
+                if (id == owners::kCore) continue;
+                if (owners::Running(id))
                 {
                     *out = id;
-                    return true;
+                    return WXL_OK;
                 }
-            *out = owners::kCore;
-            return Declares(event, owners::kCore);
+                disabled = true;
+            }
+            if (Declares(event, owners::kCore)) return WXL_OK;
+            return disabled ? WXL_E_DENIED : WXL_E_INVALID_ARGUMENT;
         }
 
         int __cdecl AddEvent(const char* name, uint32_t where, WXL_InterfaceEvent* out)
@@ -145,10 +148,12 @@ namespace wxl::runtime::iface
 
         int __cdecl Signal(WXL_InterfaceEvent event, WXL_PushArguments push, void* user)
         {
-            if (!OnMainThread("Signal")) return WXL_E_DENIED;
+            if (!OnMainThread("Signal") || !owners::Running(owners::Current())) return WXL_E_DENIED;
             Event* e = Find(event);
-            owners::Id owner = owners::kCore;
-            if (!e || !Raiser(*e, &owner)) return WXL_E_INVALID_ARGUMENT;
+            if (!e) return WXL_E_INVALID_ARGUMENT;
+            owners::Id owner  = owners::kCore;
+            const int  raiser = Raiser(*e, &owner);
+            if (raiser != WXL_OK) return raiser;
             if (!g_host) return WXL_E_NOT_FOUND;
             e->hint = g_host->IndexOf(e->name, e->hint);
             if (e->hint < 0) return WXL_E_NOT_FOUND;

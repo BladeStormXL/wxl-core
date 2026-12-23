@@ -708,7 +708,7 @@ namespace harness
             CHECK(Now() == loading && g_stack.size() == 1 && owners::Current() == owners::kCore && g_errorJump == nullptr &&
                   wxl::seh::x86::ChainHead() == chain);
             Set(clean);
-            CHECK(api->Signal(inGame, &PushArguments, &push) == WXL_E_INVALID_ARGUMENT && push.calls == 1);
+            CHECK(api->Signal(inGame, &PushArguments, &push) == WXL_E_DENIED && push.calls == 1); // disabled by now
             CHECK(api->EventReady(inGame));
         }
         reset();
@@ -743,7 +743,7 @@ namespace harness
         CHECK(load("Interface\\FrameXML\\FrameXML.toc", nullptr, nullptr, nullptr) == 1);
         CHECK(g_order == "Wh2 f LOAD[check chunk]" && !owners::Running(other) && Now() == loading);
         Set(clean);
-        CHECK(api->Signal(inBoth, nullptr, nullptr) == WXL_E_INVALID_ARGUMENT);
+        CHECK(api->Signal(inBoth, nullptr, nullptr) == WXL_E_DENIED); // both of its extensions are disabled
         CHECK(g_stack.size() == 1 && g_errorJump == nullptr && wxl::seh::x86::ChainHead() == chain && g_panics == 0 && g_refused == 0);
         g_stack.clear();
         DestroyEvents();
