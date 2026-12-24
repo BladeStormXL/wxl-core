@@ -124,14 +124,23 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-ecs
             SOURCES "${wxl_sdk_examples}/ecs/src/Ecs.cpp"
             OUTPUT_DIRECTORY "${client_built}/wxl-ecs")
+        # wxl.storage: an extension over the C table, and the SDK's example over the C++ one.
+        wxl_add_extension(wxl-test-stored
+            SOURCES extensions/host/Stored.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-stored")
+        wxl_add_extension(wxl-storage
+            SOURCES "${wxl_sdk_examples}/storage/src/Storage.cpp"
+            OUTPUT_DIRECTORY "${client_built}/wxl-storage")
         add_executable(wxl-client-stand-in ClientStandIn.cpp)
         target_include_directories(wxl-client-stand-in PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
-        add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-current)
+        add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
+                         wxl-storage wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
-                     entities-client-fault refused missing older settings given)
+                     entities-client-fault refused missing older settings storage storage-end storage-older
+                     storage-none storage-idle given)
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"
                              "${CMAKE_CURRENT_BINARY_DIR}/built/current" "${CMAKE_CURRENT_BINARY_DIR}/scratch-client-${mode}"

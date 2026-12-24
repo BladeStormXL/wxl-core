@@ -71,4 +71,14 @@ namespace wxl::runtime::owners
 
     /// The same at the owner's normal end, once its DLL is unloaded: one line of the log, not an error.
     void Retire(Id owner);
+
+    /// For a host whose lists, and whose client's functions, are one thread's: the calling thread is that one from
+    /// now on. A Disable on another thread then stops the owner at once and logs why, and takes nothing back: Call
+    /// answers false for that owner without calling it, from any thread, and what it holds waits for TakeBackLate.
+    /// A host that never calls this takes back on whatever thread disables.
+    void MainThread();
+
+    /// Takes back what the owners disabled on another thread hold, one line of the log each. On the main thread;
+    /// answers how many owners.
+    uint32_t TakeBackLate();
 }

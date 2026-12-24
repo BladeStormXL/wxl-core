@@ -21,6 +21,11 @@ namespace wxl::host
     bool PublishNet();
     /// wxl.files: over the "files" table.
     bool PublishFiles();
+    /// wxl.storage, redirects and providers: over the "files" table. Before the first extension loads.
+    bool PublishStorage();
+    /// Takes the host's resolver and provider back from the client, which answers once no thread is inside either:
+    /// before the first extension's DLL is freed. Nothing is registered from here on.
+    void WithdrawStorage();
 
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.

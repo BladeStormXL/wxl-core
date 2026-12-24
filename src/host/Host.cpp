@@ -12,6 +12,10 @@
 // the client's and is let through. A line logged through a table goes to the core's log, which is safe from any
 // thread.
 //
+// The client asks the host's resolver and provider of file names (StorageBridge.cpp) on any thread. An extension that
+// faults there, off the main thread, is stopped at once, and what it holds is taken back at the next frame or at the
+// unload, on the main thread, where the client's functions work and the core's lists live.
+//
 // The client guards none of its calls into this DLL: a fault in a function of this file ends the client.
 
 #include "host/Bridges.hpp"
@@ -19,6 +23,7 @@
 
 #include "common/Log.hpp"
 #include "engine/events/Event.hpp"
+#include "runtime/Owners.hpp"
 #include "runtime/extensions/Extensions.hpp"
 #include "runtime/script/Interface.hpp"
 #include "wxl/abi/Common.h"
@@ -45,11 +50,15 @@ namespace
     /// extensions go while the client's tables still answer, then the tables are let go: the services answer that
     /// they are not available and nothing of the client behind `get` is read again. An extension's table of entities
     /// is closed as its DLL goes, before the host's own: the leaves the client still tells reach no extension. Once.
+    /// The client's other threads are out of every extension before the first DLL goes: the resolver and the provider
+    /// are taken back first.
     void Unload()
     {
         if (g_unloaded) return;
         g_unloaded = true;
         wxl::host::LeaveWorld();
+        wxl::host::WithdrawStorage();
+        wxl::runtime::owners::TakeBackLate();
         ext::Unload();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
@@ -90,6 +99,7 @@ namespace
     void OnFrame()
     {
         if (g_unloaded) return;
+        wxl::runtime::owners::TakeBackLate();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -111,6 +121,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     client::Bind(api);
     // The client calls this on its main thread: the services refuse another one from the first extension on.
     wxl::runtime::iface::MainThread();
+    wxl::runtime::owners::MainThread();
     ext::Install();
     Missing(wxl::host::PublishLua(), "wxl.lua", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishInterface(), "wxl.interface", "the \"interface\" or the \"lua\" table");
@@ -118,6 +129,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishSettingsFunctions(), "WXL_Settings_* and /wxl", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishNet(), "wxl.net", "the \"net\" table");
     Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");
+    Missing(wxl::host::PublishStorage(), "wxl.storage", "the \"files\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);

@@ -24,6 +24,7 @@ namespace wxl::runtime::owners
             std::string       folder;
             bool              lowLevel = false;
             std::atomic<bool> running{ true };
+            std::atomic<bool> late{ false }; ///< disabled on another thread than the main one, nothing taken back yet
         };
 
         struct Kind
@@ -45,6 +46,9 @@ namespace wxl::runtime::owners
         }
 
         thread_local Id g_current = kCore;
+
+        std::atomic<DWORD> g_mainThread{ 0 }; ///< 0: any thread takes back
+        std::atomic<bool>  g_late{ false };   ///< an owner waits for TakeBackLate
 
         Owner* Find(Id owner)
         {
@@ -197,6 +201,12 @@ namespace wxl::runtime::owners
             g_current = previous;
             return true;
         }
+        // Disabled on another thread and not taken back yet: none of its code runs, whatever still names it.
+        if (const Owner* o = Find(owner); o && o->late.load(std::memory_order_acquire))
+        {
+            g_current = previous;
+            return false;
+        }
         seh::Fault fault;
         const bool returned = Guarded(fn, context, &fault);
         g_current           = previous;
@@ -221,13 +231,27 @@ namespace wxl::runtime::owners
         /// Stops calling the owner's code and takes back what it holds; false when that was done already. `held`
         /// says what was taken back and what was kept.
         bool Stop(Owner* o, Id owner, std::string& held);
+
+        /// What `owner` holds, taken back kind by kind, in words.
+        std::string TakeAll(Id owner);
     }
 
     void Disable(Id owner, const char* reason)
     {
         Owner*      o = Find(owner);
         std::string held;
-        if (!o || !Stop(o, owner, held)) return;
+        if (!o) return;
+        const DWORD mainThread = g_mainThread.load(std::memory_order_acquire);
+        if (mainThread && GetCurrentThreadId() != mainThread)
+        {
+            if (!o->running.exchange(false)) return;
+            o->late.store(true, std::memory_order_release);
+            g_late.store(true, std::memory_order_release);
+            WLOG_ERROR("extensions: '%s' is disabled: %s; what it holds is taken back on the main thread",
+                       o->name.c_str(), reason ? reason : "no reason given");
+            return;
+        }
+        if (!Stop(o, owner, held)) return;
         WLOG_ERROR("extensions: '%s' is disabled: %s; %s", o->name.c_str(), reason ? reason : "no reason given",
                    held.c_str());
     }
@@ -240,12 +264,38 @@ namespace wxl::runtime::owners
         WLOG_INFO("extensions: '%s' ends; %s", o->name.c_str(), held.c_str());
     }
 
+    void MainThread() { g_mainThread.store(GetCurrentThreadId(), std::memory_order_release); }
+
+    uint32_t TakeBackLate()
+    {
+        if (!g_late.load(std::memory_order_acquire) || !g_late.exchange(false)) return 0;
+        uint32_t   owners = 0;
+        const Id   count  = g_count.load(std::memory_order_acquire);
+        for (Id owner = 1; owner <= count; ++owner)
+        {
+            Owner* o = g_owners[owner - 1];
+            if (!o->late.exchange(false)) continue;
+            const std::string held = TakeAll(owner);
+            WLOG_INFO("extensions: '%s', disabled on another thread: %s", o->name.c_str(), held.c_str());
+            ++owners;
+        }
+        return owners;
+    }
+
     namespace
     {
         bool Stop(Owner* o, Id owner, std::string& held)
         {
-            if (!o->running.exchange(false)) return false;
-            std::string taken, kept;
+            // An owner disabled on another thread is stopped already, and still holds everything.
+            const bool ran = o->running.exchange(false), late = o->late.exchange(false);
+            if (!ran && !late) return false;
+            held = TakeAll(owner);
+            return true;
+        }
+
+        std::string TakeAll(Id owner)
+        {
+            std::string taken, kept, held;
             for (const Kind& kind : Kinds())
             {
                 const uint32_t n = kind.takeBack(owner);
@@ -263,7 +313,7 @@ namespace wxl::runtime::owners
             }
             held = taken.empty() ? "it held nothing to take back" : "taken back: " + taken;
             if (!kept.empty()) held += "; kept: " + kept;
-            return true;
+            return held;
         }
     }
 }

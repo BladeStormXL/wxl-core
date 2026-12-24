@@ -5,7 +5,8 @@
 // the client renames is then renamed here alone; a layout that moves stops the build at the sizes.
 //
 // Every function of every table is called on the main thread, the one that called ext_host_start; from another one
-// the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files". What
+// the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files". The
+// functions given to `set_resolver` and `set_provider` of "files" are called by the client on any thread. What
 // `get` answered works until the call of the closing stage has returned (until ext_host_stop when that stage is never
 // told): the tables are then let go (Release), and each function below does nothing and answers 0, null, or what it
 // says.
@@ -119,6 +120,12 @@ extern "C"
     /// Writes another name into `other` (`size` bytes) and answers nonzero for the client to look for that one.
     using ext_file_resolver = int (*)(const char* name, char* other, uint32_t size);
 
+    /// Answers nonzero when the file `name` is its own, after one call of `write` with all its bytes, none for an
+    /// empty file. `write` is null when the client only asks whether the file exists.
+    using ext_file_provider = int (*)(const char* name, void (*write)(void* user, const void* bytes, uint32_t size),
+                                      void* user);
+
+    /// `set_provider` came after the others: a table of 32 bytes ends before it.
     struct ext_files_api
     {
         uint32_t struct_size;
@@ -127,6 +134,7 @@ extern "C"
                     void (*write)(void* user, const void* bytes, uint32_t size), void* user);
         int (*exists)(const char* name, uint32_t flags);
         void (*set_resolver)(ext_file_resolver fn);
+        void (*set_provider)(ext_file_provider fn);
     };
 }
 
@@ -137,7 +145,8 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 176 && offsetof(ext_lua_api, as_own) == 168);
 static_assert(sizeof(ext_interface_api) == 56);
 static_assert(sizeof(ext_net_api) == 48);
-static_assert(sizeof(ext_files_api) == 32 && offsetof(ext_files_api, set_resolver) == 24);
+static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolver) == 24 &&
+              offsetof(ext_files_api, set_provider) == 32);
 
 namespace wxl::host::client
 {
@@ -165,12 +174,12 @@ namespace wxl::host::client
     }
 
     /// One table of the client: null when it has none of that name and version, one that carries another version,
-    /// or a shorter one than declared here.
+    /// or a shorter one than `least` bytes, which is the whole table as declared here unless said.
     template <class Table>
-    const Table* Get(const char* name, uint32_t version)
+    const Table* Get(const char* name, uint32_t version, size_t least = sizeof(Table))
     {
         const auto* table = static_cast<const Table*>(g_host->get(name, version));
-        return table && table->version == version && table->struct_size >= sizeof(Table) ? table : nullptr;
+        return table && table->version == version && table->struct_size >= least ? table : nullptr;
     }
 
     inline void Bind(const ext_host_api* api)
@@ -179,7 +188,8 @@ namespace wxl::host::client
         g_lua       = Get<ext_lua_api>("lua", kLuaVersion);
         g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
-        g_files     = Get<ext_files_api>("files", kFilesVersion);
+        // Taken without its last function too: HasProvider says which.
+        g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
@@ -390,8 +400,18 @@ namespace wxl::host::client
         }
         /// Nonzero when the client would find the file. Any thread.
         inline int Exists(const char* name, uint32_t flags) { return g_files ? g_files->exists(name, flags) : 0; }
-        /// One resolver for every name the client looks for; it runs on any thread, two at once. Null: none. Main
-        /// thread, never from a resolver.
+        /// One resolver for every name the client looks for without naming an archive, but the code of the interface
+        /// (Interface\FrameXML, Interface\GlueXML), a read with kRaw and what a resolver or a provider asks itself. It
+        /// runs on any thread, two at once. Null: none. Main thread, never from a resolver or a provider; it returns
+        /// once no thread is inside the one in place before.
         inline void SetResolver(ext_file_resolver fn) { if (g_files) g_files->set_resolver(fn); }
+
+        /// Whether this client's table has SetProvider.
+        inline bool HasProvider() { return g_files && g_files->struct_size >= sizeof(ext_files_api); }
+        /// One provider, asked for the same names after the resolver, with the name it gave, before the disk and the
+        /// archives. It runs on any thread, two at once, and the client copies the bytes during its call of `write`.
+        /// Null: none. Main thread, never from a resolver or a provider; it returns once no thread is inside the one
+        /// in place before.
+        inline void SetProvider(ext_file_provider fn) { if (HasProvider()) g_files->set_provider(fn); }
     }
 }

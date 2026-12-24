@@ -2,7 +2,8 @@
 // wxl-client-stand-in <mode> <WarcraftXL.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
 // client. It loads the real DLL, gives it the table of ext_host_start and the four tables behind `get`, and tells it
 // stages, frames, interface loads, messages and the events of its world. Its script state is the stand-in of FakeLua.hpp with a protected call
-// whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension.
+// whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension. It looks for a
+// file as a client does: the resolver then the provider it was given, on whatever thread opens the file.
 //   full     every service, 1000 script errors, a fault, the closing stage then the stop
 //   world    OnWorldEnter and OnWorldLeave: a login, a map change, a logout, the world told before the player, the
 //            player gone and back, a world left before the player came, a handler that faults in each event
@@ -15,6 +16,13 @@
 //   entities-client-fault  the client faults inside a function of a table: a child process ends on it
 //   refused  a start with another abi, one with a short table
 //   missing  a client without its "net" table and whose `open` answers null; a stop the closing stage never came before
+//   storage  wxl.storage: redirects and providers of several extensions in their order, a decline, an empty file,
+//            existence, a transform, registering from a thread and from inside a redirect, two threads at once, a
+//            fault in a redirect and in a provider on the main thread and on another, what is taken back and where
+//   storage-end  the client closes while a thread is inside a provider; one registration too many
+//   storage-older  a client whose "files" table ends before set_provider: redirects and no provider
+//   storage-none  a client without its "files" table
+//   storage-idle  an extension that registers nothing: the client is given neither a resolver nor a provider
 //   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
 //   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
@@ -353,22 +361,125 @@ namespace
     std::vector<uint32_t> g_readFlags; ///< the flags of each read
     bool                  g_reading = false; ///< inside a read: the client holds the file
     int                   g_calledBack = 0;  ///< calls of a table made from inside the write of a read
+
+    // A file name, as a client looks for it: the resolver, then the provider with the name it gave, then the
+    // archive. On whatever thread opens the file, two at once. Not for the code of the interface, not with the raw
+    // flag, and not for what a resolver or a provider opens itself. A resolver or a provider is put in place or
+    // removed on the main thread, outside both, and the call returns once no thread is inside the one before.
+    const DWORD                    g_mainThread = GetCurrentThreadId();
+    std::atomic<ext_file_resolver> g_resolver{ nullptr };
+    std::atomic<ext_file_provider> g_provider{ nullptr };
+    std::atomic<int>               g_inResolver{ 0 }, g_inProvider{ 0 };
+    thread_local int               t_asking = 0;         ///< a resolver or a provider on this thread's stack
+    int                            g_resolverSets = 0, g_providerSets = 0;
+    std::atomic<int>               g_setWrong{ 0 };      ///< a set off the main thread, from inside, or never left
+    std::atomic<int>               g_writeWrong{ 0 };    ///< a write twice, of nothing, unclaimed or as a provider's code
+    std::atomic<int>               g_offThread{ 0 };     ///< tables of entities closed off the main thread
+    uint32_t (*g_whoRuns)()        = nullptr;            ///< whose code runs, as the DLL sees it: 0 for the client's
+    std::string                    g_watched;            ///< a module that must outlive the provider
+    bool                           g_withdrawnLoaded = false;
+
+    template <class Fn>
+    void Give(std::atomic<Fn>& slot, std::atomic<int>& inside, Fn fn)
+    {
+        if (GetCurrentThreadId() != g_mainThread || t_asking) ++g_setWrong;
+        slot.store(fn);
+        for (int waited = 0; inside.load() != 0; ++waited)
+        {
+            if (waited > 10000)
+            {
+                ++g_setWrong;
+                break;
+            }
+            Sleep(1);
+        }
+    }
+    void SetResolver(ext_file_resolver fn)
+    {
+        ++g_resolverSets;
+        Give(g_resolver, g_inResolver, fn);
+    }
+    void SetProvider(ext_file_provider fn)
+    {
+        ++g_providerSets;
+        Give(g_provider, g_inProvider, fn);
+        if (!fn && !g_watched.empty()) g_withdrawnLoaded = GetModuleHandleA(g_watched.c_str()) != nullptr;
+    }
+
+    struct Collected
+    {
+        std::string bytes;
+        int         writes = 0;
+        uint32_t    asker  = 0; ///< whose code asked for the file
+    };
+    /// The `write` a provider is given: the client copies the bytes during the call. No guard of a provider is around
+    /// it: the code that runs is the one that asked for the file.
+    void Collect(void* user, const void* bytes, uint32_t size)
+    {
+        auto* c = static_cast<Collected*>(user);
+        if (++c->writes > 1 || !bytes || !size) ++g_writeWrong;
+        if (g_whoRuns && g_whoRuns() != c->asker) ++g_writeWrong;
+        if (bytes) c->bytes.assign(static_cast<const char*>(bytes), size);
+    }
+
+    bool InterfaceCode(const char* name)
+    {
+        return !_strnicmp(name, "Interface\\FrameXML\\", 19) || !_strnicmp(name, "Interface\\GlueXML\\", 18);
+    }
+
+    /// 0: no such file; 1: the archive's; 2: a provider's. `bytes` null: only whether it exists.
+    int Find(const char* name, uint32_t flags, std::string* bytes)
+    {
+        std::string asked = name;
+        if (!(flags & 1) && !t_asking && !InterfaceCode(name))
+        {
+            char other[260] = {};
+            ++t_asking;
+            ++g_inResolver;
+            if (const auto resolver = g_resolver.load(); resolver && resolver(name, other, sizeof other)) asked = other;
+            --g_inResolver;
+            Collected c;
+            c.asker = g_whoRuns ? g_whoRuns() : 0;
+            ++g_inProvider;
+            const auto provider = g_provider.load();
+            const int  own      = provider ? provider(asked.c_str(), bytes ? &Collect : nullptr, &c) : 0;
+            --g_inProvider;
+            --t_asking;
+            if (c.writes && !own) ++g_writeWrong;
+            if (own)
+            {
+                if (bytes) *bytes = c.bytes;
+                return 2;
+            }
+        }
+        const auto found = g_archive.find(asked);
+        if (found == g_archive.end()) return 0;
+        if (bytes) *bytes = found->second;
+        return 1;
+    }
+    /// The client opens a file itself: its bytes, or "<none>".
+    std::string Opened(const std::string& name, int* how = nullptr)
+    {
+        std::string bytes;
+        const int   found = Find(name.c_str(), 0, &bytes);
+        if (how) *how = found;
+        return found ? bytes : "<none>";
+    }
+
     int ReadArchive(const char* name, uint32_t flags, uint32_t maxSize, void (*write)(void*, const void*, uint32_t), void* user)
     {
         g_readFlags.push_back(flags);
         if (g_reading) ++g_calledBack;
-        const auto found = g_archive.find(name);
-        if (found == g_archive.end()) return 1;
-        if (found->second.size() > maxSize) return 2;
+        std::string bytes;
+        if (!Find(name, flags, &bytes)) return 1;
+        if (bytes.size() > maxSize) return 2;
         g_reading = true;
-        if (!found->second.empty()) write(user, found->second.data(), static_cast<uint32_t>(found->second.size()));
+        if (!bytes.empty()) write(user, bytes.data(), static_cast<uint32_t>(bytes.size()));
         g_reading = false;
         return 0;
     }
-    int  FileExists(const char* name, uint32_t) { return g_archive.count(name) ? 1 : 0; }
-    int  g_resolvers = 0;
-    void SetResolver(ext_file_resolver) { ++g_resolvers; }
-    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver };
+    int  FileExists(const char* name, uint32_t flags) { return Find(name, flags, nullptr) ? 1 : 0; }
+    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver, &SetProvider };
 
     // ---- the table of ext_host_start ----
 
@@ -991,6 +1102,7 @@ namespace
             if (t.api != table || !t.open) continue;
             ++g_closed;
             ++t.closes;
+            if (GetCurrentThreadId() != g_mainThread) ++g_offThread;
             if (g_inCallback)
             {
                 t.closedInside = true;
@@ -1103,7 +1215,9 @@ namespace
         CHECK(Logged("scripted-a: loaded") && Logged("scripted-b: loaded") && !Logged("scripted-a: no wxl."));
         CHECK(g_functions.size() >= 16 && g_eventNames && g_load && g_receive);
         // Each table was asked for with its own version.
-        CHECK(g_asked["lua"] == 1 && g_asked["interface"] == 2 && g_asked["net"] == 1 && g_asked["files"] == 2 && g_resolvers == 0);
+        CHECK(g_asked["lua"] == 1 && g_asked["interface"] == 2 && g_asked["net"] == 1 && g_asked["files"] == 2);
+        // Nothing registered a redirect or a provider: the client was given neither.
+        CHECK(g_resolverSets == 0 && g_providerSets == 0);
 
         // The main thread is the one that called the start: before any table of names or load, the services refuse
         // another thread.
@@ -1931,6 +2045,333 @@ namespace
         CHECK(FreeLibrary(g_dll));
     }
 
+    // ---- the storage ----
+
+    void StageStored(const std::string& name)
+    {
+        Stage(name, g_built + "\\wxl-test-stored\\wxl-test-stored.dll", ManifestOf(g_built + "\\wxl-test-stored\\wxl.json"));
+    }
+    /// The whole line of the log that holds `text`; empty without one.
+    std::string LineWith(const std::string& text)
+    {
+        const std::string log = Log();
+        const size_t      at  = log.find(text);
+        if (at == std::string::npos) return {};
+        const size_t from = log.rfind('\n', at), to = log.find('\n', at);
+        return log.substr(from == std::string::npos ? 0 : from + 1, to - (from == std::string::npos ? 0 : from + 1));
+    }
+    bool Has(const std::string& line, const std::string& text) { return line.find(text) != std::string::npos; }
+
+    struct Opening
+    {
+        std::string name, bytes;
+        int         how = -1;
+    };
+    DWORD WINAPI OpenThread(void* context)
+    {
+        auto* o  = static_cast<Opening*>(context);
+        o->bytes = Opened(o->name, &o->how);
+        return 0;
+    }
+    /// The client opens each file on a thread of its own, all at once; false when one did not end in twenty seconds.
+    bool OpenOnThreads(std::vector<Opening>& openings)
+    {
+        std::vector<HANDLE> threads;
+        for (Opening& o : openings) threads.push_back(CreateThread(nullptr, 0, &OpenThread, &o, 0, nullptr));
+        bool ended = true;
+        for (const HANDLE thread : threads)
+        {
+            ended = thread && WaitForSingleObject(thread, 20000) == WAIT_OBJECT_0 && ended;
+            if (thread) CloseHandle(thread);
+        }
+        return ended;
+    }
+    Opening OpenOnThread(const std::string& name)
+    {
+        std::vector<Opening> one{ Opening{ name, {}, -1 } };
+        CHECK(OpenOnThreads(one));
+        return one[0];
+    }
+
+    void Storage()
+    {
+        g_archive["Data\\note.txt"] = "hello";
+        for (const char* letter : { "c", "e" })
+            g_archive[std::string("Stored\\stored-") + letter + "\\fault-redirect.txt"] = "the archive's";
+        g_archive["Stored\\stored-d\\fault-provider.txt"] = "the archive's";
+        for (const char* name : { "stored-a", "stored-b", "stored-c", "stored-d", "stored-e", "stored-f", "stored-g" })
+            StageStored(name);
+        Stage("wxl-storage", g_built + "\\wxl-storage\\wxl-storage.dll", ManifestOf(g_built + "\\wxl-storage\\wxl.json"));
+        g_watched = "stored-a.dll";
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        // No extension is loaded yet: the client was given nothing to ask.
+        CHECK(g_resolverSets == 0 && g_providerSets == 0);
+        g_stage(2);
+        CHECK(!Logged("host: wxl.storage is not published"));
+        CHECK(Count(": loaded: 1 of each registered, a table of entities open") == 7);
+        // Given once each, at the first registration, whatever the number of extensions.
+        CHECK(g_resolverSets == 1 && g_providerSets == 1 && g_resolver.load() && g_provider.load() && g_setWrong == 0);
+        g_whoRuns = Export<uint32_t (*)()>("stored-a", "Test_Self");
+        CHECK(g_whoRuns && g_whoRuns() == 0);
+
+        // A transform registers nothing: one error for each extension, which called twice.
+        CHECK(Count("registered a transform: a 64-bit client reads its files as they are, nothing is registered") == 7);
+        CHECK(Count("storage: 'stored-a' registered a transform") == 1 && Count("storage: 'stored-b' registered a transform") == 1);
+        // From a thread of the extension's own: refused, and never called.
+        CHECK(Count("storage: a redirect registered off the main thread (as 'core'): refused") == 7);
+        CHECK(Count("storage: a provider registered off the main thread (as 'core'): refused") == 7);
+
+        // A redirect then a provider of the same extension; the bytes of two writes come in one.
+        int how = -1;
+        CHECK(Opened("Stored\\stored-a\\from.txt", &how) == "to of stored-a" && how == 2);
+        CHECK(Opened("Stored\\stored-b\\to.txt") == "to of stored-b");
+        // Registration order: the first claim wins.
+        CHECK(Opened("Stored\\shared\\from.txt") == "to of stored-a" && Opened("Stored\\shared\\file.txt") == "stored-a");
+        // A claim with an empty name is a decline, and what a provider wrote before declining is dropped.
+        CHECK(Opened("Stored\\shared\\empty-name.txt") == "to of stored-b");
+        CHECK(Opened("Stored\\shared\\second.txt") == "stored-b");
+        // Nobody claims: the archive, or nothing.
+        CHECK(Opened("Data\\note.txt", &how) == "hello" && how == 1);
+        CHECK(Opened("Stored\\nobody.txt", &how) == "<none>" && how == 0);
+        // An empty file is a claim without a write.
+        CHECK(Opened("Stored\\stored-a\\empty.txt", &how).empty() && how == 2);
+        // Existence: the provider runs as usual and nothing is written to the client.
+        {
+            const uint32_t before = Told("stored-a", 2);
+            CHECK(FileExists("Stored\\stored-a\\to.txt", 0) == 1 && Told("stored-a", 2) == before + 1);
+            CHECK(FileExists("Stored\\stored-a\\from.txt", 0) == 1 && FileExists("Stored\\stored-a\\empty.txt", 0) == 1);
+            CHECK(FileExists("Stored\\nobody.txt", 0) == 0);
+        }
+        // A provider that reads through wxl.files: on the main thread it is answered, on another it is not.
+        CHECK(Opened("Stored\\stored-a\\copy.txt") == "hello");
+        CHECK(OpenOnThread("Stored\\stored-a\\copy.txt").how == 0);
+        CHECK(Count("files: Read of 'Data\\note.txt' called by 'stored-a' off the main thread: refused") == 1);
+        // Registering from inside a redirect is refused: the client is not called from there.
+        CHECK(Opened("Stored\\stored-a\\register.txt") == "<none>");
+        CHECK(Count("storage: a redirect registered from inside a redirect or a provider (as 'stored-a'): refused") == 1);
+        CHECK(Count("storage: a provider registered from inside a redirect or a provider (as 'stored-a'): refused") == 1);
+        // As the core's own code, an export called from here, nothing is registered either.
+        CHECK(g_resolverSets == 1 && g_providerSets == 1 && g_setWrong == 0);
+
+        // The example read its two files back through wxl.files at the first frame.
+        Frame();
+        CHECK(Logged("wxl-storage: #1 start: a redirect and a provider registered"));
+        CHECK(Logged("wxl-storage: #2 wxl-storage\\made.txt read: 26 bytes, as provided"));
+        CHECK(Logged("wxl-storage: #3 wxl-storage\\asked.txt read: 26 bytes, the redirect led to the provided file"));
+        CHECK(Logged("wxl-storage: #4 wxl-storage\\none.txt: no such file, as it should be"));
+
+        // Two threads inside the same provider at once.
+        {
+            std::vector<Opening> two{ Opening{ "Stored\\stored-b\\slow.txt", {}, -1 }, Opening{ "Stored\\stored-b\\slow.txt", {}, -1 } };
+            CHECK(OpenOnThreads(two));
+            CHECK(two[0].bytes == "slow" && two[1].bytes == "slow" && Told("stored-b", 4) == 2);
+        }
+        CHECK(Receive(0x700, "x") == 1 && Told("stored-a", 3) == 1);
+
+        // A fault in a redirect, on the main thread: a decline, the client goes on with the name it asked. The
+        // extension is disabled and what it holds taken back there and then, the client's part included.
+        CHECK(Opened("Stored\\stored-c\\fault-redirect.txt", &how) == "the archive's" && how == 1);
+        {
+            const std::string line = LineWith("extensions: 'stored-c' is disabled: an access violation writing 0x00000000");
+            CHECK(Has(line, " in a redirect of wxl.storage; taken back: ") && Has(line, "1 redirects, 1 providers") &&
+                  Has(line, "1 tables of entities") && Has(line, "1 message handlers") && Has(line, "1 subscriptions"));
+            WorldTable* t = TableNamed("stored-c");
+            CHECK(t && !t->open && t->closes == 1 && GetModuleHandleA("stored-c.dll") != nullptr);
+            const uint32_t redirects = Told("stored-c", 1), provides = Told("stored-c", 2);
+            CHECK(Opened("Stored\\stored-c\\to.txt") == "<none>" && Opened("Stored\\stored-c\\from.txt") == "<none>");
+            CHECK(Told("stored-c", 1) == redirects && Told("stored-c", 2) == provides);
+        }
+        // In a provider, after a first write: what it wrote is dropped.
+        CHECK(Opened("Stored\\stored-d\\fault-provider.txt", &how) == "the archive's" && how == 1);
+        CHECK(Has(LineWith("extensions: 'stored-d' is disabled: an access violation"),
+                  " in a provider of wxl.storage; taken back: "));
+        // An exception is a fault.
+        CHECK(Opened("Stored\\stored-g\\throw.txt") == "<none>");
+        CHECK(Has(LineWith("extensions: 'stored-g' is disabled: exception 0x20474343"),
+                  " in a provider of wxl.storage; taken back: "));
+        // No function of the client was called from inside a resolver or a provider but the close of a table.
+        CHECK(g_resolverSets == 1 && g_providerSets == 1 && g_setWrong == 0 && g_offThread == 0);
+
+        // A fault in a redirect on another thread: the same decline. The extension is disabled at once, the error is
+        // logged there, and nothing is taken back on that thread.
+        {
+            const Opening o = OpenOnThread("Stored\\stored-e\\fault-redirect.txt");
+            CHECK(o.bytes == "the archive's" && o.how == 1);
+            const std::string line = LineWith("extensions: 'stored-e' is disabled: an access violation writing 0x00000000");
+            CHECK(Has(line, " in a redirect of wxl.storage; what it holds is taken back on the main thread") &&
+                  !Has(line, "taken back: "));
+            WorldTable* t = TableNamed("stored-e");
+            CHECK(t && t->open && t->closes == 0 && g_offThread == 0);
+            CHECK(!Logged("extensions: 'stored-e', disabled on another thread"));
+            // None of its code runs again, from any thread, though it still holds everything.
+            const uint32_t redirects = Told("stored-e", 1), provides = Told("stored-e", 2);
+            CHECK(Opened("Stored\\stored-e\\to.txt") == "<none>" && OpenOnThread("Stored\\stored-e\\to.txt").how == 0);
+            CHECK(Receive(0x704, "x") == 1 && Told("stored-e", 3) == 0);
+            CHECK(Told("stored-e", 1) == redirects && Told("stored-e", 2) == provides);
+            // The next frame takes it back, on the main thread.
+            Frame();
+            const std::string taken = LineWith("extensions: 'stored-e', disabled on another thread: taken back: ");
+            CHECK(Has(taken, "1 redirects, 1 providers") && Has(taken, "1 tables of entities") &&
+                  Has(taken, "1 message handlers") && Has(taken, "1 subscriptions"));
+            CHECK(!t->open && t->closes == 1 && g_offThread == 0 && GetModuleHandleA("stored-e.dll") != nullptr);
+            CHECK(Receive(0x704, "x") == 0);
+            Frame();
+            CHECK(Count("extensions: 'stored-e', disabled on another thread") == 1 && t->closes == 1);
+        }
+        // In a provider on another thread, after a first write; then the client closes before any frame: the unload
+        // takes back, before the first DLL goes.
+        {
+            const Opening o = OpenOnThread("Stored\\stored-f\\fault-provider.txt");
+            CHECK(o.how == 0);
+            CHECK(Has(LineWith("extensions: 'stored-f' is disabled: an access violation"),
+                      " in a provider of wxl.storage; what it holds is taken back on the main thread"));
+            WorldTable* t = TableNamed("stored-f");
+            CHECK(t && t->open);
+            CHECK(g_writeWrong == 0);
+            CHECK(Told("stored-a", 5) == 0 && Told("stored-b", 5) == 0);
+            g_stage(3);
+            CHECK(!t->open && t->closes == 1 && t->closedLoaded && g_offThread == 0);
+            CHECK(LoggedInOrder("extensions: 'stored-f', disabled on another thread: taken back: ",
+                                "unloaded, the last loaded first"));
+        }
+        // The resolver and the provider were taken back once, while the extensions were loaded.
+        CHECK(g_resolverSets == 2 && g_providerSets == 2 && !g_resolver.load() && !g_provider.load() && g_setWrong == 0);
+        CHECK(g_withdrawnLoaded && !GetModuleHandleA("stored-a.dll") && !GetModuleHandleA("wxl-storage.dll"));
+        CHECK(Has(LineWith("extensions: 'stored-a' ends; taken back: "), "1 redirects, 1 providers"));
+        CHECK(Logged("stop, 0 line(s) marked wrong") && !Logged("WRONG"));
+        CHECK(Count("is disabled") == 5);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
+    DWORD WINAPI ReleaseLater(void* release)
+    {
+        Sleep(300);
+        reinterpret_cast<void (*)()>(release)();
+        return 0;
+    }
+
+    /// The client closes, from inside a world, while one of its threads is inside a provider.
+    void StorageEnd()
+    {
+        StageStored("stored-a");
+        StageStored("stored-m");
+        g_watched = "stored-a.dll";
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        // 64 of each kind at most, whoever registers: one of stored-a, 63 of stored-m, and 7 refused.
+        CHECK(Count("storage: 'stored-m' registered one redirect too many (64 at most)") == 7);
+        CHECK(Count("storage: 'stored-m' registered one provider too many (64 at most)") == 7);
+        CHECK(g_resolverSets == 1 && g_providerSets == 1);
+        CHECK(Opened("Stored\\stored-m\\from.txt") == "to of stored-m");
+        const uint32_t asked = Told("stored-m", 1);
+        CHECK(Opened("Stored\\nobody.txt") == "<none>" && Told("stored-m", 1) == asked + 63);
+        Frame();
+        WorldEnter(1);
+        Frame();
+        Frame({ kOtherPlayer, kSelf });
+
+        Opening      held{ "Stored\\stored-a\\hold.txt", {}, -1 };
+        const HANDLE inside  = CreateThread(nullptr, 0, &OpenThread, &held, 0, nullptr);
+        const auto   entered = Export<int (*)()>("stored-a", "Test_Entered");
+        const auto   release = Export<void (*)()>("stored-a", "Test_Release");
+        CHECK(inside && entered && release && entered() == 1 && g_inProvider.load() == 1);
+        const HANDLE later = CreateThread(nullptr, 0, &ReleaseLater, reinterpret_cast<void*>(release), 0, nullptr);
+        // The closing stage returns once that thread is out, and only then do the DLLs go.
+        g_stage(3);
+        CHECK(g_inProvider.load() == 0 && g_withdrawnLoaded && g_setWrong == 0 && g_writeWrong == 0);
+        CHECK(inside && WaitForSingleObject(inside, 20000) == WAIT_OBJECT_0 && held.bytes == "held" && held.how == 2);
+        CHECK(later && WaitForSingleObject(later, 20000) == WAIT_OBJECT_0);
+        CHECK(g_resolverSets == 2 && g_providerSets == 2 && !g_resolver.load() && !g_provider.load());
+        CHECK(!GetModuleHandleA("stored-a.dll") && !GetModuleHandleA("stored-m.dll") && !Logged("is disabled"));
+        // The world was left first, with the redirect and the provider still asked.
+        CHECK(Count("stored-a: world leave: read 0, to of stored-a") == 1);
+        CHECK(LoggedInOrder("stored-a: world leave: read 0, to of stored-a", "unloaded, the last loaded first"));
+        CHECK(Has(LineWith("extensions: 'stored-m' ends; taken back: "), "63 redirects, 63 providers"));
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
+    int  g_noProvider = 0; ///< calls of the function past the end of an older table
+    void NoProvider(ext_file_provider) { ++g_noProvider; }
+
+    /// A client of before: its "files" table ends after set_resolver.
+    void StorageOlder()
+    {
+        g_files.struct_size  = static_cast<uint32_t>(offsetof(ext_files_api, set_provider));
+        g_files.set_provider = &NoProvider;
+        g_archive["Data\\note.txt"]             = "hello";
+        g_archive["Stored\\stored-a\\to.txt"]   = "the archive's";
+        StageStored("stored-a");
+        StageStored("stored-o");
+        StageScripted("scripted-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        // wxl.files and wxl.storage are served.
+        CHECK(!Logged("is not published") && !Logged("scripted-a: no wxl.files") && !Logged("no wxl.storage"));
+        // A provider is refused, with one error for each extension; stored-o registered two.
+        CHECK(Count("registered a provider: this client takes none") == 2);
+        CHECK(Count("storage: 'stored-a' registered a provider: this client takes none") == 1 &&
+              Count("storage: 'stored-o' registered a provider: this client takes none") == 1);
+        CHECK(g_resolverSets == 1 && g_providerSets == 0 && g_noProvider == 0 && !g_provider.load());
+        // The redirect works: the name it gives is looked for in the archive.
+        int how = -1;
+        CHECK(Opened("Stored\\stored-a\\from.txt", &how) == "the archive's" && how == 1);
+        CHECK(Opened("Stored\\stored-o\\from.txt", &how) == "<none>" && Told("stored-o", 2) == 0);
+        BuildInterface(1, { "SHOW" }, "Interface\\GlueXML\\GlueXML.toc");
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\note.txt"), fakelua::Number(64) }).Printed() == "0.0,'hello'");
+        g_stage(3);
+        CHECK(g_resolverSets == 2 && g_providerSets == 0 && g_noProvider == 0 && g_setWrong == 0);
+        CHECK(Has(LineWith("extensions: 'stored-a' ends; taken back: "), "1 redirects") &&
+              !Has(LineWith("extensions: 'stored-a' ends; taken back: "), "providers"));
+        g_stop();
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    /// A client without its "files" table; then, in the same client, nothing to tell apart from one that has it and
+    /// an extension that registers nothing.
+    void StorageNone()
+    {
+        g_lacks = "files";
+        StageStored("stored-n");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count("host: wxl.storage is not published: the client lacks the \"files\" table") == 1 &&
+              Count("host: wxl.files is not published: the client lacks the \"files\" table") == 1);
+        CHECK(Logged("stored-n: no wxl.storage, wxl.files is missing"));
+        Frame();
+        g_stage(3);
+        CHECK(g_resolverSets == 0 && g_providerSets == 0 && g_setWrong == 0 && !Logged("is disabled"));
+        g_stop();
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    /// Extensions that register nothing: the client is given neither a resolver nor a provider, at any time.
+    void StorageIdle()
+    {
+        g_archive["Data\\note.txt"] = "hello";
+        StageStored("stored-n");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Logged("stored-n: loaded: 0 of each registered, a table of entities open"));
+        CHECK(Count("storage: 'stored-n' registered a transform") == 1);
+        int how = -1;
+        CHECK(Opened("Data\\note.txt", &how) == "hello" && how == 1);
+        Frame();
+        g_stage(3);
+        CHECK(g_resolverSets == 0 && g_providerSets == 0 && g_setWrong == 0 && !Logged("is disabled"));
+        CHECK(!Has(LineWith("extensions: 'stored-n' ends; taken back: "), "redirects"));
+        g_stop();
+        CHECK(FreeLibrary(g_dll));
+    }
+
     /// The child of EntitiesClientFault: the client faults inside a function of a table an extension called from its
     /// life handler. The fault is the client's: nothing catches it and this process ends there.
     void EntitiesClientFaultChild()
@@ -2020,7 +2461,8 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|given> <WarcraftXL.dll> <built> <current> <scratch> "
+                    "client-fault|refused|missing|older|settings|storage|storage-end|storage-older|storage-none|storage-idle|given> "
+                    "<WarcraftXL.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
     }
@@ -2088,6 +2530,11 @@ int main(int argc, char** argv)
               log.find("is disabled") == std::string::npos);
     }
     else if (mode == "entities-client-fault-child") EntitiesClientFaultChild();
+    else if (mode == "storage") Storage();
+    else if (mode == "storage-end") StorageEnd();
+    else if (mode == "storage-older") StorageOlder();
+    else if (mode == "storage-none") StorageNone();
+    else if (mode == "storage-idle") StorageIdle();
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;
