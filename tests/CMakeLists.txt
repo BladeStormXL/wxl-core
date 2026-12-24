@@ -368,6 +368,7 @@ add_executable(wxl-seams-test
     "${PROJECT_SOURCE_DIR}/src/engine/script/LuaValuesSeams.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/storage/FilesService.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/objects/Objects.cpp"

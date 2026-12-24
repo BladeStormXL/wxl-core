@@ -22,14 +22,28 @@ namespace wxl::runtime::script
         int32_t     boolean = 0;
         double      number  = 0;
         std::string text;
-        uint64_t    widget = 0;
+        uint64_t    handle = 0;
     };
+
+    struct Type;
 
     struct Entry
     {
         std::string  name;
         owners::Id   owner = owners::kCore;
         WXL_ScriptFn fn    = nullptr;
+        const Type*  type  = nullptr; ///< a method: the type its argument 1 must be
+        std::string  usage;           ///< a method: the script error for another argument 1
+    };
+
+    /// A type of objects. Never moved, never freed: the host's methods point at its entries for the whole session.
+    struct Type
+    {
+        std::string       name;
+        owners::Id        owner = owners::kCore;
+        WXL_ObjectEndFn   end   = nullptr;
+        uint32_t          host  = 0;
+        std::deque<Entry> methods;
     };
 
     /// The head is what the extension is given; the rest is the core's.
@@ -67,6 +81,19 @@ namespace wxl::runtime::script
         std::unordered_map<uint64_t, Kept> g_kept;
         uint64_t                           g_lastKept = 0;
 
+        /// An object from ObjectNew until its extension heard its end. The key is the host's number.
+        struct Made
+        {
+            const Type* type  = nullptr;
+            void*       self  = nullptr;
+            uint32_t    holds = 0; ///< the extension's; the host is held once while there is one
+        };
+        std::deque<Type>                   g_types; ///< a type's number is its place plus one
+        std::unordered_map<uint64_t, Made> g_made;
+        /// What ObjectEnded noted. Nothing else is touched from there, and Frame takes the list away before it reads it.
+        std::vector<uint64_t> g_ended;
+        bool                  g_toldObjects = false, g_toldTables = false;
+
         bool Serving() { return g_host && iface::IsMainThread(); }
 
         Call* Of(WXL_ScriptCall* call)
@@ -81,7 +108,7 @@ namespace wxl::runtime::script
             held.type       = value.type;
             held.boolean    = value.boolean;
             held.number     = value.number;
-            held.widget     = value.widget;
+            held.handle     = value.handle;
             held.text.assign(text ? value.bytes : "", text ? value.size : 0);
         }
 
@@ -93,7 +120,10 @@ namespace wxl::runtime::script
                 case 3: g_host->PushNumber(state, held.number); break;
                 case 4: g_host->PushText(state, held.text.data(), held.text.size()); break;
                 case WXL_SCRIPT_WIDGET:
-                    if (!held.widget || !g_host->PushWidget(state, held.widget)) g_host->PushNil(state);
+                    if (!held.handle || !g_host->PushWidget(state, held.handle)) g_host->PushNil(state);
+                    break;
+                case WXL_SCRIPT_OBJECT:
+                    if (!held.handle || !g_host->ObjectPush || !g_host->ObjectPush(state, held.handle)) g_host->PushNil(state);
                     break;
                 default: g_host->PushNil(state); break;
             }
@@ -104,8 +134,18 @@ namespace wxl::runtime::script
         int __cdecl ApiAddFunction(const char* name, WXL_ScriptFn fn)
         {
             if (!name || !*name || !fn || std::strlen(name) > WXL_SCRIPT_MAX_NAME) return WXL_E_INVALID_ARGUMENT;
+            // One dot at most, and a name on each side of it: a function in a global table.
+            const char* const dot = std::strchr(name, '.');
+            if (dot && (dot == name || !dot[1] || std::strchr(dot + 1, '.'))) return WXL_E_INVALID_ARGUMENT;
             const owners::Id owner = owners::Current();
             if (!Serving() || !owners::Running(owner)) return WXL_E_DENIED;
+            if (dot && !(g_host->TakesTables && g_host->TakesTables()))
+            {
+                // Such a client would make a global with a dot in its name.
+                if (!g_toldTables) WLOG_WARN("script: this client takes no function in a table: %s is refused", name);
+                g_toldTables = true;
+                return WXL_E_DENIED;
+            }
             const auto found = g_byName.find(name);
             if (found != g_byName.end())
             {
@@ -116,7 +156,7 @@ namespace wxl::runtime::script
                 WLOG_INFO("script: %s replaced by '%s'", name, owners::Name(owner));
                 return WXL_OK;
             }
-            g_entries.push_back(Entry{ name, owner, fn });
+            g_entries.push_back(Entry{ name, owner, fn, nullptr, {} });
             Entry* entry = &g_entries.back();
             if (!g_host->Register(entry->name.c_str(), entry))
             {
@@ -329,13 +369,125 @@ namespace wxl::runtime::script
             g_kept.erase(function);
         }
 
+        // ---- the table: objects -----------------------------------------------------------------------------------
+
+        /// Whether the caller may use what `owner` made: its own, or anything when no extension is the current owner.
+        bool Mine(owners::Id owner)
+        {
+            const owners::Id current = owners::Current();
+            return current == owners::kCore || current == owner;
+        }
+        const Type* TypeOf(WXL_ObjectType type)
+        {
+            return Serving() && type && type <= g_types.size() && Mine(g_types[type - 1].owner) ? &g_types[type - 1] : nullptr;
+        }
+        Made* MadeOf(WXL_Object object)
+        {
+            if (!Serving() || !object) return nullptr;
+            const auto found = g_made.find(object);
+            return found != g_made.end() && Mine(found->second.type->owner) ? &found->second : nullptr;
+        }
+
+        WXL_ObjectType __cdecl ApiObjectType(const char* name, const WXL_ScriptMethod* methods, uint32_t count,
+                                             WXL_ObjectEndFn end)
+        {
+            if (!name || !*name || std::strlen(name) > WXL_SCRIPT_MAX_NAME || (count && !methods)) return 0;
+            const owners::Id owner = owners::Current();
+            if (!Serving() || !owners::Running(owner)) return 0;
+            if (!g_host->TypeAdd)
+            {
+                if (!g_toldObjects) WLOG_WARN("script: this client has no script objects: the type %s is refused", name);
+                g_toldObjects = true;
+                return 0;
+            }
+            for (const Type& known : g_types)
+                if (known.owner == owner && known.name == name) return 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                if (!methods[i].name || !*methods[i].name || !methods[i].fn) return 0;
+                for (uint32_t j = 0; j < i; ++j)
+                    if (std::strcmp(methods[i].name, methods[j].name) == 0) return 0;
+            }
+            Type& type = g_types.emplace_back();
+            type.name  = name;
+            type.owner = owner;
+            type.end   = end;
+            std::vector<HostMethod> list;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const std::string method = type.name + ":" + methods[i].name;
+                type.methods.push_back(Entry{ method, owner, methods[i].fn, &type, "Usage: " + method + "()" });
+            }
+            for (uint32_t i = 0; i < count; ++i) list.push_back(HostMethod{ methods[i].name, &type.methods[i] });
+            // The client knows one name per type: the extension's and the type's. The messages keep the type's own.
+            const std::string unique = std::string(owners::Name(owner)) + "." + type.name;
+            type.host                = g_host->TypeAdd(unique.c_str(), list.data(), count);
+            if (!type.host)
+            {
+                g_types.pop_back();
+                WLOG_WARN("script: the type %s is refused by the client", unique.c_str());
+                return 0;
+            }
+            WLOG_DEBUG("script: type %s with %u method(s) added", unique.c_str(), count);
+            return static_cast<WXL_ObjectType>(g_types.size());
+        }
+
+        WXL_Object __cdecl ApiObjectNew(WXL_ObjectType type, void* self)
+        {
+            const Type* of = TypeOf(type);
+            if (!of || !owners::Running(of->owner)) return 0;
+            // An end may be noted inside this call, for another object: the note touches g_ended alone.
+            const uint64_t object = g_host->ObjectCreate(of->host);
+            if (!object) return 0;
+            g_made[object] = Made{ of, self, 1 };
+            return object;
+        }
+
+        WXL_Object __cdecl ApiObject(WXL_ScriptCall* call, int index, WXL_ObjectType type)
+        {
+            const Call* c  = Of(call);
+            const Type* of = TypeOf(type);
+            if (!of || !Has(c, index)) return 0;
+            const uint64_t object = g_host->ObjectAt(c->head.state, index, of->host);
+            return object && g_made.count(object) ? object : 0;
+        }
+
+        void* __cdecl ApiObjectSelf(WXL_Object object, WXL_ObjectType type)
+        {
+            const Made* made = MadeOf(object);
+            return made && type && type <= g_types.size() && made->type == &g_types[type - 1] ? made->self : nullptr;
+        }
+
+        int __cdecl ApiObjectAlive(WXL_Object object)
+        {
+            return MadeOf(object) && g_host->ObjectAlive(object) ? 1 : 0;
+        }
+
+        int __cdecl ApiObjectHold(WXL_Object object)
+        {
+            Made* made = MadeOf(object);
+            if (!made) return 0;
+            // One that is over is not held again, by a holder of before either.
+            if (made->holds ? !g_host->ObjectAlive(object) : !g_host->ObjectHold(object)) return 0;
+            ++made->holds;
+            return 1;
+        }
+
+        void __cdecl ApiObjectRelease(WXL_Object object)
+        {
+            Made* made = MadeOf(object);
+            if (!made || !made->holds || --made->holds) return;
+            g_host->ObjectRelease(object);
+        }
+
         const WXL_ScriptApi g_api = {
             sizeof(WXL_ScriptApi), WXL_SCRIPT_API_VERSION, &ApiAddFunction,   &ApiCount,       &ApiType,
             &ApiNumber,            &ApiBool,               &ApiText,          &ApiWidget,      &ApiFunction,
             &ApiSecure,            &ApiState,              &ApiReturn,        &ApiFail,        &ApiWidgetAlive,
             &ApiWidgetType,        &ApiWidgetIs,           &ApiWidgetName,    &ApiWidgetParent, &ApiWidgetShown,
             &ApiWidgetVisible,     &ApiWidgetRect,         &ApiWidgetScale,   &ApiWidgetAlpha, &ApiFunctionAlive,
-            &ApiFunctionCall,      &ApiFunctionDrop,
+            &ApiFunctionCall,      &ApiFunctionDrop,       &ApiObjectType,    &ApiObjectNew,   &ApiObject,
+            &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.
@@ -359,7 +511,34 @@ namespace wxl::runtime::script
                 if (it->second.host && g_host) g_host->Drop(it->second.host);
                 it = g_kept.erase(it);
             }
+            // Its objects are let go: they end once no script holds them, and their end is then told to nobody.
+            for (auto& [object, made] : g_made)
+                if (made.type->owner == owner && made.holds)
+                {
+                    made.holds = 0;
+                    if (g_host) g_host->ObjectRelease(object);
+                }
             return taken;
+        }
+
+        /// Whether argument 1 of a call is a live object of `type`. The object is on the script's stack for the whole
+        /// call, so it does not end while its method runs.
+        bool IsObjectOf(const Type* type, void* state)
+        {
+            if (!g_host->ObjectAt || g_host->Top(state) < 1) return false;
+            const uint64_t object = g_host->ObjectAt(state, 1, type->host);
+            return object && g_made.count(object);
+        }
+
+        struct Ending
+        {
+            WXL_ObjectEndFn end;
+            void*           self;
+        };
+        void InvokeEnd(void* context)
+        {
+            const auto* ending = static_cast<const Ending*>(context);
+            ending->end(ending->self);
         }
 
         void Invoke(void* context)
@@ -411,6 +590,13 @@ namespace wxl::runtime::script
             c->outcome = Outcome::Disabled;
             why        = "its extension is disabled";
         }
+        else if (c->entry->type && !IsObjectOf(c->entry->type, c->head.state))
+        {
+            // A method on anything but a live object of its type: the extension is not entered.
+            c->outcome = Outcome::Failed;
+            c->count   = 0;
+            c->message = c->entry->usage;
+        }
         else
         {
             c->open = true;
@@ -459,6 +645,29 @@ namespace wxl::runtime::script
         for (auto& [id, kept] : g_kept) kept.host = 0;
     }
 
+
+    void ObjectEnded(uint64_t object) { g_ended.push_back(object); }
+
+    void Frame()
+    {
+        if (g_ended.empty()) return;
+        // Taken away first: an end may make, release or end other objects, and so add notes.
+        std::vector<uint64_t> ended;
+        ended.swap(g_ended);
+        for (const uint64_t object : ended)
+        {
+            const auto found = g_made.find(object);
+            if (found == g_made.end()) continue;
+            // The record goes first: for the extension the object is over, its number answers nothing.
+            const Made made = found->second;
+            g_made.erase(found);
+            if (!made.type->end || !owners::Running(made.type->owner)) continue;
+            Ending ending{ made.type->end, made.self };
+            owners::Call(made.type->owner, made.type->name.c_str(), &InvokeEnd, &ending);
+        }
+    }
+
+    uint32_t Objects() { return static_cast<uint32_t>(g_made.size()); }
     uint32_t Added() { return static_cast<uint32_t>(g_entries.size()); }
 
     void Forget()
@@ -469,5 +678,8 @@ namespace wxl::runtime::script
         g_entries.clear();
         g_calls.clear();
         g_pushings.clear();
+        g_made.clear();
+        g_ended.clear();
+        g_types.clear();
     }
 }

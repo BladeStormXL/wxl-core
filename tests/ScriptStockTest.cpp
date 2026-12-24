@@ -292,7 +292,7 @@ namespace
     {
         WXL_ScriptValue v{};
         v.type   = WXL_SCRIPT_WIDGET;
-        v.widget = w;
+        v.handle = w;
         return v;
     }
 
@@ -370,6 +370,68 @@ namespace
         g_noted = std::string(tainted ? tainted : "clean") + (api->Secure(call) ? "/secure/" : "/tainted/") +
                   std::to_string(api->Count(call)) + (api->Widget(call, 3) == g_widget && g_widget ? "/widget" : "");
     }
+
+    // ---- objects: two types, an object held, its end counted ----------------------------------------------------
+    WXL_ObjectType g_timer = 0, g_otherType = 0;
+    WXL_Object     g_object = 0;
+    int            g_ends   = 0;
+    int            g_endsInScript = 0; ///< ends told while a script or a collection ran
+    bool           g_inScript = false;
+    void*          g_endSelf = nullptr;
+
+    WXL_ScriptValue Obj(WXL_Object o)
+    {
+        WXL_ScriptValue v{};
+        v.type   = WXL_SCRIPT_OBJECT;
+        v.handle = o;
+        return v;
+    }
+    void __cdecl OEnd(void* self)
+    {
+        ++g_ends;
+        if (g_inScript) ++g_endsInScript;
+        g_endSelf = self;
+    }
+    void __cdecl XNew(WXL_ScriptCall* call)
+    {
+        g_object                  = api->ObjectNew(g_timer, &g_ends);
+        const WXL_ScriptValue v[] = { Obj(g_object), Obj(g_object) };
+        api->Return(call, v, 2);
+    }
+    void __cdecl XNewOther(WXL_ScriptCall* call)
+    {
+        const WXL_Object      made = api->ObjectNew(g_otherType, &g_ends);
+        const WXL_ScriptValue v    = Obj(made);
+        api->Return(call, &v, 1);
+        api->ObjectRelease(made);
+    }
+    void __cdecl XIs(WXL_ScriptCall* call)
+    {
+        const WXL_Object      seen = api->Object(call, 1, g_timer);
+        const WXL_ScriptValue v[]  = { Bool(seen != 0 && seen == g_object), Bool(seen != 0), Bool(api->Object(call, 1, g_otherType) != 0),
+                                       Obj(g_object) };
+        api->Return(call, v, 4);
+    }
+    void __cdecl XLet(WXL_ScriptCall*) { api->ObjectRelease(g_object); }
+    void __cdecl MValue(WXL_ScriptCall* call)
+    {
+        const char*           tainted = taint::Now().tainted;
+        const WXL_Object      self    = api->Object(call, 1, g_timer);
+        const WXL_ScriptValue v[]     = { Num(api->Count(call)), Bool(self != 0 && api->ObjectSelf(self, g_timer) == &g_ends),
+                                          Str(tainted ? tainted : "clean") };
+        api->Return(call, v, 3);
+    }
+    void __cdecl MDrop(WXL_ScriptCall* call)
+    {
+        const Counted counted;
+        api->ObjectRelease(api->Object(call, 1, g_timer));
+        api->Fail(call, "dropped");
+    }
+    void __cdecl XAfter(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptValue v = Str("after");
+        api->Return(call, &v, 1);
+    }
     int __cdecl FromLua(void* state)
     {
         gs::PushString(state, "lua");
@@ -394,7 +456,23 @@ namespace
         add("X_Call", &XCall);
         add("X_Drop", &XDrop);
         add("X_Note", &XNote);
-        CHECK(added == 611 && script::Added() == 610);
+        const WXL_ScriptMethod methods[] = { { "Value", &MValue }, { "Drop", &MDrop } };
+        g_timer                          = api->ObjectType("timer", methods, 2, &OEnd);
+        g_otherType                      = api->ObjectType("other", methods, 1, &OEnd);
+        const WXL_ScriptMethod twice[]   = { { "Value", &MValue }, { "Value", &MDrop } };
+        CHECK(g_timer && g_otherType && g_timer != g_otherType && !api->ObjectType("timer", methods, 2, &OEnd) &&
+              !api->ObjectType("twice", twice, 2, &OEnd) && !api->ObjectType("", methods, 1, &OEnd));
+        add("X_New", &XNew);
+        add("X_NewOther", &XNewOther);
+        add("X_Is", &XIs);
+        add("X_Let", &XLet);
+        // A function in a table: the table absent, the table present, a global that is no table.
+        add("C_Test.After", &XAfter);
+        add("Present.After", &XAfter);
+        add("NotTable.After", &XAfter);
+        CHECK(api->AddFunction("A.B.C", &XAfter) == WXL_E_INVALID_ARGUMENT && api->AddFunction(".B", &XAfter) == WXL_E_INVALID_ARGUMENT &&
+              api->AddFunction("A.", &XAfter) == WXL_E_INVALID_ARGUMENT);
+        CHECK(added == 618 && script::Added() == 617);
     }
 
     // ---- scripts ------------------------------------------------------------------------------------------------
@@ -409,7 +487,9 @@ namespace
         taint::Set(taint::State{ addon, 1, 0 });
         std::string out;
         int         status = Native<LoadFn>(off::luaL_loadbuffer)(g_state, code.data(), code.size(), "=test");
+        g_inScript = true;
         if (status == 0) status = gs::PCall(g_state, 0, -1, 0);
+        g_inScript = false;
         if (status != 0) out = "error ";
         const int top = gs::ArgCount(g_state);
         for (int i = 1; i <= top; ++i)
@@ -502,8 +582,15 @@ int main(int argc, char** argv)
     CHECK(g_state != nullptr && gs::Context() == g_state);
     api     = script::Api();
     g_owner = owners::Add("ext");
+    Native<off::lua_createtableFn>(off::lua_createtable)(g_state, 0, 0);
+    gs::PushString(g_state, "Present");
+    Native<void(__cdecl*)(void*, int)>(off::lua_insert)(g_state, -2);
+    gs::RawSet(g_state, gs::kGlobalsIndex);
+    Global("NotTable", 5);
     CHECK(owners::Call(g_owner, "start", &Start, nullptr));
     LoadInterface();
+    // A function in a table that was absent, in one that was there, and a global that is no table, left alone.
+    CHECK(Run("return C_Test.After(), Present.After(), NotTable") == "after,after,5");
 
     // ---- functions: 600 of one C function, one replaced, a description raised, wrong types -----------------------
     CHECK(Run("return X_Many0(n4), X_Many599(n5), X_Many7(n4)") == "8,10,replaced");
@@ -646,7 +733,7 @@ int main(int argc, char** argv)
     Native<off::lua_createtableFn>(off::lua_createtable)(g_state, 0, 0);
     gs::PushString(g_state, "__gc");
     {
-        const char code[] = "X_Keep(function() X_Note() end)";
+        const char code[] = "X_Keep(function() X_Note() end) X_New()";
         CHECK(Native<int(__cdecl*)(void*, const char*, size_t, const char*)>(off::luaL_loadbuffer)(g_state, code, sizeof code - 1, "=gc") == 0);
     }
     gs::RawSet(g_state, -3);
@@ -666,6 +753,155 @@ int main(int argc, char** argv)
     Register(texture);
     CHECK(Run("return X_Widget(Texture1)") == "true" && g_widget != textureHandle && api->WidgetAlive(textureHandle) == 0);
     CHECK(g_refused == 0 && owners::Current() == owners::kCore && owners::Running(g_owner));
+
+    // ---- functions in a table, and names written once per script state -------------------------------------------
+    // type, pcall, getmetatable, setfenv, newproxy: the client's own base library, from here on.
+    const auto openBase = [] {
+        Native<int(__cdecl*)(void*)>(off::luaopen_base)(g_state);
+        gs::SetTop(g_state, 0);
+    };
+    openBase();
+    // In a new state the two globals of before are absent: both tables are made.
+    CHECK(Run("return C_Test.After(), Present.After(), type(NotTable)") == "after,after,table" && Same(g_left, taint::State{ nullptr, 1, 0 }));
+    // What an addon put in place of a name, in a table or not, is still there after the load of the next addon.
+    Run("C_Test.After = function() return 'hooked' end X_Nothing = function() return 'mine' end", "Addon");
+    LoadInterface();
+    LoadInterface();
+    CHECK(Run("return C_Test.After(), X_Nothing()") == "hooked,mine");
+    Reload();
+    openBase();
+    CHECK(Run("return C_Test.After(), X_Nothing(), Present") == "after,nil,table" && Same(g_left, taint::State{ nullptr, 1, 0 }));
+    for (int i = 0; i <= 5; ++i) Global(("n" + std::to_string(i)).c_str(), i);
+
+    // ---- objects ---------------------------------------------------------------------------------------------------
+    using GcFn = int(__cdecl*)(void* state, int what, int data);
+    const auto collect = [] {
+        g_inScript = true;
+        Native<GcFn>(off::lua_gc)(g_state, 2, 0); // LUA_GCCOLLECT
+        Native<GcFn>(off::lua_gc)(g_state, 2, 0);
+        g_inScript = false;
+    };
+    // An addon is the first to use the type: the object, its metatable and its methods carry no taint afterwards.
+    CHECK(Run("A = X_New() local n, me, who = A:Value(n5) return n, me, who", "Addon") == "2,true,Addon");
+    const WXL_Object byAddon = g_object;
+    CHECK(Run("local is, timer, other, o = X_Is(n1) local n, me, who = o:Value() return is, timer, o == o, n, me, who") ==
+          "false,false,true,1,true,clean" && Same(g_left, taint::State{ nullptr, 1, 0 }));
+    CHECK(Run("local a, b = X_New() local n, me, who = a:Value() return a == b, type(a), getmetatable(a), who") ==
+          "true,userdata,false,clean" && Same(g_left, taint::State{ nullptr, 1, 0 }));
+    api->ObjectRelease(byAddon);
+    // A method on another type, on a table, on nothing, on a plain userdata: the usage, and the extension is not entered.
+    CHECK(Run("O = X_New() U = newproxy and newproxy() return type(O.Value), O.Missing") == "function,nil");
+    CHECK(Run("return pcall(O.Value, X_NewOther())") == "false,script: Usage: timer:Value()");
+    CHECK(Run("return pcall(O.Value, {})") == "false,script: Usage: timer:Value()" && Run("return pcall(O.Value)") == "false,script: Usage: timer:Value()");
+    CHECK(Run("return pcall(O.Value, U)") == "false,script: Usage: timer:Value()" && Run("return X_Is(U)") == "false,false,false,?");
+    CHECK(Run("return X_Is(O)") == "true,true,false,?" && Run("return X_Is(X_NewOther())") == "false,false,true,?");
+    // A method is a C function: its environment cannot be changed.
+    CHECK(Run("return pcall(setfenv, O.Value, {})") == "false,script: 'setfenv' cannot change environment of given object");
+    // A method that lets go of its own object and fails with a destructor alive: the object lives on, the script holds it.
+    CHECK(Run("return pcall(O.Drop, O)") == "false,script: dropped" && g_alive == 0 && api->ObjectAlive(g_object) == 1);
+    CHECK(Run("return O:Value()") == "1,true,clean");
+    // Held by a script alone it survives the collections; dropped by it, it ends once, and not inside the collection.
+    const WXL_Object dropped = g_object;
+    script::Frame(); // what ended with the state of before is heard here
+    const int        ends    = g_ends;
+    collect();
+    CHECK(api->ObjectAlive(dropped) == 1 && g_ends == ends);
+    Run("O = nil");
+    collect();
+    CHECK(api->ObjectAlive(dropped) == 0 && api->ObjectSelf(dropped, g_timer) == &g_ends && g_ends == ends && g_endsInScript == 0);
+    script::Frame();
+    script::Frame();
+    CHECK(g_ends == ends + 3 && g_endsInScript == 0 && g_endSelf == &g_ends && api->ObjectSelf(dropped, g_timer) == nullptr);
+    // Held by the extension alone it survives; the address of one that ended, used again by other userdata, is no object.
+    CHECK(Run("X_New()") == "" && g_object != dropped);
+    collect();
+    CHECK(api->ObjectAlive(g_object) == 1 && Run("local is, timer, other, o = X_Is(n1) return o:Value()") == "1,true,clean");
+    Run("X_Let()");
+    collect();
+    script::Frame();
+    CHECK(api->ObjectAlive(g_object) == 0 && g_ends == ends + 4);
+    Native<off::lua_createtableFn>(off::lua_createtable)(g_state, 0, 0);
+    for (int i = 1; i <= 400; ++i)
+    {
+        Native<void*(__cdecl*)(void*, size_t)>(off::lua_newuserdata)(g_state, 1);
+        Native<void(__cdecl*)(void*, int, int)>(off::lua_rawseti)(g_state, -2, i);
+    }
+    gs::PushString(g_state, "Plain");
+    Native<void(__cdecl*)(void*, int)>(off::lua_insert)(g_state, -2);
+    gs::RawSet(g_state, gs::kGlobalsIndex);
+    Global("rounds", 400);
+    CHECK(Run("local bad = n0 for i = n1, rounds do local is, timer, other = X_Is(Plain[i]) if is or timer or other or "
+              "pcall(A.Value, Plain[i]) then bad = bad + n1 end end return bad") == "0");
+
+    // ---- Lua memory: a call that does nothing, a kept function called with numbers, a method ----------------------
+    {
+        const auto bytes = [] {
+            return Native<GcFn>(off::lua_gc)(g_state, 3, 0) * 1024 + Native<GcFn>(off::lua_gc)(g_state, 4, 0); // COUNT, COUNTB
+        };
+        // The same script run for 10 and for 1010 rounds: what the calls take is the difference.
+        const auto perCall = [&bytes](const std::string& body) {
+            Run("for i = n1, n5 do " + body + " end"); // what the first calls grow, the stack and the call records, is not theirs
+            int taken[2];
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                Global("rounds", pass ? 1010 : 10);
+                const int before = bytes();
+                Run("for i = n1, rounds do " + body + " end");
+                taken[pass] = bytes() - before;
+            }
+            return (taken[1] - taken[0]) / 1000.0;
+        };
+        Run("X_Keep(function(a, b) end) M = X_New()");
+        Native<GcFn>(off::lua_gc)(g_state, 0, 0); // LUA_GCSTOP: nothing is given back while the bytes are counted
+        const int before = bytes();
+        for (int i = 0; i < 1000; ++i)
+        {
+            Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(g_state, reinterpret_cast<void*>(&ErrorHandler), 0);
+            gs::SetTop(g_state, 0);
+        }
+        const double closure = (bytes() - before) / 1000.0;
+        const double nothing = perCall("X_Nothing()"), kept = perCall("X_Call()"), method = perCall("M:Value()");
+        std::printf("Lua memory per call, bytes: a function that does nothing %.1f, a kept function %.1f, a method %.1f; one C "
+                    "closure, which each of the first two made at every call before, %.1f\n",
+                    nothing, kept, method, closure);
+        CHECK(nothing == 0 && kept == 0 && method == 0 && closure > 0);
+        Native<GcFn>(off::lua_gc)(g_state, 1, 0); // LUA_GCRESTART
+        Run("X_Drop() X_Let() M = nil");
+    }
+
+    // ---- a reload with objects held; one made by a finalizer while the state closes; a hold of a number of before --
+    {
+        CHECK(Run("H = X_New() return H:Value()") == "1,true,clean");
+        const WXL_Object held = g_object;
+        collect();
+        script::Frame();
+        const int      before  = g_ends;
+        const uint32_t objects = script::Objects();
+        Native<void*(__cdecl*)(void*, size_t)>(off::lua_newuserdata)(g_state, 4);
+        Native<off::lua_createtableFn>(off::lua_createtable)(g_state, 0, 0);
+        gs::PushString(g_state, "__gc");
+        const char code[] = "X_New()";
+        CHECK(Native<int(__cdecl*)(void*, const char*, size_t, const char*)>(off::luaL_loadbuffer)(g_state, code, sizeof code - 1, "=gc") == 0);
+        gs::RawSet(g_state, -3);
+        Native<int(__cdecl*)(void*, int)>(off::lua_setmetatable)(g_state, -2);
+        CHECK(gs::Ref(g_state, gs::kRegistryIndex) > 0);
+        g_inScript = true;
+        Reload();
+        g_inScript = false;
+        const WXL_Object whileClosing = g_object;
+        CHECK(objects >= 1 && whileClosing != held && api->ObjectAlive(held) == 0 && api->ObjectAlive(whileClosing) == 0 &&
+              api->ObjectHold(held) == 0 && g_ends == before && api->ObjectSelf(held, g_timer) == &g_ends);
+        script::Frame();
+        CHECK(g_ends == before + static_cast<int>(objects) + 1 && g_endsInScript == 0 && script::Objects() == 0);
+        for (int i = 0; i <= 5; ++i) Global(("n" + std::to_string(i)).c_str(), i);
+        openBase();
+        // The type holds across the reload: a new object, the same methods.
+        CHECK(Run("local o = X_New() X_Let() return getmetatable(o), o:Value()") == "false,1,true,clean" && g_refused == 0);
+        // The widget of the checks below, in this state.
+        texture.registered = 0;
+        Make(texture, "Texture1", "Texture", { off::CScriptObject::s_objectType, off::CScriptRegion::s_objectType, off::CSimpleTexture::s_objectType });
+        Register(texture);
+    }
 
     // ---- the cost of a call, against a function of wxl.lua -------------------------------------------------------
     {
@@ -688,12 +924,30 @@ int main(int argc, char** argv)
                     Nanoseconds("", rounds), Nanoseconds("L_Nothing()", rounds), Nanoseconds("X_Nothing()", rounds),
                     Nanoseconds("L_Widget(Texture1)", rounds), Nanoseconds("X_WidgetNumber(Texture1)", rounds));
         CHECK(Run("return X_WidgetNumber(Texture1), L_Widget(Texture1)") == "1,1");
+        Run("M = X_New()");
+        std::printf("cost, ns: a method call %.0f; an object made, let go and collected %.0f\n", Nanoseconds("M:Value()", rounds),
+                    Nanoseconds("X_New() X_Let()", rounds));
+        script::Frame();
+        // A loop that makes objects faster than the collector ends them can fill what the script state lets a table
+        // hold ("block too big" was seen here near 262144 entries): ObjectNew then answers 0, no script error is
+        // raised over the extension, and once the collector has run objects are made again.
+        collect();
+        script::Frame();
+        CHECK(g_endsInScript == 0 && script::Objects() <= 2 && Run("local o = X_New() X_Let() return type(o)") == "userdata");
     }
 
     // ---- a fault disables the extension alone ----------------------------------------------------------------------
+    CHECK(Run("X_New()") == "" && api->ObjectAlive(g_object) == 1);
     owners::Run(g_owner, "fault", [] { api->AddFunction("X_Fault", &XFault); });
     CHECK(Run("return X_Fault()") == "error script: X_Fault: its extension faulted and is disabled");
     CHECK(Run("return X_Many0(n1)") == "error script: X_Many0: its extension is disabled" && Run("return X_Both()") == "lua");
     CHECK(owners::Current() == owners::kCore && gs::ArgCount(g_state) == 0);
+    // A disabled extension does not hear the end of its objects.
+    {
+        const int before = g_ends;
+        Reload();
+        script::Frame();
+        CHECK(g_ends == before && script::Objects() == 0 && g_endsInScript == 0);
+    }
     return stock::Result();
 }

@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 extern "C"
 {
@@ -118,6 +119,32 @@ extern "C"
         float (*alpha)(uint64_t widget);
     };
 
+    /// One method of a type of script objects: the client calls fn(state, user) as a function it registered, with
+    /// the object as argument 1.
+    struct ext_method
+    {
+        const char* name;
+        ext_lua_fn  fn;
+        void*       user;
+    };
+
+    /// Objects given to the scripts as userdata with methods. A number is never given again. `ended` is called once
+    /// per object, when no script holds it and it is not held, and for every object while its script state closes:
+    /// possibly from inside any call that allocates in Lua, `create` included, so no function of any table is called
+    /// in it.
+    struct ext_objects_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint32_t (*add_type)(const char* name, const ext_method* methods, uint32_t count, void (*ended)(uint64_t object));
+        uint64_t (*create)(uint32_t type);
+        uint64_t (*from_script)(void* state, int index, uint32_t type);
+        int (*push)(void* state, uint64_t object);
+        int (*alive)(uint64_t object);
+        int (*hold)(uint64_t object);
+        void (*release)(uint64_t object);
+    };
+
     struct ext_interface_api
     {
         uint32_t struct_size;
@@ -169,6 +196,7 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 200 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176);
 static_assert(sizeof(ext_widgets_api) == 104 && offsetof(ext_widgets_api, from_script) == 8);
+static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 56);
 static_assert(sizeof(ext_net_api) == 48);
 static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolver) == 24 &&
@@ -179,7 +207,8 @@ namespace wxl::host::client
     constexpr uint32_t kAbi = 1;
 
     /// The version each table is asked for, and carries.
-    constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1;
+    constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
+                       kObjectsVersion = 1;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -193,6 +222,7 @@ namespace wxl::host::client
     inline const ext_net_api*       g_net       = nullptr;
     inline const ext_files_api*     g_files     = nullptr;
     inline const ext_widgets_api*   g_widgets   = nullptr;
+    inline const ext_objects_api*   g_objects   = nullptr;
 
     // Whose fault a fault is. A fault raised while a function of the client runs is the client's, whoever called
     // that function: unwinding the client from the middle of it would leave what it was doing half done. So each
@@ -246,6 +276,7 @@ namespace wxl::host::client
         // Taken without its last three functions too: lua::HasKept says which.
         g_lua       = Get<ext_lua_api>("lua", kLuaVersion, offsetof(ext_lua_api, keep_function));
         g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion);
+        g_objects   = Get<ext_objects_api>("objects", kObjectsVersion);
         g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         // Taken without its last function too: HasProvider says which.
@@ -253,7 +284,7 @@ namespace wxl::host::client
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
-    inline void Release() { g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr; }
+    inline void Release() { g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr; }
 
     inline void Unbind()
     {
@@ -613,6 +644,78 @@ namespace wxl::host::client
         }
     }
 
+    namespace objects
+    {
+        namespace detail
+        {
+            inline void (*g_ended)(uint64_t) = nullptr;
+            /// From inside the client, a collection included: nothing of the client is called in it.
+            inline void OnEnded(uint64_t object)
+            {
+                const Back back;
+                if (g_ended) g_ended(object);
+            }
+        }
+
+        /// A type whose methods the client calls as functions it registered; 0 when refused: an empty or used name,
+        /// a method without name or function, the same method twice. The client keeps the type for good, and so is
+        /// the small record of each method. `ended` hears the end of each object, see ext_objects_api.
+        inline uint32_t AddType(const char* name, const ext_method* methods, uint32_t count, void (*ended)(uint64_t))
+        {
+            if (!g_objects) return 0;
+            detail::g_ended = ended;
+            std::vector<ext_method> list;
+            for (uint32_t i = 0; i < count; ++i)
+                list.push_back(ext_method{ methods[i].name, &lua::detail::OnCalled,
+                                           new lua::detail::Called{ methods[i].fn, methods[i].user } });
+            const Into     into;
+            const uint32_t type = g_objects->add_type(name, list.data(), count, &detail::OnEnded);
+            if (!type)
+                for (const ext_method& method : list) delete static_cast<lua::detail::Called*>(method.user);
+            return type;
+        }
+        /// A new object, held once; 0 without a script state or memory. It raises nothing.
+        inline uint64_t Create(uint32_t type)
+        {
+            if (!g_objects) return 0;
+            const Into into;
+            return g_objects->create(type);
+        }
+        /// The object of `type` at `index`; 0 for anything else. It raises nothing.
+        inline uint64_t FromScript(void* s, int index, uint32_t type)
+        {
+            if (!g_objects) return 0;
+            const Into into;
+            return g_objects->from_script(s, index, type);
+        }
+        /// Pushes the object's userdata; 0, with nothing pushed, for one that is over.
+        inline int Push(void* s, uint64_t object)
+        {
+            if (!g_objects) return 0;
+            const Into into;
+            return g_objects->push(s, object);
+        }
+        inline int Alive(uint64_t object)
+        {
+            if (!g_objects) return 0;
+            const Into into;
+            return g_objects->alive(object);
+        }
+        /// 1 held, 0 the object is over.
+        inline int Hold(uint64_t object)
+        {
+            if (!g_objects) return 0;
+            const Into into;
+            return g_objects->hold(object);
+        }
+        inline void Release(uint64_t object)
+        {
+            if (!g_objects) return;
+            const Into into;
+            g_objects->release(object);
+        }
+    }
+
     namespace widgets
     {
         /// The handle of the widget at `index`; 0 for anything else. It raises nothing.
@@ -723,7 +826,9 @@ namespace wxl::host::client
         /// again, over its own functions, before the first file of each glue and game load. The client calls
         /// fn(state, user) from a function of its own, unprotected: Protect is the first thing `fn` does. An answer of
         /// -1 raises the value on top as the script error. The client keeps the function for good, and so is the
-        /// small record of each registration it took.
+        /// small record of each registration it took. A client that has the "objects" table takes "Table.Name" too: a
+        /// field of that global table, made when absent. It writes at once when a script state exists, so a name is
+        /// registered when it is added and never again at a load: that would erase what an addon put in its place.
         inline int RegisterFunction(const char* name, lua::Function fn, void* user)
         {
             if (!g_interface || !fn) return 0;

@@ -42,6 +42,20 @@
 // function and the arguments, inside the protected call, and calls (lua_call 0x0084EBF0). A function an addon wrote
 // carries its closure's taint besides, which luaV_execute (0x00857CA0) sets while a scope is open. The three taint
 // globals are put back exactly as found. Kept functions and handles end before the state closes.
+//
+// An object. A userdata of one byte whose metatable the core made for its type: __index is the table of the methods,
+// each the function Dispatch over its entry, __metatable is false, __gc is Collected. Taint is kept in values, not in
+// the blocks: a value pushed takes lua_tainted (lua_newuserdata 0x0084F0F0, lua_rawgeti 0x0084E670), a value stored
+// keeps the taint it was pushed with (lua_rawseti 0x0084EA00), and lua_setmetatable (0x0084EA90) reads and writes
+// none. So the metatable, the methods and the userdata in the core's tables are made with no taint in place, once
+// per script state, and reading them afterwards leaves lua_tainted alone whoever asks. An object is found by the
+// address of its userdata in the core's own list, never by its metatable. It is pushed from a table of weak values
+// kept in the registry, so the same object is always the same value, and a reference in the registry keeps it while
+// its extension holds it. The collector calls the finalizer as any function (GCTM 0x0085B300: luaD_call, with no
+// save of lua_tainted; a finalizer stored without taint does not change it), and luaD_precall (0x00856370) passes
+// every C function to OsValidateFunctionPointer (0x0086B5A0) first: Dispatch, Collected and the functions lua_pcall
+// runs are named to the core's detour of that check. The finalizer only notes the end; the extension hears it from
+// the frame. The functions lua_pcall runs are kept in the registry too: a call makes no closure.
 
 #include "engine/script/ScriptSeams.hpp"
 
@@ -66,6 +80,8 @@
 #include "wxl/offsets/free/lua.hpp"
 
 #include <cstdint>
+#include <deque>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -215,10 +231,296 @@ namespace
     uint32_t                             g_lastKept = 0;
     uint32_t                             g_state    = 1; ///< one more each time the script state closes
 
+    // ---- what the core keeps in each script state, and the objects ----------------------------------------------
+
+    using NewUserDataFn  = void*(__cdecl*)(void* state, size_t size);
+    using SetMetaFn      = int(__cdecl*)(void* state, int index);
+    using RawSetIFn      = void(__cdecl*)(void* state, int index, int n);
+    using GcFn           = int(__cdecl*)(void* state, int what, int data);
+    constexpr int kGcStep       = 5; // LUA_GCSTEP
+    constexpr int kTypeUserData = 7; // LUA_TUSERDATA
+    constexpr int kMakeTries    = 3;
+
+    int __cdecl Trampoline(void* state);
+    int __cdecl KeptTrampoline(void* state);
+    int __cdecl Dispatch(void* state);
+    int __cdecl Collected(void* state);
+    int __cdecl CreateTrampoline(void* state);
+
+    /// Made once per script state, with no taint, and kept in the registry: the two functions lua_pcall runs, so a
+    /// call makes no closure, and the table of the objects by number, whose values are weak.
+    uint32_t g_madeFor     = 0; ///< the g_state these were made in; 0: none yet
+    int      g_trampoline  = 0;
+    int      g_keptTramp   = 0;
+    int      g_weak        = 0;
+    int      g_createTramp = 0;
+
+    struct ObjectType
+    {
+        std::string                                name;
+        std::vector<std::pair<std::string, void*>> methods; ///< a name, and the registry's entry
+        uint32_t                                   madeFor = 0;
+        int                                        meta    = 0; ///< its metatable in the registry
+    };
+    struct Object
+    {
+        uint32_t type;
+        void*    address; ///< the userdata's block
+        int      strong;  ///< its reference in the registry while it is held; 0: none
+    };
+    std::deque<ObjectType>               g_types; ///< a type's number is its place plus one
+    std::unordered_map<uint32_t, Object> g_objects;
+    std::unordered_map<void*, uint32_t>  g_objectAt; ///< the userdata that are objects now, by address
+    uint32_t                             g_lastObject = 0;
+
+    /// Runs `make`, which pushes values, with no taint in place. A push runs a collection step when one is due
+    /// (luaC_step 0x0085B950), the step may run a finalizer of an addon, and the collector does not put lua_tainted
+    /// back (GCTM 0x0085B300): what is pushed after it would carry that taint. Nothing else in `make` sets
+    /// lua_tainted, so a taint found afterwards is a finalizer's: the values are dropped, the steps due are run and
+    /// the values made again.
+    template <class Make>
+    void MakeClean(void* state, Make make)
+    {
+        const int base = gs::ArgCount(state);
+        for (int attempt = 1;; ++attempt)
+        {
+            const taint::Own own;
+            make();
+            if (!taint::Now().tainted) return;
+            if (attempt == kMakeTries)
+            {
+                WLOG_WARN("script: a value is made under the taint a finalizer left, after %d tries", attempt);
+                return;
+            }
+            gs::SetTop(state, base);
+            Native<GcFn>(off::lua_gc)(state, kGcStep, 0);
+        }
+    }
+
+    void PushFunction(void* state, int (__cdecl* fn)(void*))
+    {
+        Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(state, reinterpret_cast<void*>(fn), 0);
+    }
+
+    /// What this script state holds for the core, made at the first need of it.
+    bool Prepare(void* state)
+    {
+        if (g_madeFor == g_state) return true;
+        if (!Native<CheckStackFn>(off::lua_checkstack)(state, 8)) return false;
+        MakeClean(state, [state] {
+            PushFunction(state, &Trampoline);
+            PushFunction(state, &KeptTrampoline);
+            PushFunction(state, &CreateTrampoline);
+            Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 0);
+            Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 1);
+            gs::PushString(state, "__mode");
+            gs::PushString(state, "v");
+            gs::RawSet(state, -3);
+            Native<SetMetaFn>(off::lua_setmetatable)(state, -2);
+        });
+        // luaL_ref (0x0084F6C0) sets the taint globals aside itself: the values keep the taint they were pushed with.
+        g_weak       = gs::Ref(state, gs::kRegistryIndex);
+        g_createTramp = gs::Ref(state, gs::kRegistryIndex);
+        g_keptTramp  = gs::Ref(state, gs::kRegistryIndex);
+        g_trampoline = gs::Ref(state, gs::kRegistryIndex);
+        g_madeFor    = g_state;
+        return true;
+    }
+
+    /// The metatable of a type in this script state: __index is the table of its methods, each the function Dispatch
+    /// over its entry; __metatable is false, which getmetatable answers and setmetatable refuses; __gc notes the end.
+    bool PrepareType(void* state, ObjectType& type)
+    {
+        if (type.madeFor == g_state) return true;
+        if (!Prepare(state) || !Native<CheckStackFn>(off::lua_checkstack)(state, 8)) return false;
+        MakeClean(state, [state, &type] {
+            Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 3);
+            gs::PushString(state, "__index");
+            Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, static_cast<int>(type.methods.size()));
+            for (const auto& [name, entry] : type.methods)
+            {
+                gs::PushString(state, name.c_str());
+                Native<PushLightFn>(off::lua_pushlightuserdata)(state, entry);
+                Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(state, reinterpret_cast<void*>(&Dispatch), 1);
+                gs::RawSet(state, -3);
+            }
+            gs::RawSet(state, -3);
+            gs::PushString(state, "__metatable");
+            gs::PushBoolean(state, false);
+            gs::RawSet(state, -3);
+            gs::PushString(state, "__gc");
+            PushFunction(state, &Collected);
+            gs::RawSet(state, -3);
+        });
+        type.meta    = gs::Ref(state, gs::kRegistryIndex);
+        type.madeFor = g_state;
+        return true;
+    }
+
+    uint64_t ObjectId(uint32_t number) { return uint64_t(g_state) << 32 | number; }
+
+    Object* ObjectOfId(uint64_t object)
+    {
+        if (static_cast<uint32_t>(object >> 32) != g_state) return nullptr;
+        const auto found = g_objects.find(static_cast<uint32_t>(object));
+        return found == g_objects.end() ? nullptr : &found->second;
+    }
+
+    /// The finalizer of an object's userdata: the collector calls it (GCTM 0x0085B300, luaD_call) once nothing holds
+    /// the userdata, or lua_close does for every userdata left. It reads its argument's address and notes the end:
+    /// it calls nothing of Lua that allocates or runs a script, and nothing of an extension. An address the core does
+    /// not know is not an object, or was forgotten when the state began to close.
+    int __cdecl Collected(void* state)
+    {
+        const auto found = g_objectAt.find(gs::ToUserData(state, 1));
+        if (found == g_objectAt.end()) return 0;
+        const uint32_t number = found->second;
+        g_objectAt.erase(found);
+        g_objects.erase(number);
+        script::ObjectEnded(ObjectId(number));
+        return 0;
+    }
+
+    bool TakesTables() { return true; }
+
+    uint32_t TypeAdd(const char* name, const script::HostMethod* methods, uint32_t count)
+    {
+        ObjectType& type = g_types.emplace_back();
+        type.name        = name;
+        for (uint32_t i = 0; i < count; ++i) type.methods.emplace_back(methods[i].name, methods[i].entry);
+        return static_cast<uint32_t>(g_types.size());
+    }
+
+    /// Pushes the object's userdata from the table of weak values; 0, with nothing pushed, once the collector has
+    /// taken it: the table loses a userdata when it is picked for its finalizer, before the finalizer runs.
+    int ObjectPush(void* state, uint64_t object)
+    {
+        if (!ObjectOfId(object) || g_madeFor != g_state) return 0;
+        gs::RawGetI(state, gs::kRegistryIndex, g_weak);
+        gs::RawGetI(state, -1, static_cast<int>(static_cast<uint32_t>(object)));
+        Native<IndexFn>(off::lua_remove)(state, -2);
+        if (gs::Type(state, -1) == kTypeUserData) return 1;
+        gs::SetTop(state, -2);
+        return 0;
+    }
+
+    /// One object being made; a creation from inside another (a finalizer run by the step) has its own.
+    struct Creating
+    {
+        uint32_t type, number;
+        int      strong;
+    };
+    Creating* g_creating = nullptr;
+
+    /// What lua_pcall runs to make an object: everything that allocates in Lua is here, so a memory error is the
+    /// protected call's and jumps over no frame of an extension. lua_newuserdata (0x0084F0F0) runs the collection
+    /// step that is due, then gives the value lua_tainted as its taint; lua_setmetatable (0x0084EA90) and the block
+    /// itself carry none. The reference keeps the userdata from the collector while the object is held.
+    int __cdecl CreateTrampoline(void* state)
+    {
+        Creating* const c = g_creating;
+        Native<NewUserDataFn>(off::lua_newuserdata)(state, 1);
+        gs::RawGetI(state, gs::kRegistryIndex, g_types[c->type - 1].meta);
+        Native<SetMetaFn>(off::lua_setmetatable)(state, -2);
+        gs::RawGetI(state, gs::kRegistryIndex, g_weak);
+        gs::PushValue(state, -2);
+        Native<RawSetIFn>(off::lua_rawseti)(state, -2, static_cast<int>(c->number));
+        gs::SetTop(state, -2);
+        gs::PushValue(state, -1);
+        c->strong = gs::Ref(state, gs::kRegistryIndex);
+        return 1;
+    }
+
+    uint64_t ObjectCreate(uint32_t type)
+    {
+        void* const state = gs::Context();
+        if (!state || !type || type > g_types.size() || !PrepareType(state, g_types[type - 1])) return 0;
+        if (!Native<CheckStackFn>(off::lua_checkstack)(state, 4)) return 0;
+        if (++g_lastObject == 0) ++g_lastObject;
+        Creating        creating{ type, g_lastObject, 0 };
+        Creating* const outer = g_creating;
+        const int       base  = gs::ArgCount(state);
+        int             status = 0;
+        // A try that a finalizer tainted leaves a userdata the core does not know: it is no object, and its
+        // reference is given back.
+        MakeClean(state, [state, &creating, &status] {
+            if (creating.strong) gs::Unref(state, gs::kRegistryIndex, creating.strong);
+            creating.strong = 0;
+            g_creating      = &creating;
+            gs::RawGetI(state, gs::kRegistryIndex, g_createTramp);
+            status = gs::PCall(state, 0, 1, 0);
+        });
+        g_creating = outer;
+        void* const address = status == 0 ? gs::ToUserData(state, -1) : nullptr;
+        gs::SetTop(state, base);
+        if (!address)
+        {
+            static bool told = false;
+            if (!told) WLOG_WARN("script: an object could not be made: the script state refused the memory");
+            told = true;
+            return 0;
+        }
+        g_objects[creating.number] = Object{ type, address, creating.strong };
+        g_objectAt[address]        = creating.number;
+        return ObjectId(creating.number);
+    }
+
+
+    /// The object a userdata is: its address is one the core made and still knows. No metatable is trusted, and
+    /// nothing of the block is read.
+    uint64_t ObjectAt(void* state, int index, uint32_t type)
+    {
+        if (gs::Type(state, index) != kTypeUserData) return 0;
+        const auto found = g_objectAt.find(gs::ToUserData(state, index));
+        if (found == g_objectAt.end()) return 0;
+        const auto object = g_objects.find(found->second);
+        return object != g_objects.end() && object->second.type == type ? ObjectId(found->second) : 0;
+    }
+
+    int ObjectAlive(uint64_t object)
+    {
+        const Object* held  = ObjectOfId(object);
+        void* const   state = gs::Context();
+        if (!held || !state) return 0;
+        if (held->strong) return 1;
+        if (!Native<CheckStackFn>(off::lua_checkstack)(state, 2)) return 0;
+        const char* const tainted = taint::Now().tainted;
+        const int         there   = ObjectPush(state, object);
+        if (there) gs::SetTop(state, -2);
+        wxl::game::Write<const char*>(off::lua_tainted, tainted);
+        return there;
+    }
+
+    int ObjectHold(uint64_t object)
+    {
+        Object* const held  = ObjectOfId(object);
+        void* const   state = gs::Context();
+        if (!held || !state) return 0;
+        if (held->strong) return 1;
+        if (!Native<CheckStackFn>(off::lua_checkstack)(state, 2)) return 0;
+        const taint::Own own;
+        if (!ObjectPush(state, object)) return 0;
+        held->strong = gs::Ref(state, gs::kRegistryIndex);
+        return 1;
+    }
+
+    void ObjectRelease(uint64_t object)
+    {
+        Object* const held  = ObjectOfId(object);
+        void* const   state = gs::Context();
+        if (!held || !held->strong) return;
+        if (state) gs::Unref(state, gs::kRegistryIndex, held->strong);
+        held->strong = 0;
+    }
+
     /// Nothing kept from the script state is called or let go again, and no handle answers.
     void ForgetState()
     {
         script::InterfaceEnded();
+        // Every object ends with its script state, held or not: the userdata left are not objects any more.
+        for (const auto& [number, object] : g_objects) script::ObjectEnded(uint64_t(g_state) << 32 | number);
+        g_objects.clear();
+        g_objectAt.clear();
         g_kept.clear();
         if (++g_state == 0) ++g_state;
         for (uint32_t slot = 0; slot < g_slots.size(); ++slot)
@@ -237,6 +539,7 @@ namespace
         ForgetState();
         g_origClose();
         ForgetState();
+        wxl::script::StateClosed();
     }
 
     KeptFn* KeptOf(uint64_t kept)
@@ -293,14 +596,16 @@ namespace
     {
         const KeptFn* held  = KeptOf(kept);
         void* const   state = gs::Context();
-        if (!held || !state || !Native<CheckStackFn>(off::lua_checkstack)(state, 3)) return 0;
+        if (!held || !state || !Native<CheckStackFn>(off::lua_checkstack)(state, 3) || !Prepare(state)) return 0;
         const KeptFn       fn    = *held;
         const taint::State found = taint::Now();
         const int          base  = gs::ArgCount(state);
         // The error handler is only found here: its read does not taint the call.
         gs::RawGetI(state, gs::kRegistryIndex, Native<HandlerRefFn>(off::FrameScript_GetErrorHandlerReference)());
         taint::Set(taint::State{ fn.taint ? fn.taint : found.tainted, found.expected + 1, 0 });
-        Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(state, reinterpret_cast<void*>(&KeptTrampoline), 0);
+        // The function lua_pcall runs is the one kept in the registry: it is clean, so the read leaves lua_tainted
+        // alone (lua_rawgeti 0x0084E670), and no closure is made.
+        gs::RawGetI(state, gs::kRegistryIndex, g_keptTramp);
         KeptCall        call{ fn.ref, push, user };
         KeptCall* const outer = g_keptCall;
         g_keptCall            = &call;
@@ -341,7 +646,8 @@ namespace
         if (!entry) return 0;
         const int          args  = gs::ArgCount(state);
         const taint::State found = taint::Now();
-        Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(state, reinterpret_cast<void*>(&Trampoline), 0);
+        if (!Prepare(state)) return 0;
+        gs::RawGetI(state, gs::kRegistryIndex, g_trampoline);
         Native<IndexFn>(off::lua_insert)(state, 1);
         Calling        c{ script::Open(entry, state), false };
         Calling* const outer = g_calling;
@@ -537,6 +843,7 @@ namespace
         &Register,    &Top,          &Type,         &Number,      &Boolean,     &Text,       &WidgetAt,    &Keep,        &Secure,
         &PushNil,     &PushBoolean,  &PushNumber,   &PushText,    &PushWidget,  &WidgetAlive, &WidgetType, &WidgetIs,    &WidgetName,
         &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect, &WidgetScale, &WidgetAlpha, &CallKept,   &Drop,
+        &TakesTables, &TypeAdd,     &ObjectCreate, &ObjectAt,    &ObjectPush,  &ObjectAlive, &ObjectHold, &ObjectRelease,
     };
 
     template <class Detour, class Original>
@@ -556,7 +863,9 @@ namespace wxl::script
                       off::FrameScript_Destroy == 0x0081A9A0 && off::lua_error == 0x0084EF30 && off::lua_call == 0x0084EBF0);
         const bool allowed = AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Dispatch)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Trampoline)) &&
-                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&KeptTrampoline));
+                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&KeptTrampoline)) &&
+                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Collected)) &&
+                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&CreateTrampoline));
         const bool hooked =
             allowed &&
             Hook("FrameScript_Object::RegisterScriptObject", off::FrameScript_Object::RegisterScriptObject, &RegisterDetour,

@@ -7,6 +7,7 @@
 #include "engine/hook/Hook.hpp"
 #include "engine/hook/Registry.hpp"
 #include "runtime/HookPoints.hpp"
+#include "runtime/script/Script.hpp"
 #include "wxl/offsets/CGPlayer_C.hpp"
 #include "wxl/offsets/FrameTime.hpp"
 #include "wxl/offsets/World.hpp"
@@ -83,6 +84,8 @@ namespace
     {
         g_leftThisFrame = false;
         g_origFrameTime(deltaSeconds, frameTimeMs);
+        // Outside every script: the extensions hear the end of the script objects noted since the last frame.
+        wxl::runtime::script::Frame();
         const ev::UpdateArgs args{ deltaSeconds, frameTimeMs };
         ev::Emit<ev::Event::OnUpdate>(args);
     }

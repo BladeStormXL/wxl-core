@@ -54,6 +54,8 @@ namespace wxl::host
     void WithdrawInterface();
     void WithdrawLuaValues();
     void WithdrawScript();
+    /// Once in a frame: the extensions hear the end of the script objects that ended since the last one.
+    void ScriptFrame();
     void WithdrawNet();
     /// wxl.files answers WXL_E_NOT_FOUND from here on.
     void ArchivesClosed();

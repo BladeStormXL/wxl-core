@@ -101,6 +101,7 @@ namespace
     {
         if (g_unloaded) return;
         wxl::runtime::owners::TakeBackLate();
+        wxl::host::ScriptFrame();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);

@@ -390,6 +390,118 @@ namespace
                                   &WidgetScale, &WidgetAlpha };
     bool g_noWidgets = false; ///< a client of before the "widgets" table
 
+    // ---- the objects: userdata with methods, ended by a collection the test runs, and when the state is made anew ----
+
+    struct StandType
+    {
+        std::string             name;
+        std::vector<ext_method> methods;
+        void (*ended)(uint64_t) = nullptr;
+    };
+    struct StandObject
+    {
+        uint32_t type    = 0;
+        int      holds   = 0;     ///< the host's
+        int      scripts = 0;     ///< script variables that hold it: the test's doing
+        bool     over    = false;
+    };
+    std::deque<StandType>   g_standTypes;
+    std::deque<StandObject> g_standObjects;      ///< a number is a place plus one, never given again
+    bool                    g_noObjects = false; ///< a client of before the "objects" table
+    uint64_t                g_endInCreate = 0;   ///< an object the collector takes in the middle of the next create
+    int                     g_endsInCreate = 0;
+
+    StandObject* StandOf(uint64_t object)
+    {
+        return object && object <= g_standObjects.size() ? &g_standObjects[static_cast<size_t>(object - 1)] : nullptr;
+    }
+    Value ObjectValue(uint64_t object)
+    {
+        Value v    = fakelua::Nil();
+        v.type     = 7;
+        v.function = reinterpret_cast<void*>(static_cast<uintptr_t>(object));
+        return v;
+    }
+    void EndObject(uint64_t object)
+    {
+        StandObject* held = StandOf(object);
+        if (!held || held->over) return;
+        held->over = true;
+        g_standTypes[held->type - 1].ended(object);
+    }
+    /// A collection: what neither the host nor a script holds is over. Answers how many.
+    int CollectObjects()
+    {
+        int ended = 0;
+        for (size_t i = 0; i < g_standObjects.size(); ++i)
+            if (!g_standObjects[i].over && !g_standObjects[i].holds && !g_standObjects[i].scripts) EndObject(i + 1), ++ended;
+        return ended;
+    }
+    uint32_t ObjectAddType(const char* name, const ext_method* methods, uint32_t count, void (*ended)(uint64_t))
+    {
+        if (!name || !*name || !ended) return 0;
+        for (const StandType& known : g_standTypes)
+            if (known.name == name) return 0;
+        StandType type{ name, {}, ended };
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (!methods[i].name || !*methods[i].name || !methods[i].fn) return 0;
+            for (const ext_method& known : type.methods)
+                if (!std::strcmp(known.name, methods[i].name)) return 0;
+            type.methods.push_back(ext_method{ _strdup(methods[i].name), methods[i].fn, methods[i].user });
+        }
+        g_standTypes.push_back(std::move(type));
+        return static_cast<uint32_t>(g_standTypes.size());
+    }
+    uint64_t ObjectCreate(uint32_t type)
+    {
+        if (!type || type > g_standTypes.size()) return 0;
+        // The allocation runs a collection step: the end of another object is told before this call returns.
+        if (g_endInCreate)
+        {
+            const uint64_t taken = g_endInCreate;
+            g_endInCreate        = 0;
+            ++g_endsInCreate;
+            EndObject(taken);
+        }
+        g_standObjects.push_back(StandObject{ type, 1, 0, false });
+        return g_standObjects.size();
+    }
+    uint64_t ObjectFromScript(void*, int index, uint32_t type)
+    {
+        const Value* v = fakelua::Slot(index);
+        if (!v || v->type != 7) return 0;
+        const uint64_t     object = reinterpret_cast<uintptr_t>(v->function);
+        const StandObject* held   = StandOf(object);
+        return held && !held->over && held->type == type ? object : 0;
+    }
+    int ObjectPush(void*, uint64_t object)
+    {
+        const StandObject* held = StandOf(object);
+        if (!held || held->over) return 0;
+        g.stack.push_back(ObjectValue(object));
+        return 1;
+    }
+    int ObjectAlive(uint64_t object)
+    {
+        const StandObject* held = StandOf(object);
+        return held && !held->over;
+    }
+    int ObjectHold(uint64_t object)
+    {
+        StandObject* held = StandOf(object);
+        if (!held || held->over) return 0;
+        ++held->holds;
+        return 1;
+    }
+    void ObjectRelease(uint64_t object)
+    {
+        StandObject* held = StandOf(object);
+        if (held && !held->over && held->holds) --held->holds;
+    }
+    ext_objects_api g_objectsApi = { sizeof(ext_objects_api), 1, &ObjectAddType, &ObjectCreate, &ObjectFromScript, &ObjectPush,
+                                     &ObjectAlive, &ObjectHold, &ObjectRelease };
+
     ext_lua_api g_lua = {
         sizeof(ext_lua_api), 1, &LuaState, &fakelua::GetTop, &fakelua::SetTop, &fakelua::CheckStack, &fakelua::Type,
         &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &fakelua::Next, &fakelua::RawGetI, &fakelua::RawSet,
@@ -449,6 +561,8 @@ namespace
         g.base = 0;
         // The script state is made anew: nothing kept from the one before can be called, and its widgets are gone.
         g_keptFns.clear();
+        // The objects first: each end is told while the old state closes.
+        for (size_t i = 0; i < g_standObjects.size(); ++i) EndObject(i + 1);
         for (WidgetObject& object : g_widgetObjects) object.alive = false;
         const char* const* names = own.data();
         uint32_t           count = static_cast<uint32_t>(own.size());
@@ -508,6 +622,28 @@ namespace
             g.base = base;
             return out;
         }
+        out.raised = true;
+        out.error  = "attempt to call a nil value";
+        return out;
+    }
+
+    /// A script calls a method of an object, obj:Method(...): `args` starts with what stands before the colon. The
+    /// type is named as the scripts' error messages name it.
+    Outcome Method(const std::string& type, const char* method, const std::vector<Value>& args)
+    {
+        for (const StandType& known : g_standTypes)
+        {
+            if (known.name.size() < type.size() || known.name.compare(known.name.size() - type.size(), type.size(), type)) continue;
+            for (const ext_method& held : known.methods)
+            {
+                if (std::strcmp(held.name, method)) continue;
+                g_functions.push_back(Registered{ "(method)", held.fn, held.user });
+                const Outcome out = Call("(method)", args);
+                g_functions.pop_back();
+                return out;
+            }
+        }
+        Outcome out;
         out.raised = true;
         out.error  = "attempt to call a nil value";
         return out;
@@ -1338,6 +1474,7 @@ namespace
         if (!std::strcmp(name, "net")) table = &g_net, has = g_net.version;
         if (!std::strcmp(name, "files")) table = &g_files, has = g_files.version;
         if (!std::strcmp(name, "widgets") && !g_noWidgets) table = &g_widgets, has = g_widgets.version;
+        if (!std::strcmp(name, "objects") && !g_noObjects) table = &g_objectsApi, has = g_objectsApi.version;
         return g_older || version == has ? table : nullptr;
     }
     ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
@@ -1904,6 +2041,7 @@ namespace
             // A client of before: its "lua" table ends before keep_function, and it has no "widgets".
             g_lua.struct_size = 176;
             g_noWidgets       = true;
+            g_noObjects       = true;
         }
         StageScripts("wxl-test-scripts");
         StageScripted("scripted-a");
@@ -1912,8 +2050,12 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 615 functions added"));
-        CHECK(Logged("wxl-script: #1 start: four functions added"));
+        // A client without "objects" takes no function in a table: the four of TS are refused by the core, with one line.
+        CHECK(!Logged("host: wxl.script is not published") &&
+              Logged(older ? "wxl-test-scripts: loaded: 615 functions added" : "wxl-test-scripts: loaded: 619 functions added"));
+        CHECK(Count("script: this client takes no function in a table") == (older ? 1u : 0u) &&
+              Count("script: this client has no script objects") == (older ? 1u : 0u));
+        CHECK(Logged("wxl-script: #1 start: five functions and one type added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
 
         // 600 functions, each in the script context; one replaced; wxl.lua's own beside them.
@@ -2042,6 +2184,53 @@ namespace
             g_frame();
             CHECK(Logged("wxl-script: #7 later: the function was called and returned") &&
                   Logged("wxl-script: #8 watch: the widget is gone, its handle answers nothing") && !Logged("WRONG"));
+        }
+
+        // ---- objects ----
+        if (!older)
+        {
+            const char* const usage = "error Test.lua:7: Usage: thing:Value()";
+            Outcome           made  = Call("TS.New", { N(7) });
+            CHECK(made.results.size() == 2 && made.results[0].type == 7 && made.results[0].function == made.results[1].function);
+            const Value    first  = made.results[0];
+            const uint64_t number = reinterpret_cast<uintptr_t>(first.function);
+            // A method gets the object as argument 1; on a table, on nothing, on a number the extension is not entered.
+            CHECK(Method("thing", "Value", { first, N(1) }).Printed() == "7.0,2.0");
+            CHECK(Method("thing", "Value", { fakelua::NewTable() }).Printed() == usage && Method("thing", "Value", {}).Printed() == usage &&
+                  Method("thing", "Value", { N(1) }).Printed() == usage);
+            CHECK(Call("TS.Is", { first }).Printed() == "true,?,true" && Call("TS.Is", { N(1) }).Printed() == "false,?,true");
+            // Held by the extension alone, then by a script alone: it survives the collections.
+            CHECK(CollectObjects() == 0);
+            StandOf(number)->scripts = 1;
+            CHECK(Call("TS.Let").Printed() == "" && CollectObjects() == 0 && Method("thing", "Value", { first }).Printed() == "7.0,1.0");
+            // Dropped by the script too: over at the collection, and the extension hears it once, from the frame.
+            StandOf(number)->scripts = 0;
+            CHECK(CollectObjects() == 1 && Call("TS.Ended").Printed() == "0.0" && Method("thing", "Value", { first }).Printed() == usage);
+            g_frame();
+            g_frame();
+            CHECK(Call("TS.Ended").Printed() == "1.0");
+            // The end of one object told in the middle of the creation of another.
+            made                 = Call("TS.New", { N(1) });
+            const uint64_t taken = reinterpret_cast<uintptr_t>(made.results[0].function);
+            Call("TS.Let");
+            g_endInCreate = taken;
+            made          = Call("TS.New", { N(2) });
+            CHECK(g_endsInCreate == 1 && made.results.size() == 2 && !ObjectAlive(taken));
+            const Value second = made.results[0];
+            CHECK(Method("thing", "Value", { second }).Printed() == "2.0,1.0" && Call("TS.Ended").Printed() == "1.0");
+            g_frame();
+            CHECK(Call("TS.Ended").Printed() == "2.0");
+            // A method that lets go of its own object and fails with a destructor alive.
+            CHECK(Method("thing", "Drop", { second }).Printed() == "error Test.lua:7: dropped" && Call("TS_Alive").Printed() == "0.0");
+            CHECK(CollectObjects() == 1);
+            g_frame();
+            CHECK(Call("TS.Ended").Printed() == "3.0");
+            // A new script state with an object held: it is over, given back as nil, and heard from the next frame.
+            made = Call("TS.New", { N(3) });
+            BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+            CHECK(Call("TS.Is", { made.results[0] }).Printed() == "false,nil,false" && Call("TS.Ended").Printed() == "3.0");
+            g_frame();
+            CHECK(Call("TS.Ended").Printed() == "4.0" && g.stack.empty() && !g_jump);
         }
 
         // One name given to wxl.script, then to wxl.lua, then to wxl.script again: the last one answers, in the context

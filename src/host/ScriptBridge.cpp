@@ -13,6 +13,11 @@
 // taint in place when it was kept without one), puts the taint back and sends an error to its error handler. The
 // host only passes the arguments, pushed inside that protected call.
 //
+// An object is the client's too: it makes the userdata, checks a method's argument 1 by type, and says the end of each
+// object, from a collection or while the old script state closes. The host notes that number and nothing else there;
+// the extensions hear it from the frame. The objects are not ended at an interface load: the client has said every
+// end by then, and an object made since belongs to the new state.
+//
 // A client without "widgets", or whose "lua" table ends before keep_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
@@ -29,6 +34,7 @@ namespace
     namespace lua     = wxl::host::client::lua;
     namespace ui      = wxl::host::client::ui;
     namespace widgets = wxl::host::client::widgets;
+    namespace objects = wxl::host::client::objects;
     namespace script  = wxl::runtime::script;
     namespace owners  = wxl::runtime::owners;
 
@@ -87,6 +93,20 @@ namespace
         return 0;
     }
 
+    // ---- objects: the client's, when it has the table ------------------------------------------------------------
+
+    bool TakesTables() { return wxl::host::client::g_objects != nullptr; }
+
+    /// From inside the client, a collection or a create included: only the note.
+    void OnEnded(uint64_t object) { script::ObjectEnded(object); }
+
+    uint32_t TypeAdd(const char* name, const script::HostMethod* methods, uint32_t count)
+    {
+        std::vector<ext_method> list;
+        for (uint32_t i = 0; i < count; ++i) list.push_back(ext_method{ methods[i].name, &Dispatch, methods[i].entry });
+        return objects::AddType(name, list.data(), count, &OnEnded);
+    }
+
     const char* Text(void* state, int index, size_t* size) { return lua::ToLString(state, index, size); }
     void        PushText(void* state, const char* bytes, size_t size) { lua::PushLString(state, bytes, size); }
     int         PushWidget(void* state, uint64_t widget) { return widgets::Push(state, widget) > 0 ? 1 : 0; }
@@ -97,7 +117,8 @@ namespace
         &WidgetAt,        &Keep,            &lua::IsSecure,    &lua::PushNil,      &lua::PushBoolean, &lua::PushNumber,
         &PushText,        &PushWidget,      &widgets::Alive,   &widgets::Type,     &widgets::IsType,  &widgets::Name,
         &widgets::Parent, &widgets::Shown,  &widgets::Visible, &widgets::Rect,     &widgets::Scale,   &widgets::Alpha,
-        &CallKept,        &lua::Drop,
+        &CallKept,        &lua::Drop,       &TakesTables,     &TypeAdd,          &objects::Create, &objects::FromScript,
+        &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release,
     };
 }
 
@@ -106,11 +127,16 @@ namespace wxl::host
     bool PublishScript()
     {
         if (!client::g_lua || !client::g_interface) return false;
-        script::Bind(&g_host);
+        // A client without "objects": no type is made and no dotted name is passed on, each said once in the log.
+        static script::Host host = g_host;
+        if (!client::g_objects) host.TakesTables = nullptr, host.TypeAdd = nullptr;
+        script::Bind(&host);
         runtime::extensions::PublishInterface(WXL_SCRIPT_API_NAME, WXL_SCRIPT_API_VERSION,
                                               const_cast<WXL_ScriptApi*>(script::Api()));
         return true;
     }
 
     void WithdrawScript() { script::Bind(nullptr); }
+
+    void ScriptFrame() { script::Frame(); }
 }

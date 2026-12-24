@@ -18,6 +18,13 @@
 
 namespace wxl::runtime::script
 {
+    /// One method of a type, as the host is given it.
+    struct HostMethod
+    {
+        const char* name;
+        void*       entry;
+    };
+
     /// What the host does on the client's side. Every member is called on the main thread. The reads of a call and
     /// of a widget never raise a script error; the pushes may, and are only called from Results.
     struct Host
@@ -61,6 +68,25 @@ namespace wxl::runtime::script
         /// script error went to the client's error handler.
         int (*CallKept)(uint64_t kept, int (*push)(void* state, void* user), void* user);
         void (*Drop)(uint64_t kept);
+
+        // ---- objects: null members for a client that has none ---------------------------------------------------
+
+        /// Whether Register takes "Table.Name"; null: it does not.
+        bool (*TakesTables)();
+        /// Makes a type whose methods call Begin with their entry: a number of the host's, 0 when refused. `name` is
+        /// unique among the types.
+        uint32_t (*TypeAdd)(const char* name, const HostMethod* methods, uint32_t count);
+        /// A new object of the type, held once: a number never given again, 0 for none. The host says its end with
+        /// ObjectEnded, which may come from inside this very call for another object.
+        uint64_t (*ObjectCreate)(uint32_t type);
+        /// The object of `type` at `index`, 0 for anything else. It raises nothing.
+        uint64_t (*ObjectAt)(void* state, int index, uint32_t type);
+        /// Pushes the object; 0, with nothing pushed, for one that is over.
+        int (*ObjectPush)(void* state, uint64_t object);
+        int (*ObjectAlive)(uint64_t object);
+        /// Nonzero when held; 0 for an object that is over.
+        int (*ObjectHold)(uint64_t object);
+        void (*ObjectRelease)(uint64_t object);
     };
 
     /// Names the host, null for none: the service then answers nothing. Registers what a disabled extension gives
@@ -99,7 +125,16 @@ namespace wxl::runtime::script
     void End(Call* call);
 
     /// The interface in place ends: no function kept from it can be called again, and none is dropped at the host.
+    /// The objects are not touched: the host says the end of each with ObjectEnded.
     void InterfaceEnded();
+
+    /// The host says an object is over: no script holds it any more, or its script state closes. From anywhere, the
+    /// inside of a collection and of ObjectCreate included: the number is only noted, and nothing else is touched.
+    void ObjectEnded(uint64_t object);
+    /// Once in a frame, outside every script: the extensions hear the end of the objects noted since.
+    void Frame();
+    /// How many objects have not heard their end yet.
+    uint32_t Objects();
 
     /// How many functions are added.
     uint32_t Added();

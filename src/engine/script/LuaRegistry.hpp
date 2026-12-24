@@ -19,6 +19,9 @@ namespace wxl::script
     /// number of names. False as well when the function cannot be named to the client's check.
     bool AddClosure(const char* name, WXL_LuaFunction fn, void* value);
 
+    /// The script state closed: the next one gets the functions of AddClosure written once, at its first load.
+    void StateClosed();
+
     /// Lets a script callback of the core's own pass the client's check of script functions, which refuses any
     /// outside its image; it gets no global name. False when the seams are not hooked or the list is full.
     bool AllowCallback(WXL_LuaFunction fn);

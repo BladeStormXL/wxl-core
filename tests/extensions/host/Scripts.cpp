@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test extension without a hook or a client address: script functions through Interface::AddFunction, a widget kept
 // as a handle and a script function kept and called, from a script function, from a frame and from a call the core
-// does not make (Test_CallKept). TS_Raise raises a script error by hand, which the header forbids; TS_CallBad hands
+// does not make (Test_CallKept), and an object with methods given to the scripts (TS.New). TS_Raise raises a script error by hand, which the header forbids; TS_CallBad hands
 // FunctionCall a pointer that cannot be read; TS_Take and TS_TakeLua give one name to wxl.script and to wxl.lua.
 
 #include "wxl/wxl.hpp"
@@ -17,6 +17,16 @@ namespace
     ScriptFunction     kept;
     int                alive   = 0; ///< objects of Counted that live now
     bool               atFrame = false;
+
+    /// What TS.New gives the scripts.
+    struct Thing
+    {
+        int value = 0;
+        ~Thing() { ++thingsEnded; }
+        static inline int thingsEnded = 0;
+    };
+    ScriptType<Thing>   things;
+    ScriptObject<Thing> thing; ///< the last one made, until TS.Let
 
     struct Counted
     {
@@ -125,6 +135,23 @@ class Scripts : public Extension
             const std::string name(call.Text(1));
             return call.Return(LuaTable()->RegisterFunction(name.c_str(), &FromLua) != 0);
         });
+        things = ui->AddType<Thing>("thing",
+                                    ScriptMethod("Value", [](Thing& self, ScriptCall& call) { return call.Return(self.value, call.Count()); }),
+                                    ScriptMethod("Drop", [](Thing&, ScriptCall& call) {
+                                        const Counted counted;
+                                        thing.Release(); // its own object: it lives to the end of the method
+                                        return call.Fail("dropped");
+                                    }));
+        add("TS.New", [](ScriptCall& call) {
+            thing = things.New(static_cast<int>(call.Number(1)));
+            return call.Return(thing, thing);
+        });
+        add("TS.Is", [](ScriptCall& call) { return call.Return(thing.Id() && call.Object<Thing>(1) == thing, thing, thing.Alive()); });
+        add("TS.Let", [](ScriptCall& call) {
+            thing.Release();
+            return call.Return();
+        });
+        add("TS.Ended", [](ScriptCall& call) { return call.Return(Thing::thingsEnded); });
         if (detail::ScriptApi()->AddFunction("TS_Raise", &Raise) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_CallBad", &CallBad) == WXL_OK) ++added;
         Log::Info("loaded: {} functions added", added);
