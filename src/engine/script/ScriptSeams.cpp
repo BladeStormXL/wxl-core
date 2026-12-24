@@ -626,15 +626,23 @@ namespace
         int ref;
         int (*push)(void* state, void* user);
         void* user;
+        bool  refused; ///< the stack has no room for the arguments: the function was not called
     };
     KeptCall* g_keptCall = nullptr;
 
     /// What lua_pcall calls for a kept function. A script error leaves it by a jump: no object with a destructor here.
     int __cdecl KeptTrampoline(void* state)
     {
-        const KeptCall* const call = g_keptCall;
+        KeptCall* const call = g_keptCall;
         gs::RawGetI(state, gs::kRegistryIndex, call->ref);
+        // `push` asks for the room of its values before the first one (lua_checkstack 0x0084DAB0): this frame is sure
+        // of 20 slots, and the stack may have been shrunk by the collector since it last held more.
         const int args = call->push(state, call->user);
+        if (args < 0)
+        {
+            call->refused = true;
+            return 0;
+        }
         Native<CallFn>(off::lua_call)(state, args, 0);
         return 0;
     }
@@ -654,7 +662,7 @@ namespace
         // The function lua_pcall runs is the one kept in the registry: it is clean, so the read leaves lua_tainted
         // alone (lua_rawgeti 0x0084E670), and no closure is made.
         gs::RawGetI(state, gs::kRegistryIndex, g_keptTramp);
-        KeptCall        call{ fn.ref, push, user };
+        KeptCall        call{ fn.ref, push, user, false };
         KeptCall* const outer = g_keptCall;
         g_keptCall            = &call;
         const int status      = gs::PCall(state, 0, 0, base + 1);
@@ -662,7 +670,7 @@ namespace
         // The function may have closed the state: the stack is then another one's.
         if (gs::Context() == state && static_cast<uint32_t>(kept >> 32) == g_state) gs::SetTop(state, base);
         taint::Set(found);
-        return status == 0 ? 1 : 0;
+        return status == 0 && !call.refused ? 1 : 0;
     }
 
     /// Whether the value at `index` is the one kept. The reference is read only to be compared.
@@ -698,7 +706,12 @@ namespace
         ForwardCall* const call = g_forward;
         gs::RawGetI(state, gs::kRegistryIndex, call->ref);
         const int pushed = call->push(state, call->user);
-        const int count  = call->last >= call->first ? call->last - call->first + 1 : 0;
+        if (pushed < 0)
+        {
+            call->refused = true;
+            return 0;
+        }
+        const int count = call->last >= call->first ? call->last - call->first + 1 : 0;
         // lua_Debug: only its i_ci is written and read, by the client; 100 bytes in Lua 5.1.
         uint32_t debug[64];
         // The frame of the call: the one below this function's on the same state, the running one of a coroutine.
@@ -856,6 +869,7 @@ namespace
         return Native<off::lua_tolstringFn>(off::lua_tolstring)(state, index, size);
     }
     int  Secure(void*) { return taint::Now().tainted == nullptr ? 1 : 0; }
+    int  Room(void* state, int extra) { return Native<CheckStackFn>(off::lua_checkstack)(state, extra); }
     void PushNil(void* state) { gs::PushNil(state); }
     void PushBoolean(void* state, int value) { gs::PushBoolean(state, value != 0); }
     void PushNumber(void* state, double value) { gs::PushNumber(state, value); }
@@ -1015,7 +1029,7 @@ namespace
         &PushNil,     &PushBoolean,  &PushNumber,   &PushText,    &PushWidget,  &WidgetAlive, &WidgetType, &WidgetIs,    &WidgetName,
         &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect, &WidgetScale, &WidgetAlpha, &CallKept,   &Drop,
         &TakesTables, &TypeAdd,     &ObjectCreate, &ObjectAt,    &ObjectPush,  &ObjectAlive, &ObjectHold, &ObjectRelease,
-        &Is,          &Forward,
+        &Is,          &Forward,     &Room,
     };
 
     template <class Detour, class Original>

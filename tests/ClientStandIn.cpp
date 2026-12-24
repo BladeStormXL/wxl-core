@@ -546,8 +546,11 @@ namespace
     ext_objects_api g_objectsApi = { sizeof(ext_objects_api), 1, &ObjectAddType, &ObjectCreate, &ObjectFromScript, &ObjectPush,
                                      &ObjectAlive, &ObjectHold, &ObjectRelease };
 
+    /// A stack takes 2000 values more at most, as a script state has its limit.
+    int CheckStack(void* s, int extra) { return extra <= 2000 ? fakelua::CheckStack(s, extra) : 0; }
+
     ext_lua_api g_lua = {
-        sizeof(ext_lua_api), 1, &LuaState, &fakelua::GetTop, &fakelua::SetTop, &fakelua::CheckStack, &fakelua::Type,
+        sizeof(ext_lua_api), 1, &LuaState, &fakelua::GetTop, &fakelua::SetTop, &CheckStack, &fakelua::Type,
         &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &fakelua::Next, &fakelua::RawGetI, &fakelua::RawSet,
         &SetField, &fakelua::PushNil, &fakelua::PushBoolean, &fakelua::PushNumber, &fakelua::PushLString,
         &fakelua::CreateTable, &Error, &Protect, &IsSecure, &AsOwn, &KeepFunction, &CallFunction, &DropFunction,
@@ -2200,7 +2203,7 @@ namespace
         g_stage(2);
         // A client without "objects" takes no function in a table: the four of TS are refused by the core, with one line.
         CHECK(!Logged("host: wxl.script is not published") &&
-              Logged(older ? "wxl-test-scripts: loaded: 618 functions added" : "wxl-test-scripts: loaded: 622 functions added"));
+              Logged(older ? "wxl-test-scripts: loaded: 621 functions added" : "wxl-test-scripts: loaded: 625 functions added"));
         CHECK(Count("script: this client takes no function in a table") == (older ? 1u : 0u) &&
               Count("script: this client has no script objects") == (older ? 1u : 0u));
         CHECK(Logged("wxl-script: #1 start: five functions and one type added"));
@@ -2413,6 +2416,43 @@ namespace
                 }
             }
 
+            // A call that is not the innermost one: it reads as a call without arguments, passes nothing on, what is
+            // described on it is dropped, and it answers again once the nested function has returned.
+            {
+                int runs = 0;
+                CHECK(Call("TS_Outer", { FunctionValue([&runs](const std::vector<Value>&) {
+                                            ++runs;
+                                            CHECK(Call("TS_Inner", { FunctionValue([&runs](const std::vector<Value>&) {
+                                                                        runs += 100;
+                                                                        return true;
+                                                                    }),
+                                                                    S("second") }).Printed() == "");
+                                            return true;
+                                        }),
+                                        S("text"), N(1) }).Printed() == "3.0,0.0" && runs == 1);
+            }
+            // More values than the stack takes: the kept function is not called and the answer is 0, the call that
+            // returned them raises. 300 pass.
+            {
+                static size_t seen = 0;
+                const auto counting = [] {
+                    return FunctionValue([](const std::vector<Value>& args) {
+                        seen = args.size();
+                        return true;
+                    });
+                };
+                seen = 0;
+                CHECK(Call("TS_Many", { N(300), N(0), counting() }).Printed() == "1.0" && seen == 300);
+                CHECK(Call("TS_Many", { N(300), N(1), counting() }).Printed() == "1.0" && seen == 300);
+                CHECK(Call("TS_Many", { N(300), N(2) }).results.size() == 300);
+                seen = 0;
+                CHECK(Call("TS_Many", { N(5000), N(0), counting() }).Printed() == "0.0" && seen == 0);
+                CHECK(Call("TS_Many", { N(5000), N(1), counting() }).Printed() == "0.0" && seen == 0);
+                CHECK(Call("TS_Many", { N(5000), N(2) }).Printed() ==
+                      "error Test.lua:7: TS_Many: more values returned than the script stack takes");
+                CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+            }
+
             // After a reload a kept function is empty, and nothing of the state before is dropped at the client.
             CHECK(Call("TS_Keep", { Noting() }).Printed() == "true");
             BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
@@ -2525,6 +2565,24 @@ namespace
         g_stage(3);
         g_stop();
         CHECK(g_dropsOfUnknown == 0 && g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
+    /// A client whose "lua" table has the three functions of before and not the two that came after: nothing is kept,
+    /// and the service says at start that nothing is compared or passed on.
+    void ScriptsShort()
+    {
+        g_lua.struct_size = 200;
+        StageScripts("wxl-test-scripts");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 625 functions added"));
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        g_ranFns = 0;
+        CHECK(Call("TS_Hear", { Noting() }).Printed() == "false,false,false" && Call("TS_Keep", { Noting() }).Printed() == "false");
+        CHECK(Call("TS_Tell", { S("word"), N(1) }).Printed() == "false,false,2.0" && Call("TS_Call").Printed() == "false,false");
+        CHECK(g_keptFns.empty() && g_ranFns == 0 && Count("script: this client keeps no script function") == 1);
+        CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0");
     }
 
     // ---- the settings ----
@@ -3696,6 +3754,7 @@ int main(int argc, char** argv)
     else if (mode == "settings") Settings();
     else if (mode == "script") Scripts(false);
     else if (mode == "script-older") Scripts(true);
+    else if (mode == "script-short") ScriptsShort();
     else if (mode == "entities") Entities(0);
     else if (mode == "entities-stop") Entities(1);
     else if (mode == "entities-left") Entities(2);

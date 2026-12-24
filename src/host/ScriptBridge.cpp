@@ -30,6 +30,8 @@
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Script.hpp"
 
+#include <cstddef>
+
 namespace
 {
     namespace lua     = wxl::host::client::lua;
@@ -111,11 +113,32 @@ namespace
     const char* Text(void* state, int index, size_t* size) { return lua::ToLString(state, index, size); }
     void        PushText(void* state, const char* bytes, size_t size) { lua::PushLString(state, bytes, size); }
     int         PushWidget(void* state, uint64_t widget) { return widgets::Push(state, widget) > 0 ? 1 : 0; }
-    int         CallKept(uint64_t kept, int (*push)(void*, void*), void* user) { return lua::CallKept(kept, push, user); }
-    int         Forward(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
+    /// The registry's push, inside the client's protected call. It answers less than 0, with nothing pushed, when the
+    /// stack has no room for its values: that is raised here as a script error, which has the client answer 0 without
+    /// calling the function. No object with a destructor: the error is a jump.
+    struct Passing
     {
-        return lua::Forward(kept, push, user, from, first);
+        int (*push)(void*, void*);
+        void* user;
+    };
+    int Pass(void* state, void* context)
+    {
+        const auto* p      = static_cast<const Passing*>(context);
+        const int   pushed = p->push(state, p->user);
+        if (pushed < 0) lua::Error(state, "more values than the script stack takes: the function is not called");
+        return pushed < 0 ? 0 : pushed;
     }
+    int CallKept(uint64_t kept, int (*push)(void*, void*), void* user)
+    {
+        const Passing passing{ push, user };
+        return lua::CallKept(kept, &Pass, const_cast<Passing*>(&passing));
+    }
+    int Forward(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
+    {
+        const Passing passing{ push, user };
+        return lua::Forward(kept, &Pass, const_cast<Passing*>(&passing), from, first);
+    }
+    int Room(void* state, int extra) { return lua::CheckStack(state, extra) ? 1 : 0; }
 
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
@@ -124,6 +147,7 @@ namespace
         &widgets::Parent, &widgets::Shown,  &widgets::Visible, &widgets::Rect,     &widgets::Scale,   &widgets::Alpha,
         &CallKept,        &lua::Drop,       &TakesTables,     &TypeAdd,          &objects::Create, &objects::FromScript,
         &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release, &lua::IsKept,     &Forward,
+        &Room,
     };
 }
 
@@ -136,8 +160,12 @@ namespace wxl::host
         static script::Host host = g_host;
         if (!client::g_objects) host.TakesTables = nullptr, host.TypeAdd = nullptr;
         script::Bind(&host);
-        runtime::extensions::PublishInterface(WXL_SCRIPT_API_NAME, WXL_SCRIPT_API_VERSION,
-                                              const_cast<WXL_ScriptApi*>(script::Api()));
+        // A client that keeps no script function can neither compare one nor pass arguments on: the table published
+        // then ends before FunctionIs, which is what an extension asks at its start. Its other members are the
+        // registry's, and nothing reads the size but the extensions.
+        static WXL_ScriptApi table = *script::Api();
+        table.structSize = lua::HasKept() ? sizeof(WXL_ScriptApi) : offsetof(WXL_ScriptApi, FunctionIs);
+        runtime::extensions::PublishInterface(WXL_SCRIPT_API_NAME, WXL_SCRIPT_API_VERSION, &table);
         return true;
     }
 

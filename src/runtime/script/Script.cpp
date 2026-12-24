@@ -54,6 +54,7 @@ namespace wxl::runtime::script
         bool              busy  = false;
         bool              open  = false; ///< the extension's function is running: the reads answer
         bool              ended = false; ///< its interface ended while it ran: its script state is not touched again
+        Call*             outer = nullptr; ///< the call whose function was running when this one's began
         owners::Id        before = owners::kCore; ///< whose code ran when the call was opened
         Outcome           outcome = Outcome::Returned;
         std::vector<Held> results;
@@ -97,10 +98,18 @@ namespace wxl::runtime::script
 
         bool Serving() { return g_host && iface::IsMainThread(); }
 
+        /// The call whose function runs now, innermost: the only one that answers. A call kept by its function and
+        /// used from another function that it reached (through a kept function it called) would read the stack frame
+        /// of that other function, so it reads as a call without arguments until the nested one is over.
+        Call* g_running = nullptr;
+
+        /// The slots a list of values may take beyond its count: a widget and an object are pushed through a table.
+        constexpr int kPushSlack = 4;
+
         Call* Of(WXL_ScriptCall* call)
         {
             auto* c = reinterpret_cast<Call*>(call);
-            return c && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
+            return c && c == g_running && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
         }
 
         void Hold(Held& held, const WXL_ScriptValue& value)
@@ -323,6 +332,8 @@ namespace wxl::runtime::script
         int PushArguments(void* state, void* user)
         {
             const auto* p = static_cast<const Pushing*>(user);
+            // Before the first push: the function the client runs here is sure of 20 slots only.
+            if (p->count > 0x7FFFFFF0u - kPushSlack || !g_host->Room(state, static_cast<int>(p->count) + kPushSlack)) return -1;
             for (uint32_t i = 0; i < p->count; ++i) PushHeld(state, p->values[i]);
             return static_cast<int>(p->count);
         }
@@ -629,10 +640,13 @@ namespace wxl::runtime::script
         }
         else
         {
-            c->open = true;
+            c->open   = true;
+            c->outer  = g_running;
+            g_running = c;
             // The entry may be replaced while its function runs: the record keeps the entry, the name does not move.
             const bool returned = owners::Call(owner, c->entry->name.c_str(), &Invoke, c);
             c->open             = false;
+            g_running           = c->outer;
             if (!returned)
             {
                 c->outcome = Outcome::Faulted;
@@ -644,6 +658,15 @@ namespace wxl::runtime::script
                 c->outcome = Outcome::Returned;
                 c->count   = 0;
                 why        = nullptr;
+            }
+            else if (returned && c->outcome == Outcome::Returned && c->count &&
+                     (c->count > 0x7FFFFFF0u - kPushSlack || !g_host->Room(c->head.state, static_cast<int>(c->count) + kPushSlack)))
+            {
+                // The results are pushed by the host from this very frame, after this: the room is asked here, with
+                // the extension's function returned, so the error jumps over no frame of an extension.
+                c->outcome = Outcome::Failed;
+                c->count   = 0;
+                c->message = c->entry->name + ": more values returned than the script stack takes";
             }
         }
         if (why)
@@ -673,6 +696,7 @@ namespace wxl::runtime::script
         {
             // Left by a jump: a script error the function raised by hand, over the owners' guard.
             owners::Resume(call->before);
+            if (g_running == call) g_running = call->outer;
             WLOG_WARN("script: %s raised a script error by hand and was left by a jump: only Fail raises one",
                       call->entry->name.c_str());
         }
@@ -719,6 +743,7 @@ namespace wxl::runtime::script
         g_byName.clear();
         g_entries.clear();
         g_calls.clear();
+        g_running = nullptr;
         g_pushings.clear();
         g_made.clear();
         g_ended.clear();

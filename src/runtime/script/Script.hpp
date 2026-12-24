@@ -65,8 +65,9 @@ namespace wxl::runtime::script
         float (*WidgetAlpha)(uint64_t widget);
 
         /// Calls a kept function in a protected call, with the security it was kept with: `push` runs inside the
-        /// protected call, pushes the arguments and answers how many. Nonzero when the function returned; its
-        /// script error went to the client's error handler.
+        /// protected call, pushes the arguments and answers how many, or less than 0 with nothing pushed when the stack
+        /// has no room for them: the function is then not called, and the answer is 0. Nonzero when the function
+        /// returned; its script error went to the client's error handler.
         int (*CallKept)(uint64_t kept, int (*push)(void* state, void* user), void* user);
         void (*Drop)(uint64_t kept);
 
@@ -97,6 +98,10 @@ namespace wxl::runtime::script
         /// CallKept, with the values of `from` from `first` (1 or more) to its top passed after those `push` pushed, as
         /// they are; `from` is left as it was. 0, with nothing called, when they cannot all be passed.
         int (*Forward)(uint64_t kept, int (*push)(void* state, void* user), void* user, void* from, int first);
+
+        /// Whether `extra` more values can be pushed on `state` from here, asked before the first push of a list: a
+        /// function the client calls is sure of 20 slots only. It raises nothing but Lua's memory error.
+        int (*Room)(void* state, int extra);
     };
 
     /// Names the host, null for none: the service then answers nothing. Registers what a disabled extension gives

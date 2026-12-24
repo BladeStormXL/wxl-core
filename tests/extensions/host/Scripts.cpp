@@ -7,6 +7,7 @@
 #include "wxl/wxl.hpp"
 
 #include <string>
+#include <vector>
 
 using namespace wxl;
 
@@ -58,6 +59,67 @@ namespace
         const WXL_ScriptApi*   script = detail::ScriptApi();
         const WXL_KeptFunction held   = script->Function(call, 1);
         script->FunctionCall(held, reinterpret_cast<const WXL_ScriptValue*>(uintptr_t(8)), 2);
+    }
+}
+
+namespace
+{
+    /// TS_Many(count, how, function): `count` values to the function by a plain call (0), after no argument passed on
+    /// (1), or as the results (2).
+    void __cdecl Many(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptApi* script = detail::ScriptApi();
+        const int            count = static_cast<int>(script->Number(call, 1)), how = static_cast<int>(script->Number(call, 2));
+        WXL_ScriptValue      seven{};
+        seven.type   = 3;
+        seven.number = 7;
+        const std::vector<WXL_ScriptValue> values(static_cast<size_t>(count), seven);
+        if (how == 2)
+        {
+            script->Return(call, values.data(), static_cast<uint32_t>(count));
+            return;
+        }
+        const WXL_KeptFunction held = script->Function(call, 3);
+        WXL_ScriptValue        answer{};
+        answer.type   = 3;
+        answer.number = how == 1 ? script->FunctionForward(held, values.data(), static_cast<uint32_t>(count), call, 4)
+                                 : script->FunctionCall(held, values.data(), static_cast<uint32_t>(count));
+        script->FunctionDrop(held);
+        script->Return(call, &answer, 1);
+    }
+
+    /// TS_Outer(function, ...) keeps its call and calls the function, which calls TS_Inner: there the kept call is not
+    /// the innermost one.
+    WXL_ScriptCall* outerCall = nullptr;
+    int             innerSaw  = -1;
+    void __cdecl Outer(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptApi*   script = detail::ScriptApi();
+        const WXL_KeptFunction held   = script->Function(call, 1);
+        outerCall                     = call;
+        script->FunctionCall(held, nullptr, 0);
+        outerCall = nullptr;
+        script->FunctionDrop(held);
+        WXL_ScriptValue v[2]{};
+        v[0].type = v[1].type = 3;
+        v[0].number           = script->Count(call);
+        v[1].number           = innerSaw;
+        script->Return(call, v, 2);
+    }
+    void __cdecl Inner(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptApi*   script = detail::ScriptApi();
+        const WXL_KeptFunction held   = script->Function(call, 1);
+        uint32_t               size   = 0;
+        WXL_ScriptValue        wrong{};
+        wrong.type   = 3;
+        wrong.number = 99;
+        innerSaw = script->Count(outerCall) + (script->Type(outerCall, 1) != -1 ? 10 : 0) + (script->Text(outerCall, 2, &size) ? 100 : 0) +
+                   1000 * script->FunctionIs(held, outerCall, 1) + 10000 * script->FunctionForward(held, nullptr, 0, outerCall, 1) +
+                   (script->Function(outerCall, 1) ? 100000 : 0);
+        script->Return(outerCall, &wrong, 1);
+        script->Fail(outerCall, "wrong");
+        script->FunctionDrop(held);
     }
 }
 
@@ -168,6 +230,9 @@ class Scripts : public Extension
             return call.Return();
         });
         add("TS.Ended", [](ScriptCall& call) { return call.Return(Thing::thingsEnded); });
+        if (detail::ScriptApi()->AddFunction("TS_Many", &Many) == WXL_OK) ++added;
+        if (detail::ScriptApi()->AddFunction("TS_Outer", &Outer) == WXL_OK) ++added;
+        if (detail::ScriptApi()->AddFunction("TS_Inner", &Inner) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_Raise", &Raise) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_CallBad", &CallBad) == WXL_OK) ++added;
         Log::Info("loaded: {} functions added", added);

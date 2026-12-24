@@ -454,6 +454,43 @@ namespace
         api->Fail(call, "not raised");
     }
     void __cdecl XEnded(WXL_ScriptCall*) { script::InterfaceEnded(); }
+    /// X_Many(count, how): `count` values to the function kept by a plain call (0), after no argument passed on (1),
+    /// or as the results (2).
+    void __cdecl XMany(WXL_ScriptCall* call)
+    {
+        const int                    count = static_cast<int>(api->Number(call, 1)), how = static_cast<int>(api->Number(call, 2));
+        std::vector<WXL_ScriptValue> values(static_cast<size_t>(count), Num(2));
+        if (how == 2)
+        {
+            api->Return(call, values.data(), static_cast<uint32_t>(count));
+            return;
+        }
+        const WXL_ScriptValue v = Num(how == 1 ? api->FunctionForward(g_heard, values.data(), static_cast<uint32_t>(count), call, 3)
+                                               : api->FunctionCall(g_heard, values.data(), static_cast<uint32_t>(count)));
+        api->Return(call, &v, 1);
+    }
+    /// A call kept by its function and used from another one, reached through the kept function it called.
+    WXL_ScriptCall* g_outer = nullptr;
+    std::string     g_inner;
+    void __cdecl XOuter(WXL_ScriptCall* call)
+    {
+        g_outer = call;
+        api->FunctionCall(g_heard, nullptr, 0);
+        g_outer                 = nullptr;
+        const WXL_ScriptValue v = Num(api->Count(call));
+        api->Return(call, &v, 1);
+    }
+    void __cdecl XInner(WXL_ScriptCall*)
+    {
+        uint32_t              size  = 0;
+        const WXL_ScriptValue wrong = Str("wrong");
+        g_inner = std::to_string(api->Count(g_outer)) + "/" + std::to_string(api->Type(g_outer, 1)) + "/" +
+                  (api->Text(g_outer, 1, &size) ? "text" : "none") + "/" + std::to_string(api->FunctionIs(g_second, g_outer, 1)) +
+                  std::to_string(api->FunctionForward(g_second, nullptr, 0, g_outer, 1)) + std::to_string(api->Function(g_outer, 1)) +
+                  (api->State(g_outer) ? "/state" : "/none");
+        api->Return(g_outer, &wrong, 1);
+        api->Fail(g_outer, "wrong");
+    }
     /// A plain C function of the script state: the taint each of its arguments carries, which a copy with a scope
     /// open tells (lua_pushvalue 0x0084DE50), then the taint it was entered under.
     int __cdecl Probe(void* state)
@@ -1212,6 +1249,9 @@ int main(int argc, char** argv)
             add("X_TellClean", &XTellClean);
             add("X_End", &XEnd);
             add("X_Ended", &XEnded);
+            add("X_Many", &XMany);
+            add("X_Outer", &XOuter);
+            add("X_Inner", &XInner);
         });
         const auto         gc = [](int what) { return Native<GcFn>(off::lua_gc)(g_state, what, 0); };
         Run("T = {} F = function(...) Got = select('#', ...) G1, G2, G3, G4 = ... if Got > n0 then Last = select(Got, ...) end X_Note(...) end");
@@ -1334,6 +1374,34 @@ int main(int argc, char** argv)
                 });
             });
             CHECK(Run("Got = nil local passed, same = Y_Tell(F) return passed, same, Got, X_Same(F)") == "false,false,nil,true,false,false,true");
+        }
+
+        // A call that is not the innermost one reads as a call without arguments, passes nothing on, and what is
+        // described on it is dropped; it answers again once the nested function has returned.
+        Run("X_HearSecond(function(...) Got = select('#', ...) G1 = ... end) X_Hear(function() X_Inner('inner', 'more') end)");
+        g_inner.clear();
+        CHECK(Run("Got, G1 = nil, nil local a, b = X_Outer(F, n1, n2) return a, b, Got, G1") == "3,nil,nil,nil" && g_inner == "0/-1/none/000/none");
+
+        // More values than a function the client calls is sure of (20 slots), right after full collections, which give
+        // back the stack a wider call grew: the room is asked before the first push. 300 values pass; 5000 do not, and
+        // then the function is not called, or the call that returned them raises.
+        {
+            Run("X_Hear(function(...) Got = select('#', ...) Last = select(Got, ...) end)");
+            const auto wide = [&gc](const std::string& code) {
+                Global("rounds", 1900);
+                Run("local t = {} for i = n1, rounds do t[i] = i end X_Nothing(unpack(t))");
+                for (int i = 0; i < 12; ++i) gc(2);
+                return Run(code);
+            };
+            Global("some", 300);
+            Global("most", 5000);
+            CHECK(wide("Got, Last = nil, nil return X_Many(some, n0), Got, Last") == "1,300,2");
+            CHECK(wide("Got, Last = nil, nil return X_Many(some, n1), Got, Last") == "1,300,2");
+            CHECK(wide("return select('#', X_Many(some, n2))") == "300");
+            const int handled = g_handled;
+            CHECK(wide("Got = nil return X_Many(most, n0), Got") == "0,nil" && wide("Got = nil return X_Many(most, n1), Got") == "0,nil");
+            CHECK(wide("return pcall(X_Many, most, n2)") == "false,script: X_Many: more values returned than the script stack takes");
+            CHECK(g_handled == handled && g_alive == 0 && gs::ArgCount(g_state) == 0 && owners::Running(g_owner));
         }
 
         // Lua memory: 100000 calls passed on with three arguments take none.

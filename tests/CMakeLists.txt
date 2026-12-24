@@ -151,7 +151,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
                      entities-client-fault refused missing older settings storage storage-end storage-older
-                     storage-none storage-idle script script-older progress progress-none unload-fault client-fault given)
+                     storage-none storage-idle script script-older script-short progress progress-none unload-fault client-fault given)
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"
                              "${CMAKE_CURRENT_BINARY_DIR}/built/current" "${CMAKE_CURRENT_BINARY_DIR}/scratch-client-${mode}"
