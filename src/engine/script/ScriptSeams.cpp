@@ -215,8 +215,8 @@ namespace
     uint32_t                             g_lastKept = 0;
     uint32_t                             g_state    = 1; ///< one more each time the script state closes
 
-    /// The script state closes: nothing kept from it is called or let go again, and no handle answers.
-    void __cdecl CloseDetour()
+    /// Nothing kept from the script state is called or let go again, and no handle answers.
+    void ForgetState()
     {
         script::InterfaceEnded();
         g_kept.clear();
@@ -228,7 +228,15 @@ namespace
                 g_freeSlots.push_back(slot);
             }
         g_slotOf.clear();
+    }
+
+    /// The script state closes. lua_close runs the finalizers of the scripts, and one may still have a function kept:
+    /// its reference would name another value of the next state. So everything is forgotten again after it.
+    void __cdecl CloseDetour()
+    {
+        ForgetState();
         g_origClose();
+        ForgetState();
     }
 
     KeptFn* KeptOf(uint64_t kept)

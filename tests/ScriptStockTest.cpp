@@ -641,7 +641,21 @@ int main(int argc, char** argv)
 
     // ---- a reload: the functions are there again, the handles and the kept functions answer nothing --------------
     const WXL_KeptFunction before = g_kept;
+    // An object of a script whose finalizer keeps a function while the state closes.
+    Native<void*(__cdecl*)(void*, size_t)>(off::lua_newuserdata)(g_state, 4);
+    Native<off::lua_createtableFn>(off::lua_createtable)(g_state, 0, 0);
+    gs::PushString(g_state, "__gc");
+    {
+        const char code[] = "X_Keep(function() X_Note() end)";
+        CHECK(Native<int(__cdecl*)(void*, const char*, size_t, const char*)>(off::luaL_loadbuffer)(g_state, code, sizeof code - 1, "=gc") == 0);
+    }
+    gs::RawSet(g_state, -3);
+    Native<int(__cdecl*)(void*, int)>(off::lua_setmetatable)(g_state, -2);
+    CHECK(gs::Ref(g_state, gs::kRegistryIndex) > 0);
     Reload();
+    const WXL_KeptFunction whileClosing = g_kept;
+    CHECK(whileClosing != 0 && whileClosing != before && api->FunctionAlive(whileClosing) == 0 &&
+          api->FunctionCall(whileClosing, nullptr, 0) == 0);
     CHECK(g_closes == 1 && Run("return X_Many0(n4), X_Both()") == "8,lua");
     CHECK(api->WidgetAlive(textureHandle) == 0 && api->FunctionAlive(before) == 0 && api->FunctionCall(before, nullptr, 0) == 0);
     api->FunctionDrop(before);
