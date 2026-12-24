@@ -16,6 +16,11 @@
 // due are then run at once (lua_gc 0x0084ED50, LUA_GCSTEP with 0: it steps until the threshold is above the bytes in
 // use, 1024 bytes above or a new cycle's pause, luaC_step) and the function is written again with no taint: no step
 // is due in that push. No step is asked for when no finalizer ran: the collector works at the moments it did.
+//
+// A function with a value of its own (AddClosure) is written the same way, by hand: the name, the value as a light
+// userdata, the function made over it (lua_pushcclosure with one upvalue) and the raw write into the globals table
+// (LUA_GLOBALSINDEX, -10002). One C function then serves any number of names, and the client's check of script
+// functions knows one address. A name belongs to the list it was given to last: the other one forgets it.
 
 #include "engine/script/LuaRegistry.hpp"
 
@@ -30,23 +35,28 @@
 #include "wxl/offsets/free/lua.hpp"
 
 #include <cstring>
+#include <deque>
+#include <vector>
 
 namespace
 {
     namespace gs = wxl::game::script;
     namespace off = wxl::offsets;
 
-    constexpr int kMaxFunctions = 256;
     constexpr int kMaxChunks    = 16;
-    constexpr int kMaxCallbacks = 8;
+    constexpr int kMaxCallbacks = 16;
 
     struct Entry
     {
         char            name[64];
         WXL_LuaFunction fn;
+        void*           value;   ///< the upvalue of a function added with AddClosure
+        bool            closure; ///< added with AddClosure: its function is one of the callbacks
     };
-    Entry g_entries[kMaxFunctions];
-    int   g_count = 0;
+    /// No limit of number. An entry never moves.
+    std::deque<Entry> g_entries;
+    /// The functions of wxl.lua, for the client's check of script functions.
+    std::vector<uintptr_t> g_functions;
 
     /// Script run after each interface load, once its frames exist.
     struct Chunk
@@ -66,6 +76,7 @@ namespace
     bool                           g_hooked       = false;
 
     using GcFn = int(__cdecl*)(void* state, int what, int data);
+    using PushLightFn = void(__cdecl*)(void* state, void* pointer);
     constexpr int kGcStep     = 5; // LUA_GCSTEP
     constexpr int kWriteTries = 3;
 
@@ -75,7 +86,15 @@ namespace
         for (int attempt = 1;; ++attempt)
         {
             const wxl::script::taint::Own own;
-            gs::Register(entry.name, reinterpret_cast<gs::Function>(entry.fn));
+            if (!entry.closure) gs::Register(entry.name, reinterpret_cast<gs::Function>(entry.fn));
+            else
+            {
+                void* const state = gs::Context();
+                gs::PushString(state, entry.name);
+                wxl::game::Native<PushLightFn>(off::lua_pushlightuserdata)(state, entry.value);
+                wxl::game::Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(state, reinterpret_cast<void*>(entry.fn), 1);
+                gs::RawSet(state, gs::kGlobalsIndex);
+            }
             if (!wxl::script::taint::Now().tainted) return;
             if (attempt == kWriteTries)
             {
@@ -88,8 +107,8 @@ namespace
 
     bool Registered(uintptr_t fn)
     {
-        for (int i = 0; i < g_count; ++i)
-            if (reinterpret_cast<uintptr_t>(g_entries[i].fn) == fn) return true;
+        for (const uintptr_t known : g_functions)
+            if (known == fn) return true;
         for (int i = 0; i < g_callbackCount; ++i)
             if (g_callbacks[i] == fn) return true;
         return false;
@@ -121,11 +140,11 @@ namespace
         namespace iface      = wxl::runtime::iface;
         const uint32_t where = InterfaceOf(tocPath, addOnName);
         wxl::script::profiles::LoadStartupOnce();
-        if (g_count && gs::Context())
+        if (!g_entries.empty() && gs::Context())
         {
-            for (int i = 0; i < g_count; ++i) Write(g_entries[i]);
-            WLOG_INFO_ONCE("lua: %d extension function(s) registered ahead of the interface load (%s)", g_count,
-                           tocPath ? tocPath : "?");
+            for (const Entry& entry : g_entries) Write(entry);
+            WLOG_INFO_ONCE("lua: %d extension function(s) registered ahead of the interface load (%s)",
+                           static_cast<int>(g_entries.size()), tocPath ? tocPath : "?");
         }
         // What the extensions run before the load: the functions above are there for it.
         iface::Load(where, WXL_INTERFACE_BEFORE_LOAD, tocPath, addOnName);
@@ -157,22 +176,43 @@ namespace wxl::script
         return g_hooked;
     }
 
+    namespace
+    {
+        /// The entry of `name`, made when the name is new; null for a name that does not fit.
+        Entry* EntryOf(const char* name)
+        {
+            if (!g_hooked || !name || !*name || std::strlen(name) >= sizeof Entry{}.name) return nullptr;
+            for (Entry& held : g_entries)
+                if (std::strcmp(held.name, name) == 0) return &held;
+            Entry& made = g_entries.emplace_back();
+            std::strcpy(made.name, name);
+            return &made;
+        }
+    }
+
     bool AddFunction(const char* name, WXL_LuaFunction fn)
     {
-        if (!g_hooked || !name || !*name || !fn || std::strlen(name) >= sizeof g_entries[0].name) return false;
-        Entry* e = nullptr;
-        for (int i = 0; i < g_count && !e; ++i)
-            if (std::strcmp(g_entries[i].name, name) == 0) e = &g_entries[i];
-        if (!e)
-        {
-            if (g_count == kMaxFunctions) return false;
-            e = &g_entries[g_count++];
-            std::strcpy(e->name, name);
-        }
-        e->fn = fn;
+        Entry* e = fn ? EntryOf(name) : nullptr;
+        if (!e) return false;
+        e->fn      = fn;
+        e->value   = nullptr;
+        e->closure = false;
+        if (!Registered(reinterpret_cast<uintptr_t>(fn))) g_functions.push_back(reinterpret_cast<uintptr_t>(fn));
         // A live context gets it now; every later load gets it again.
         if (gs::Context()) Write(*e);
         WLOG_INFO("lua: %s registered", e->name);
+        return true;
+    }
+
+    bool AddClosure(const char* name, WXL_LuaFunction fn, void* value)
+    {
+        if (!fn || !AllowCallback(fn)) return false;
+        Entry* e = EntryOf(name);
+        if (!e) return false;
+        e->fn      = fn;
+        e->value   = value;
+        e->closure = true;
+        if (gs::Context()) Write(*e);
         return true;
     }
 

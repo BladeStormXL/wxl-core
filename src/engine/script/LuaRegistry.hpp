@@ -11,8 +11,13 @@ namespace wxl::script
     bool InstallSeams();
 
     /// Adds a global script function to the live context and every later one. The name (63 characters
-    /// at most) is copied; false for a null argument, a long name or a full registry.
+    /// at most) is copied; false for a null argument or a long name. A name added before, with either call, is
+    /// replaced.
     bool AddFunction(const char* name, WXL_LuaFunction fn);
+
+    /// The same for a function that reads `value` as its first upvalue, a light userdata: one function for any
+    /// number of names. False as well when the function cannot be named to the client's check.
+    bool AddClosure(const char* name, WXL_LuaFunction fn, void* value);
 
     /// Lets a script callback of the core's own pass the client's check of script functions, which refuses any
     /// outside its image; it gets no global name. False when the seams are not hooked or the list is full.

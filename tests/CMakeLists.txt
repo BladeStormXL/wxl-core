@@ -328,6 +328,20 @@ if(WXL_SDK_DIR AND WXL_LUAJIT AND EXISTS "${WXL_SDK_DIR}/tools/offsets/gen.lua" 
                      --core "${PROJECT_SOURCE_DIR}" --check)
 endif()
 
+# --- wxl.script over the client's own Lua: the stock Wow.exe laid in the test, a script state made by its lua_newstate,
+# the registry and the script seams linked in. Skipped without a Wow.exe (WXL_WOW_EXE).
+wxl_add_stock_test(script-stock
+    SOURCES ScriptStockTest.cpp
+            "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
+            "${PROJECT_SOURCE_DIR}/src/engine/script/ScriptSeams.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
+    LINK wxl_common WarcraftXL::game)
+target_include_directories(script-stock PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
+target_compile_definitions(script-stock PRIVATE ${WXL_DEFS})
+set_tests_properties(script-stock PROPERTIES TIMEOUT 120)
+
 # --- the seams: lifetimes, damage, death, names, chat, the script registry's taint and the interface service over
 # fake hook points and object manager ---
 add_executable(wxl-seams-test

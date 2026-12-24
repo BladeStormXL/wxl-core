@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The wxl.lua, wxl.interface and wxl.lua-values services; a Boot feature, since the glue screen's interface loads long
+// The wxl.lua, wxl.interface, wxl.lua-values and wxl.script services; a Boot feature, since the glue screen's interface loads long
 // before the Normal phase.
 
 #include "engine/hook/Registry.hpp"
@@ -7,9 +7,11 @@
 #include "engine/script/LuaRegistry.hpp"
 #include "engine/script/LuaSettings.hpp"
 #include "engine/script/LuaValuesSeams.hpp"
+#include "engine/script/ScriptSeams.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/LuaValues.hpp"
+#include "runtime/script/Script.hpp"
 
 #include "common/Log.hpp"
 #include "wxl/abi/Lua.h"
@@ -98,6 +100,12 @@ namespace
                                                        const_cast<WXL_LuaValuesApi*>(wxl::runtime::luavalues::Api()));
         else
             WLOG_WARN("lua: %s is not published", WXL_LUA_VALUES_API_NAME);
+        // The script service adds its functions through the same registry, and hooks the script objects' life.
+        if (wxl::script::InstallScriptSeams())
+            wxl::runtime::extensions::PublishInterface(WXL_SCRIPT_API_NAME, WXL_SCRIPT_API_VERSION,
+                                                       const_cast<WXL_ScriptApi*>(wxl::runtime::script::Api()));
+        else
+            WLOG_WARN("lua: %s is not published", WXL_SCRIPT_API_NAME);
         return true;
     }
 }
