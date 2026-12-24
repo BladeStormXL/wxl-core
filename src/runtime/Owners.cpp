@@ -187,6 +187,8 @@ namespace wxl::runtime::owners
 
     Id Current() { return g_current; }
 
+    void Resume(Id owner) { g_current = owner; }
+
 #if !defined(WXL_ARCH_X86)
     void SetHostFault(bool (*fn)()) { g_hostFault.store(fn, std::memory_order_release); }
 #endif

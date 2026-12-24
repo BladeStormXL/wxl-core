@@ -47,7 +47,7 @@ namespace
     int Trampoline(void* state, void* context)
     {
         auto* c = static_cast<Calling*>(context);
-        c->call = script::Begin(c->entry, state);
+        script::Run(c->call);
         if (script::OutcomeOf(c->call) != script::Outcome::Returned) lua::Error(state, script::Message(c->call));
         return script::Results(c->call, state);
     }
@@ -57,9 +57,11 @@ namespace
     {
         // Once the client's tables are let go nothing can be read, pushed or raised: no result.
         if (!wxl::host::client::g_lua) return 0;
-        Calling c{ state, user, lua::Top(state), 0, nullptr };
+        // The record is taken here, outside the protected call: a function that raises a script error by hand jumps
+        // over the registry, and End still finds the record and puts the current owner back.
+        Calling c{ state, user, lua::Top(state), 0, script::Open(user, state) };
         c.answer = lua::Protect(state, c.args, &Trampoline, &c);
-        if (c.call) script::End(c.call);
+        script::End(c.call);
         return c.answer;
     }
 

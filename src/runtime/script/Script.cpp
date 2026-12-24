@@ -39,6 +39,7 @@ namespace wxl::runtime::script
         const Entry*      entry = nullptr;
         bool              busy  = false;
         bool              open  = false; ///< the extension's function is running: the reads answer
+        owners::Id        before = owners::kCore; ///< whose code ran when the call was opened
         Outcome           outcome = Outcome::Returned;
         std::vector<Held> results;
         uint32_t          count = 0; ///< how many of `results` are this call's
@@ -72,6 +73,30 @@ namespace wxl::runtime::script
         {
             auto* c = reinterpret_cast<Call*>(call);
             return c && c->busy && c->open && Serving() ? c : nullptr;
+        }
+
+        void Hold(Held& held, const WXL_ScriptValue& value)
+        {
+            const bool text = value.type == 4 && value.bytes;
+            held.type       = value.type;
+            held.boolean    = value.boolean;
+            held.number     = value.number;
+            held.widget     = value.widget;
+            held.text.assign(text ? value.bytes : "", text ? value.size : 0);
+        }
+
+        void PushHeld(void* state, const Held& held)
+        {
+            switch (held.type)
+            {
+                case 1: g_host->PushBoolean(state, held.boolean != 0); break;
+                case 3: g_host->PushNumber(state, held.number); break;
+                case 4: g_host->PushText(state, held.text.data(), held.text.size()); break;
+                case WXL_SCRIPT_WIDGET:
+                    if (!held.widget || !g_host->PushWidget(state, held.widget)) g_host->PushNil(state);
+                    break;
+                default: g_host->PushNil(state); break;
+            }
         }
 
         // ---- the table: a call ------------------------------------------------------------------------------------
@@ -167,16 +192,7 @@ namespace wxl::runtime::script
             if (!c) return;
             if (!values) count = 0;
             if (c->results.size() < count) c->results.resize(count);
-            for (uint32_t i = 0; i < count; ++i)
-            {
-                Held& held   = c->results[i];
-                held.type    = values[i].type;
-                held.boolean = values[i].boolean;
-                held.number  = values[i].number;
-                held.widget  = values[i].widget;
-                held.text.assign(values[i].type == 4 && values[i].bytes ? values[i].bytes : "",
-                                 values[i].type == 4 && values[i].bytes ? values[i].size : 0);
-            }
+            for (uint32_t i = 0; i < count; ++i) Hold(c->results[i], values[i]);
             c->count   = count;
             c->outcome = Outcome::Returned;
         }
@@ -229,12 +245,16 @@ namespace wxl::runtime::script
 
         // ---- the table: kept functions ----------------------------------------------------------------------------
 
-        /// The caller's own, still callable.
+        /// A kept function the caller may use: its own, or any when no extension is the current owner. An extension
+        /// reached outside the owners' guard (a window procedure, a hook of its own) runs with the core as the current
+        /// owner, and the numbers are not guessed: only another extension is refused.
         Kept* FindKept(WXL_KeptFunction function)
         {
             if (!Serving() || !function) return nullptr;
             const auto found = g_kept.find(function);
-            if (found == g_kept.end() || found->second.owner != owners::Current()) return nullptr;
+            if (found == g_kept.end()) return nullptr;
+            const owners::Id current = owners::Current();
+            if (current != owners::kCore && found->second.owner != current) return nullptr;
             return &found->second;
         }
 
@@ -244,30 +264,22 @@ namespace wxl::runtime::script
             return kept && kept->host && !kept->dropped ? 1 : 0;
         }
 
+        /// The arguments of one call of a kept function, in the core's own memory. Reused: a call made from inside
+        /// another has its own.
         struct Pushing
         {
-            const WXL_ScriptValue* values;
-            uint32_t               count;
+            bool              busy = false;
+            std::vector<Held> values;
+            uint32_t          count = 0;
         };
+        std::deque<Pushing> g_pushings;
 
-        /// Inside the host's protected call: a push may raise, and nothing with a destructor is here.
+        /// Inside the host's protected call: a push may raise, nothing with a destructor is here, and nothing of the
+        /// extension's memory is read.
         int PushArguments(void* state, void* user)
         {
             const auto* p = static_cast<const Pushing*>(user);
-            for (uint32_t i = 0; i < p->count; ++i)
-            {
-                const WXL_ScriptValue& v = p->values[i];
-                switch (v.type)
-                {
-                    case 1: g_host->PushBoolean(state, v.boolean != 0); break;
-                    case 3: g_host->PushNumber(state, v.number); break;
-                    case 4: g_host->PushText(state, v.bytes ? v.bytes : "", v.bytes ? v.size : 0); break;
-                    case WXL_SCRIPT_WIDGET:
-                        if (!v.widget || !g_host->PushWidget(state, v.widget)) g_host->PushNil(state);
-                        break;
-                    default: g_host->PushNil(state); break;
-                }
-            }
+            for (uint32_t i = 0; i < p->count; ++i) PushHeld(state, p->values[i]);
             return static_cast<int>(p->count);
         }
 
@@ -276,11 +288,24 @@ namespace wxl::runtime::script
             Kept* kept = FindKept(function);
             if (!kept || !kept->host || kept->dropped || !owners::Running(kept->owner)) return 0;
             const uint64_t host = kept->host;
-            ++kept->running;
-            const Pushing pushing{ values, values ? count : 0 };
-            // Anything may run in it: a reload, the drop of this function, another keep. No pointer into the table
-            // is held over it.
-            const int returned = g_host->CallKept(host, &PushArguments, const_cast<Pushing*>(&pushing));
+            // The extension's memory is read here, before the client is entered: a bad pointer faults in the
+            // extension's own call, under its guard, and no frame of the client is on the stack. The record then stays
+            // taken, which is all that fault leaves behind.
+            Pushing* pushing = nullptr;
+            for (Pushing& p : g_pushings)
+                if (!p.busy) pushing = &p;
+            if (!pushing) pushing = &g_pushings.emplace_back();
+            pushing->busy  = true;
+            pushing->count = 0;
+            if (!values) count = 0;
+            if (pushing->values.size() < count) pushing->values.resize(count);
+            for (uint32_t i = 0; i < count; ++i) Hold(pushing->values[i], values[i]);
+            pushing->count = count;
+            // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
+            // table of kept functions is held over it; the records of arguments never move.
+            ++g_kept[function].running;
+            const int returned = g_host->CallKept(host, &PushArguments, pushing);
+            pushing->busy      = false;
             const auto found   = g_kept.find(function);
             if (found != g_kept.end() && --found->second.running == 0 && found->second.dropped)
             {
@@ -364,14 +389,21 @@ namespace wxl::runtime::script
 
     const WXL_ScriptApi* Api() { return &g_api; }
 
-    Call* Begin(void* entry, void* state)
+    Call* Open(void* entry, void* state)
     {
         Call* c       = Acquire();
         c->busy       = true;
+        c->open       = false;
         c->entry      = static_cast<const Entry*>(entry);
         c->head.state = state;
         c->count      = 0;
         c->outcome    = Outcome::Returned;
+        c->before     = owners::Current();
+        return c;
+    }
+
+    void Run(Call* c)
+    {
         const owners::Id owner = c->entry->owner;
         const char*      why   = nullptr;
         if (!g_host || !owners::Running(owner))
@@ -398,7 +430,6 @@ namespace wxl::runtime::script
             c->message += ": ";
             c->message += why;
         }
-        return c;
     }
 
     Outcome     OutcomeOf(const Call* call) { return call->outcome; }
@@ -406,25 +437,19 @@ namespace wxl::runtime::script
 
     int Results(Call* call, void* state)
     {
-        for (uint32_t i = 0; i < call->count; ++i)
-        {
-            const Held& held = call->results[i];
-            switch (held.type)
-            {
-                case 1: g_host->PushBoolean(state, held.boolean != 0); break;
-                case 3: g_host->PushNumber(state, held.number); break;
-                case 4: g_host->PushText(state, held.text.data(), held.text.size()); break;
-                case WXL_SCRIPT_WIDGET:
-                    if (!held.widget || !g_host->PushWidget(state, held.widget)) g_host->PushNil(state);
-                    break;
-                default: g_host->PushNil(state); break;
-            }
-        }
+        for (uint32_t i = 0; i < call->count; ++i) PushHeld(state, call->results[i]);
         return static_cast<int>(call->count);
     }
 
     void End(Call* call)
     {
+        if (call->open)
+        {
+            // Left by a jump: a script error the function raised by hand, over the owners' guard.
+            owners::Resume(call->before);
+            WLOG_WARN("script: %s raised a script error by hand and was left by a jump: only Fail raises one",
+                      call->entry->name.c_str());
+        }
         call->busy = false;
         call->open = false;
     }
@@ -443,5 +468,6 @@ namespace wxl::runtime::script
         g_byName.clear();
         g_entries.clear();
         g_calls.clear();
+        g_pushings.clear();
     }
 }

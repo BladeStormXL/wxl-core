@@ -1912,7 +1912,7 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 611 functions added"));
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 615 functions added"));
         CHECK(Logged("wxl-script: #1 start: four functions added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
 
@@ -1997,6 +1997,15 @@ namespace
             CHECK(g_taint && std::string(g_taint) == "Other" && g_ranAs && std::string(g_ranAs) == "Addon");
             g_taint = nullptr;
             CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+            // Called from outside any call of the core (a window procedure, a hook of the extension's own): the core
+            // is the current owner there, and the function is called all the same.
+            {
+                const auto outside =
+                    reinterpret_cast<int (*)(void)>(GetProcAddress(GetModuleHandleA("wxl-test-scripts.dll"), "Test_CallKept"));
+                const int before = g_ranFns;
+                CHECK(Call("TS_Keep", { Noting() }).Printed() == "true");
+                CHECK(outside && outside() == 1 && g_ranFns == before + 1 && g_ranWith == "'outside'");
+            }
             // Kept, dropped, called.
             const int ran = g_ranFns;
             CHECK(Call("TS_Drop").Printed() == "" && g_keptFns.empty());
@@ -2035,8 +2044,40 @@ namespace
                   Logged("wxl-script: #8 watch: the widget is gone, its handle answers nothing") && !Logged("WRONG"));
         }
 
-        // A fault disables its extension alone: the script gets an error, the others answer.
-        CHECK(Call("TS_Fault").Printed() == "error Test.lua:7: TS_Fault: its extension faulted and is disabled");
+        // One name given to wxl.script, then to wxl.lua, then to wxl.script again: the last one answers, in the context
+        // in place and in the next one.
+        CHECK(Call("TS_Take", { S("TS_Both") }).Printed() == "true" && Call("TS_Both").Printed() == "'script'");
+        CHECK(Call("TS_TakeLua", { S("TS_Both") }).Printed() == "true" && Call("TS_Both").Printed() == "'lua'");
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        CHECK(Call("TS_Both").Printed() == "'lua'");
+        CHECK(Call("TS_Take", { S("TS_Both") }).Printed() == "true" && Call("TS_Both").Printed() == "'script'");
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        CHECK(Call("TS_Both").Printed() == "'script'");
+
+        // A script error raised by hand inside an added function: the script gets it, and the core finds the current
+        // owner and the call's record as before, a thousand times over.
+        {
+            int wrong = 0;
+            for (int i = 0; i < 1000; ++i)
+                if (Call("TS_Raise").Printed() != "error Test.lua:7: raised by hand" || SelfOf("wxl-test-scripts.dll") != 0 ||
+                    !g.stack.empty() || g_jump)
+                    ++wrong;
+            CHECK(wrong == 0);
+            CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0" && Call("TS_Alive").Printed() == "0.0");
+        }
+
+        // A fault disables its extension alone: the script gets an error, the others answer. With kept functions, the
+        // fault is a list of arguments that cannot be read: it is raised before the client is entered, the function is
+        // not called, and no frame of the client is unwound.
+        if (!older)
+        {
+            const int before = g_ranFns;
+            CHECK(Call("TS_CallBad", { Noting() }).Printed() == "error Test.lua:7: TS_CallBad: its extension faulted and is disabled");
+            CHECK(g_ranFns == before && Logged("'wxl-test-scripts' is disabled: an access violation reading 0x00000008"));
+            CHECK(Call("TS_Fault").Printed() == "error Test.lua:7: TS_Fault: its extension is disabled");
+        }
+        else
+            CHECK(Call("TS_Fault").Printed() == "error Test.lua:7: TS_Fault: its extension faulted and is disabled");
         CHECK(Call("TS_Many0", { N(1) }).Printed() == "error Test.lua:7: TS_Many0: its extension is disabled");
         CHECK(Call("TA_Add", { N(2), N(3) }).Printed() == "5.0" && Call("WxlScript_Sum", { N(2) }).Printed() == "2.0");
         CHECK(g.stack.empty() && g.base == 0 && !g_jump && g_taint == nullptr && g_wrongUses == 0);

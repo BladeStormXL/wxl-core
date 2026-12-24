@@ -82,15 +82,20 @@ namespace wxl::runtime::script
     /// One call of an added function.
     struct Call;
 
-    /// Runs the function of `entry` (what Register was given) on `state`, as its extension's code under the owners'
-    /// guard. It never raises a script error. The record is the caller's until End.
-    Call* Begin(void* entry, void* state);
+    /// Takes the record of a call of `entry` (what Register was given) on `state`. Before the host's protected call:
+    /// the record is the caller's until End, whatever leaves that protected call.
+    Call* Open(void* entry, void* state);
+    /// Runs the function, as its extension's code under the owners' guard. It raises no script error of its own. A
+    /// function that raises one by hand (with the script state it was given) leaves it by a jump, over the guard: End
+    /// then puts things back.
+    void Run(Call* call);
     Outcome OutcomeOf(const Call* call);
     /// The text of the script error: what Fail was given, or the function's name and why it was not run to its end.
     const char* Message(const Call* call);
     /// Pushes the results on `state` with the host's pushes, which may raise; answers how many.
     int Results(Call* call, void* state);
-    /// Gives the record back. Before the host raises on a path that never comes back to it.
+    /// Gives the record back, once the protected call has returned and before the host raises on a path that never
+    /// comes back to it. For a function that was left by a jump, the current owner is put back as Open found it.
     void End(Call* call);
 
     /// The interface in place ends: no function kept from it can be called again, and none is dropped at the host.

@@ -35,6 +35,10 @@ namespace wxl::runtime::owners
     /// Whose code is innermost on this thread's stack; kCore outside any extension.
     Id Current();
 
+    /// Says whose code is innermost again, for a host whose client left a Call by a jump (a script error raised from
+    /// inside the owner's code, over the guard): `owner` is what Current answered before that Call.
+    void Resume(Id owner);
+
     /// Runs fn(context) as `owner`'s code, under a guard that catches any fault or exception leaving
     /// it: the owner is then disabled and false returned, and the caller goes on as if the call had
     /// returned. The core's own code runs unguarded. `what` names the call for the log ("WXL_Load").

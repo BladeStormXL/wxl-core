@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test extension without a hook or a client address: script functions through Interface::AddFunction, a widget kept
-// as a handle and a script function kept and called, from a script function and from a frame.
+// as a handle and a script function kept and called, from a script function, from a frame and from a call the core
+// does not make (Test_CallKept). TS_Raise raises a script error by hand, which the header forbids; TS_CallBad hands
+// FunctionCall a pointer that cannot be read; TS_Take and TS_TakeLua give one name to wxl.script and to wxl.lua.
 
 #include "wxl/wxl.hpp"
 
@@ -21,7 +23,36 @@ namespace
         Counted() { ++alive; }
         ~Counted() { --alive; }
     };
+
+    const WXL_LuaApi* LuaTable()
+    {
+        return static_cast<const WXL_LuaApi*>(Api()->GetInterface(WXL_LUA_API_NAME, WXL_LUA_API_VERSION));
+    }
+
+    int __cdecl FromLua(void* state)
+    {
+        LuaTable()->PushString(state, "lua");
+        return 1;
+    }
+
+    /// No object with a destructor: the script error is a jump out of it.
+    void __cdecl Raise(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptApi* script = detail::ScriptApi();
+        LuaTable()->Error(script->State(call), "raised by hand");
+    }
+
+    void __cdecl CallBad(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptApi*   script = detail::ScriptApi();
+        const WXL_KeptFunction held   = script->Function(call, 1);
+        script->FunctionCall(held, reinterpret_cast<const WXL_ScriptValue*>(uintptr_t(8)), 2);
+    }
 }
+
+/// For the test: the kept function called from outside any call of the core, and the owner the core then sees.
+extern "C" WXL_EXPORT int Test_CallKept(void) { return kept.Call("outside") ? 1 : 0; }
+extern "C" WXL_EXPORT uint32_t Test_Self(void) { return Api() ? Api()->Self() : 0xFFFFFFFF; }
 
 class Scripts : public Extension
 {
@@ -86,6 +117,16 @@ class Scripts : public Extension
             atFrame = true;
             return call.Return();
         });
+        add("TS_Take", [](ScriptCall& call) {
+            const std::string name(call.Text(1));
+            return call.Return(bool(ui->AddFunction(name.c_str(), [](ScriptCall& inner) { return inner.Return("script"); })));
+        });
+        add("TS_TakeLua", [](ScriptCall& call) {
+            const std::string name(call.Text(1));
+            return call.Return(LuaTable()->RegisterFunction(name.c_str(), &FromLua) != 0);
+        });
+        if (detail::ScriptApi()->AddFunction("TS_Raise", &Raise) == WXL_OK) ++added;
+        if (detail::ScriptApi()->AddFunction("TS_CallBad", &CallBad) == WXL_OK) ++added;
         Log::Info("loaded: {} functions added", added);
     }
 
