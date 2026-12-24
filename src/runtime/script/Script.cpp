@@ -645,7 +645,6 @@ namespace wxl::runtime::script
         for (auto& [id, kept] : g_kept) kept.host = 0;
     }
 
-
     void ObjectEnded(uint64_t object) { g_ended.push_back(object); }
 
     void Frame()

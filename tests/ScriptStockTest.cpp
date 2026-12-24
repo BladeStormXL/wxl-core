@@ -927,10 +927,9 @@ int main(int argc, char** argv)
         Run("M = X_New()");
         std::printf("cost, ns: a method call %.0f; an object made, let go and collected %.0f\n", Nanoseconds("M:Value()", rounds),
                     Nanoseconds("X_New() X_Let()", rounds));
-        script::Frame();
-        // A loop that makes objects faster than the collector ends them can fill what the script state lets a table
-        // hold ("block too big" was seen here near 262144 entries): ObjectNew then answers 0, no script error is
-        // raised over the extension, and once the collector has run objects are made again.
+        // The collector kept up with that loop, without a full collection: a million objects were made.
+        const int kilobytes = Native<GcFn>(off::lua_gc)(g_state, 3, 0); // LUA_GCCOUNT
+        CHECK(kilobytes < 4096);
         collect();
         script::Frame();
         CHECK(g_endsInScript == 0 && script::Objects() <= 2 && Run("local o = X_New() X_Let() return type(o)") == "userdata");

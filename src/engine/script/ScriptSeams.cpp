@@ -43,7 +43,7 @@
 // carries its closure's taint besides, which luaV_execute (0x00857CA0) sets while a scope is open. The three taint
 // globals are put back exactly as found. Kept functions and handles end before the state closes.
 //
-// An object. A userdata of one byte whose metatable the core made for its type: __index is the table of the methods,
+// An object. A small userdata whose metatable the core made for its type: __index is the table of the methods,
 // each the function Dispatch over its entry, __metatable is false, __gc is Collected. Taint is kept in values, not in
 // the blocks: a value pushed takes lua_tainted (lua_newuserdata 0x0084F0F0, lua_rawgeti 0x0084E670), a value stored
 // keeps the taint it was pushed with (lua_rawseti 0x0084EA00), and lua_setmetatable (0x0084EA90) reads and writes
@@ -240,6 +240,11 @@ namespace
     constexpr int kGcStep       = 5; // LUA_GCSTEP
     constexpr int kTypeUserData = 7; // LUA_TUSERDATA
     constexpr int kMakeTries    = 3;
+    /// The bytes of an object's userdata. Nothing is kept in them: they are what the collector paces itself by. It works
+    /// a fixed amount for each 1024 bytes allocated (luaC_step 0x0085B950), and an object costs it a finalizer: with
+    /// one byte each, a script that makes objects in a loop makes them faster than they are collected, until the table
+    /// of the objects is refused (luaM_toobig 0x0085D6D0). From 32 bytes on the collector keeps up.
+    constexpr size_t kObjectBytes = 64;
 
     int __cdecl Trampoline(void* state);
     int __cdecl KeptTrampoline(void* state);
@@ -419,7 +424,7 @@ namespace
     int __cdecl CreateTrampoline(void* state)
     {
         Creating* const c = g_creating;
-        Native<NewUserDataFn>(off::lua_newuserdata)(state, 1);
+        Native<NewUserDataFn>(off::lua_newuserdata)(state, kObjectBytes);
         gs::RawGetI(state, gs::kRegistryIndex, g_types[c->type - 1].meta);
         Native<SetMetaFn>(off::lua_setmetatable)(state, -2);
         gs::RawGetI(state, gs::kRegistryIndex, g_weak);
@@ -464,7 +469,6 @@ namespace
         g_objectAt[address]        = creating.number;
         return ObjectId(creating.number);
     }
-
 
     /// The object a userdata is: its address is one the core made and still knows. No metatable is trusted, and
     /// nothing of the block is read.
