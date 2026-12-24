@@ -26,6 +26,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <deque>
 
 namespace
 {
@@ -33,16 +34,14 @@ namespace
     namespace ui     = wxl::host::client::ui;
     namespace owners = wxl::runtime::owners;
 
-    constexpr int kMaxFunctions = 256;
-
     struct Entry
     {
         char            name[64];
         owners::Id      owner;
         WXL_LuaFunction fn;
     };
-    Entry g_entries[kMaxFunctions];
-    int   g_count = 0;
+    /// Never moved, never freed: the client's functions point at them for the whole session.
+    std::deque<Entry> g_entries;
 
     /// One call of a registered function; a call made from inside another has its own.
     struct Calling
@@ -126,15 +125,15 @@ namespace
 
     int __cdecl ApiRegisterFunction(const char* name, WXL_LuaFunction fn)
     {
-        if (!wxl::host::client::g_interface || !name || !*name || !fn || std::strlen(name) >= sizeof g_entries[0].name) return 0;
+        if (!wxl::host::client::g_interface || !name || !*name || !fn || std::strlen(name) >= sizeof Entry{}.name) return 0;
         Entry* e = nullptr;
-        for (int i = 0; i < g_count && !e; ++i)
-            if (std::strcmp(g_entries[i].name, name) == 0) e = &g_entries[i];
+        for (Entry& held : g_entries)
+            if (std::strcmp(held.name, name) == 0) e = &held;
         const bool added = !e;
         if (added)
         {
-            if (g_count == kMaxFunctions) return 0;
-            e = &g_entries[g_count];
+            g_entries.emplace_back();
+            e = &g_entries.back();
             std::strcpy(e->name, name);
         }
         const Entry before = *e;
@@ -144,10 +143,10 @@ namespace
         if (!ui::RegisterFunction(e->name, &Dispatch, e))
         {
             if (!added) *e = before;
+            else g_entries.pop_back();
             WLOG_WARN("lua: %s is refused by the client", name);
             return 0;
         }
-        if (added) ++g_count;
         WLOG_INFO("lua: %s registered by '%s'", e->name, owners::Name(e->owner));
         return 1;
     }

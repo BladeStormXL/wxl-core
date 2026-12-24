@@ -19,6 +19,7 @@
 #include "host/ClientTables.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
+#include "runtime/script/Script.hpp"
 
 #include <cstring>
 
@@ -161,6 +162,8 @@ namespace
 
     void OnLoad(uint32_t where, int after, const char* toc, const char* addon)
     {
+        // A glue or a game load is a new interface: what was kept from the one before cannot be called again.
+        if (!after && where != ui::kAddon) wxl::runtime::script::InterfaceEnded();
         iface::Load(where, after ? WXL_INTERFACE_AFTER_LOAD : WXL_INTERFACE_BEFORE_LOAD, toc, addon);
     }
 }

@@ -40,6 +40,8 @@
 
 #include <atomic>
 #include <csetjmp>
+#include <deque>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -212,11 +214,187 @@ namespace
         g_taint = found;
     }
 
+    // ---- script functions kept, and the widgets ----
+
+    /// A script function: what it does with its arguments (false: it raises), and the addon that wrote it.
+    struct ScriptFn
+    {
+        std::function<bool(const std::vector<Value>&)> body;
+        const char*                                    taint = nullptr;
+    };
+    struct KeptFn
+    {
+        ScriptFn*   fn;
+        const char* taint; ///< the taint it runs under; null: the one in place at the call
+    };
+    std::map<uint64_t, KeptFn> g_keptFns;
+    uint64_t                   g_lastKeptFn = 0;
+    std::vector<std::string>   g_handled;   ///< the script errors that went to the error handler
+    int                        g_dropsOfUnknown = 0;
+
+    Value FunctionValue(std::function<bool(const std::vector<Value>&)> body, const char* taint = nullptr)
+    {
+        Value v    = fakelua::Nil();
+        v.type     = 6;
+        v.function = new ScriptFn{ std::move(body), taint }; // left to the process exit
+        return v;
+    }
+
+    uint64_t KeepFunction(void*, int index)
+    {
+        const Value* v = fakelua::Slot(index);
+        if (!v || v->type != 6 || !v->function) return 0;
+        auto* fn = static_cast<ScriptFn*>(v->function);
+        // What an addon wrote is the addon's, and so is what an addon's code hands over.
+        g_keptFns[++g_lastKeptFn] = KeptFn{ fn, fn->taint ? fn->taint : g_taint };
+        return g_lastKeptFn;
+    }
+
+    struct KeptCall
+    {
+        ScriptFn* fn;
+        int (*push)(void*, void*);
+        void* user;
+    };
+    int KeptBody(void* s, void* user)
+    {
+        auto*     call   = static_cast<KeptCall*>(user);
+        const int pushed = call->push ? call->push(s, call->user) : 0;
+        {
+            const std::vector<Value> args(g.stack.end() - pushed, g.stack.end());
+            if (call->fn->body(args))
+            {
+                g.stack.resize(g.base);
+                return 0;
+            }
+        }
+        Error(s, "the kept function raised");
+        return 0;
+    }
+    int CallFunction(uint64_t kept, int (*push)(void*, void*), void* user)
+    {
+        const auto found = g_keptFns.find(kept);
+        if (found == g_keptFns.end()) return 0;
+        // Copies: the function may drop itself while it runs.
+        KeptCall          call{ found->second.fn, push, user };
+        const char* const before = g_taint;
+        const size_t      size   = g.stack.size();
+        if (found->second.taint) g_taint = found->second.taint;
+        const int answer = Protect(&g_state, 0, &KeptBody, &call);
+        if (answer < 0) g_handled.push_back(g.stack.back().type == 4 ? *g.stack.back().text : "?");
+        g.stack.resize(size);
+        g_taint = before;
+        return answer >= 0;
+    }
+    void DropFunction(uint64_t kept)
+    {
+        if (!g_keptFns.erase(kept)) ++g_dropsOfUnknown;
+    }
+
+    struct WidgetObject
+    {
+        std::string            name, type;
+        uint64_t               parent = 0;
+        bool                   alive = true, shown = true;
+        float                  width = 0, scale = 1, alpha = 1;
+        std::function<void()>  layout; ///< runs when the rectangle is asked, as OnSizeChanged scripts would
+        Value                  object; ///< what a script holds
+    };
+    std::deque<WidgetObject> g_widgetObjects; ///< a handle is a place plus one, never given again
+
+    WidgetObject* WidgetOf(uint64_t widget)
+    {
+        if (!widget || widget > g_widgetObjects.size()) return nullptr;
+        WidgetObject& object = g_widgetObjects[static_cast<size_t>(widget - 1)];
+        return object.alive ? &object : nullptr;
+    }
+    uint64_t MakeWidget(const char* name, const char* type, uint64_t parent = 0)
+    {
+        g_widgetObjects.push_back(WidgetObject{ name, type, parent, true, true, 0, 1, 1, nullptr, fakelua::NewTable() });
+        return g_widgetObjects.size();
+    }
+    uint64_t WidgetFromScript(void*, int index)
+    {
+        const Value* v = fakelua::Slot(index);
+        if (!v || v->type != 5) return 0;
+        for (size_t i = 0; i < g_widgetObjects.size(); ++i)
+            if (g_widgetObjects[i].alive && g_widgetObjects[i].object.table == v->table) return i + 1;
+        return 0;
+    }
+    int WidgetPush(void*, uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        if (object) g.stack.push_back(object->object);
+        return object ? 1 : 0;
+    }
+    int         WidgetAlive(uint64_t widget) { return WidgetOf(widget) != nullptr; }
+    const char* WidgetType(uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object ? object->type.c_str() : nullptr;
+    }
+    int WidgetIsType(uint64_t widget, const char* type)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object && (_stricmp(object->type.c_str(), type) == 0 || _stricmp("Frame", type) == 0);
+    }
+    const char* WidgetName(uint64_t widget)
+    {
+        static std::string copy; // valid until the next call, as the client's
+        const WidgetObject* object = WidgetOf(widget);
+        if (!object) return nullptr;
+        copy = object->name;
+        return copy.c_str();
+    }
+    uint64_t WidgetParent(uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object && WidgetOf(object->parent) ? object->parent : 0;
+    }
+    int WidgetShown(uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object && object->shown;
+    }
+    int WidgetVisible(uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object && object->shown && (!object->parent || WidgetVisible(object->parent));
+    }
+    int WidgetRect(uint64_t widget, float* left, float* bottom, float* width, float* height)
+    {
+        WidgetObject* object = WidgetOf(widget);
+        if (!object) return 0;
+        if (object->layout)
+        {
+            const std::function<void()> layout = object->layout;
+            layout();
+            object = WidgetOf(widget);
+            if (!object) return 0;
+        }
+        *left = 1, *bottom = 2, *width = object->width, *height = 4;
+        return 1;
+    }
+    float WidgetScale(uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object ? object->scale : 0;
+    }
+    float WidgetAlpha(uint64_t widget)
+    {
+        const WidgetObject* object = WidgetOf(widget);
+        return object ? object->alpha : 0;
+    }
+    ext_widgets_api g_widgets = { sizeof(ext_widgets_api), 1, &WidgetFromScript, &WidgetPush, &WidgetAlive, &WidgetType,
+                                  &WidgetIsType, &WidgetName, &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect,
+                                  &WidgetScale, &WidgetAlpha };
+    bool g_noWidgets = false; ///< a client of before the "widgets" table
+
     ext_lua_api g_lua = {
         sizeof(ext_lua_api), 1, &LuaState, &fakelua::GetTop, &fakelua::SetTop, &fakelua::CheckStack, &fakelua::Type,
         &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &fakelua::Next, &fakelua::RawGetI, &fakelua::RawSet,
         &SetField, &fakelua::PushNil, &fakelua::PushBoolean, &fakelua::PushNumber, &fakelua::PushLString,
-        &fakelua::CreateTable, &Error, &Protect, &IsSecure, &AsOwn,
+        &fakelua::CreateTable, &Error, &Protect, &IsSecure, &AsOwn, &KeepFunction, &CallFunction, &DropFunction,
     };
 
     // ---- the interface ----
@@ -269,6 +447,9 @@ namespace
         ++g_contexts;
         g.stack.clear();
         g.base = 0;
+        // The script state is made anew: nothing kept from the one before can be called, and its widgets are gone.
+        g_keptFns.clear();
+        for (WidgetObject& object : g_widgetObjects) object.alive = false;
         const char* const* names = own.data();
         uint32_t           count = static_cast<uint32_t>(own.size());
         if (g_eventNames) g_eventNames(where, &names, &count);
@@ -1156,6 +1337,7 @@ namespace
         if (!std::strcmp(name, "interface")) table = &g_interface, has = g_interface.version;
         if (!std::strcmp(name, "net")) table = &g_net, has = g_net.version;
         if (!std::strcmp(name, "files")) table = &g_files, has = g_files.version;
+        if (!std::strcmp(name, "widgets") && !g_noWidgets) table = &g_widgets, has = g_widgets.version;
         return g_older || version == has ? table : nullptr;
     }
     ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
@@ -1688,6 +1870,180 @@ namespace
         g_stage(3);
         g_stop();
         CHECK(!GetModuleHandleA("scripted-a.dll") && FreeLibrary(g_dll));
+    }
+
+    // ---- script functions, widgets and kept functions ----
+
+    void StageScripts(const char* name)
+    {
+        Stage(name, g_built + "\\wxl-test-scripts\\wxl-test-scripts.dll", ManifestOf(g_built + "\\wxl-test-scripts\\wxl.json"));
+    }
+    Value N(double n) { return fakelua::Number(n); }
+    Value S(const std::string& text);
+
+    const char* g_ranAs  = nullptr; ///< the taint a kept function ran under
+    int         g_ranFns = 0;
+    std::string g_ranWith;
+    Value Noting(const char* taint = nullptr, bool raises = false)
+    {
+        return FunctionValue(
+            [raises](const std::vector<Value>& args) {
+                ++g_ranFns;
+                g_ranAs = g_taint;
+                g_ranWith.clear();
+                for (const Value& v : args) g_ranWith += (g_ranWith.empty() ? "" : ",") + fakelua::Print(v);
+                return !raises;
+            },
+            taint);
+    }
+
+    void Scripts(bool older)
+    {
+        if (older)
+        {
+            // A client of before: its "lua" table ends before keep_function, and it has no "widgets".
+            g_lua.struct_size = 176;
+            g_noWidgets       = true;
+        }
+        StageScripts("wxl-test-scripts");
+        StageScripted("scripted-a");
+        Stage("wxl-script", g_built + "\\wxl-script\\wxl-script.dll", ManifestOf(g_built + "\\wxl-script\\wxl.json"));
+        g_archive["Data\\note.txt"] = "hello";
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 611 functions added"));
+        CHECK(Logged("wxl-script: #1 start: four functions added"));
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+
+        // 600 functions, each in the script context; one replaced; wxl.lua's own beside them.
+        CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0" && Call("TS_Many599", { N(5) }).Printed() == "10.0");
+        CHECK(Call("TS_Many7", { N(4) }).Printed() == "'replaced'");
+        CHECK(Call("TA_Add", { N(2), N(3) }).Printed() == "5.0");
+
+        // Fail with an object alive: its destructor ran before the error was raised, with the place of the script.
+        CHECK(Call("TS_Fail").Printed() == "error Test.lua:7: refused with 1 object(s) alive");
+        CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+
+        // Wrong types read as empty.
+        CHECK(Call("TS_Types", { S("3") }).Printed() == "1.0,4.0,0.0,false,'3',false,false,true");
+        CHECK(Call("TS_Types", { N(3) }).Printed() == "1.0,3.0,3.0,false,'',false,false,true");
+        CHECK(Call("TS_Types").Printed() == "0.0,-1.0,0.0,false,'',false,false,true");
+        g_taint = "SomeAddon";
+        {
+            // Called by an addon's code: not secure, and what is pushed is the addon's.
+            const Outcome called = Call("TS_Types", { fakelua::Boolean(true) });
+            CHECK(called.results.size() == 8 && called.results[3].boolean && !called.results[7].boolean &&
+                  called.results[7].taint && std::string(called.results[7].taint) == "SomeAddon");
+        }
+        CHECK(g_taint && std::string(g_taint) == "SomeAddon");
+        g_taint = nullptr;
+
+        const uint64_t parent = MakeWidget("Parent", "Frame");
+        const uint64_t button = MakeWidget("Button1", "Button", parent);
+        WidgetOf(button)->width = 120;
+        if (older)
+        {
+            // Without the two additions the functions are served, a widget and a function read as none, one line each.
+            CHECK(Call("TS_Widget", { WidgetOf(button)->object }).Printed() == "error Test.lua:7: a widget is expected");
+            CHECK(Call("TS_Widget", { WidgetOf(button)->object }).raised);
+            CHECK(Call("TS_Keep", { Noting() }).Printed() == "false" && Call("TS_Keep", { Noting() }).Printed() == "false");
+            CHECK(Call("TS_Call").Printed() == "false,false" && g_keptFns.empty() && g_ranFns == 0);
+            CHECK(Count("script: this client has no \"widgets\" table") == 1 && Count("script: this client keeps no script function") == 1);
+        }
+        else
+        {
+            // A widget read, kept, given back; then destroyed by the layout its rectangle asks for.
+            CHECK(Call("TS_Widget", { fakelua::NewTable() }).raised && Call("TS_Widget", { N(double(button)) }).raised);
+            CHECK(Call("TS_Widget", { WidgetOf(button)->object }).Printed() == "'Button1','Button',{},true,true,120.0,1.0,1.0,true");
+            CHECK(Call("TS_Kept").Printed() == "{},true,'Button1','Button',true,true");
+            WidgetOf(button)->layout = [button] { WidgetOf(button)->alive = false; };
+            CHECK(Call("TS_Kept").Printed() == "nil,false,'','',false,false");
+            // Another widget made afterwards is another one: the handle kept still answers nothing.
+            const uint64_t next = MakeWidget("Button1", "Button", parent);
+            CHECK(next != button && Call("TS_Kept").Printed() == "nil,false,'','',false,false");
+            // A handle across a reload.
+            CHECK(!Call("TS_Widget", { WidgetOf(next)->object }).raised && Call("TS_Kept").Printed().rfind("{},true", 0) == 0);
+            BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+            CHECK(Call("TS_Kept").Printed() == "nil,false,'','',false,false");
+
+            // An addon's function, called from clean code at a frame: it runs as the addon's, and the taint is back.
+            CHECK(Call("TS_Keep", { Noting("Addon") }).Printed() == "true" && g_keptFns.size() == 1);
+            CHECK(Call("TS_AtFrame").Printed() == "");
+            g_frame();
+            CHECK(g_ranFns == 1 && g_ranAs && std::string(g_ranAs) == "Addon" && g_taint == nullptr && g_ranWith == "'frame'@Addon");
+            CHECK(Logged("wxl-test-scripts: at a frame: the kept function returned, 0 object(s) alive"));
+            // A clean function kept from clean code, called while an addon's taint is in place: that taint stays.
+            CHECK(Call("TS_Keep", { Noting() }).Printed() == "true" && g_keptFns.size() == 1 && g_dropsOfUnknown == 0);
+            g_taint = "Other";
+            CHECK(Call("TS_Call").results.size() == 2 && g_ranFns == 2 && g_ranAs && std::string(g_ranAs) == "Other");
+            CHECK(g_taint && std::string(g_taint) == "Other" && g_ranWith == "1.0@Other,'two'@Other,nil@Other");
+            g_taint = nullptr;
+            // The same from clean code: it runs clean.
+            CHECK(Call("TS_Call").Printed() == "true,true" && g_ranFns == 3 && g_ranAs == nullptr);
+            // A clean function an addon hands over is the addon's.
+            g_taint = "Handing";
+            CHECK(Call("TS_Keep", { Noting() }).results.size() == 1);
+            g_taint = nullptr;
+            CHECK(Call("TS_Call").Printed() == "true,true" && g_ranAs && std::string(g_ranAs) == "Handing" && g_taint == nullptr);
+            // One that raises: the error goes to the error handler, the answer is false, the taint is back.
+            CHECK(Call("TS_Keep", { Noting("Addon", true) }).Printed() == "true");
+            g_taint = "Other";
+            {
+                const Outcome called = Call("TS_Call");
+                CHECK(called.results.size() == 2 && !called.results[0].boolean && called.results[1].boolean);
+                CHECK(g_handled.size() == 1 && g_handled[0] == "Test.lua:7: the kept function raised");
+            }
+            CHECK(g_taint && std::string(g_taint) == "Other" && g_ranAs && std::string(g_ranAs) == "Addon");
+            g_taint = nullptr;
+            CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+            // Kept, dropped, called.
+            const int ran = g_ranFns;
+            CHECK(Call("TS_Drop").Printed() == "" && g_keptFns.empty());
+            CHECK(Call("TS_Call").Printed() == "false,false" && g_ranFns == ran);
+            // One that drops itself while it runs: it runs to its end, and the client is told the drop once, after.
+            int selfRuns = 0;
+            CHECK(Call("TS_Keep", { FunctionValue([&selfRuns](const std::vector<Value>&) {
+                                       CHECK(Call("TS_Drop").Printed() == "");
+                                       CHECK(g_keptFns.size() == 1); // still the client's while it runs
+                                       ++selfRuns;
+                                       return true;
+                                   }) }).Printed() == "true");
+            CHECK(Call("TS_Call").Printed() == "true,false" && selfRuns == 1 && g_keptFns.empty() && g_dropsOfUnknown == 0);
+            CHECK(Call("TS_Call").Printed() == "false,false" && selfRuns == 1);
+            // After a reload a kept function is empty, and nothing of the state before is dropped at the client.
+            CHECK(Call("TS_Keep", { Noting() }).Printed() == "true");
+            BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+            const int before = g_ranFns;
+            CHECK(Call("TS_Call").Printed() == "false,false" && g_ranFns == before);
+            CHECK(Call("TS_Drop").Printed() == "" && g_dropsOfUnknown == 0);
+
+            // The SDK's example, the same source as in a 32-bit client.
+            const uint64_t panel = MakeWidget("Panel", "Button");
+            CHECK(Call("WxlScript_Describe", { WidgetOf(panel)->object }).Printed() == "'Panel','Button',0.0");
+            CHECK(Call("WxlScript_Sum", { N(1), N(2), N(3) }).Printed() == "6.0");
+            CHECK(Call("WxlScript_Sum", { N(1), S("two") }).Printed() == "error Test.lua:7: a number is expected at argument 2");
+            CHECK(Call("WxlScript_Watch", { WidgetOf(panel)->object }).Printed() == "true");
+            g_taint = "AnAddon";
+            CHECK(Call("WxlScript_Later", { Noting() }).Printed() == "");
+            g_taint = nullptr;
+            g_frame();
+            CHECK(g_ranAs && std::string(g_ranAs) == "AnAddon" && g_taint == nullptr);
+            BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+            g_frame();
+            CHECK(Logged("wxl-script: #7 later: the function was called and returned") &&
+                  Logged("wxl-script: #8 watch: the widget is gone, its handle answers nothing") && !Logged("WRONG"));
+        }
+
+        // A fault disables its extension alone: the script gets an error, the others answer.
+        CHECK(Call("TS_Fault").Printed() == "error Test.lua:7: TS_Fault: its extension faulted and is disabled");
+        CHECK(Call("TS_Many0", { N(1) }).Printed() == "error Test.lua:7: TS_Many0: its extension is disabled");
+        CHECK(Call("TA_Add", { N(2), N(3) }).Printed() == "5.0" && Call("WxlScript_Sum", { N(2) }).Printed() == "2.0");
+        CHECK(g.stack.empty() && g.base == 0 && !g_jump && g_taint == nullptr && g_wrongUses == 0);
+        g_frame();
+        g_stage(3);
+        g_stop();
+        CHECK(g_dropsOfUnknown == 0 && g_trapped == 0 && FreeLibrary(g_dll));
     }
 
     // ---- the settings ----
@@ -2651,6 +3007,8 @@ int main(int argc, char** argv)
     else if (mode == "missing") MissingTable();
     else if (mode == "older") Older();
     else if (mode == "settings") Settings();
+    else if (mode == "script") Scripts(false);
+    else if (mode == "script-older") Scripts(true);
     else if (mode == "entities") Entities(0);
     else if (mode == "entities-stop") Entities(1);
     else if (mode == "entities-left") Entities(2);

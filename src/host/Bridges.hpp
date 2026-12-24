@@ -15,6 +15,8 @@ namespace wxl::host
     bool PublishSettingsFunctions();
     /// A global script function of the core's own, called through the contained dispatch of wxl.lua.
     bool AddScriptFunction(const char* name, int (*fn)(void* state));
+    /// wxl.script: over the "lua" and "interface" tables, and "widgets" when the client has it.
+    bool PublishScript();
     /// wxl.lua-values: over the "lua" table.
     bool PublishLuaValues();
     /// wxl.net: over the "net" table.
@@ -51,6 +53,7 @@ namespace wxl::host
     /// functions, which answer nothing from then on, and has each service answer that it is not available.
     void WithdrawInterface();
     void WithdrawLuaValues();
+    void WithdrawScript();
     void WithdrawNet();
     /// wxl.files answers WXL_E_NOT_FOUND from here on.
     void ArchivesClosed();

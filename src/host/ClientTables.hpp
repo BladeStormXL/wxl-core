@@ -93,6 +93,29 @@ extern "C"
         int (*protect)(void* state, int args, ext_lua_fn fn, void* user);
         int (*is_secure)(void* state);
         void (*as_own)(void (*fn)(void* user), void* user);
+        // These three came after the others: a table of 176 bytes ends before them.
+        uint64_t (*keep_function)(void* state, int index);
+        int (*call_function)(uint64_t kept, int (*push)(void* state, void* user), void* user);
+        void (*drop_function)(uint64_t kept);
+    };
+
+    /// The widgets of the interface as handles: a handle is never given again to another object.
+    struct ext_widgets_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint64_t (*from_script)(void* state, int index);
+        int (*push)(void* state, uint64_t widget);
+        int (*alive)(uint64_t widget);
+        const char* (*type)(uint64_t widget);
+        int (*is_type)(uint64_t widget, const char* type);
+        const char* (*name)(uint64_t widget);
+        uint64_t (*parent)(uint64_t widget);
+        int (*shown)(uint64_t widget);
+        int (*visible)(uint64_t widget);
+        int (*rect)(uint64_t widget, float* left, float* bottom, float* width, float* height);
+        float (*scale)(uint64_t widget);
+        float (*alpha)(uint64_t widget);
     };
 
     struct ext_interface_api
@@ -143,7 +166,9 @@ static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
-static_assert(sizeof(ext_lua_api) == 176 && offsetof(ext_lua_api, as_own) == 168);
+static_assert(sizeof(ext_lua_api) == 200 && offsetof(ext_lua_api, as_own) == 168 &&
+              offsetof(ext_lua_api, keep_function) == 176);
+static_assert(sizeof(ext_widgets_api) == 104 && offsetof(ext_widgets_api, from_script) == 8);
 static_assert(sizeof(ext_interface_api) == 56);
 static_assert(sizeof(ext_net_api) == 48);
 static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolver) == 24 &&
@@ -154,7 +179,7 @@ namespace wxl::host::client
     constexpr uint32_t kAbi = 1;
 
     /// The version each table is asked for, and carries.
-    constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2;
+    constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -167,6 +192,7 @@ namespace wxl::host::client
     inline const ext_interface_api* g_interface = nullptr;
     inline const ext_net_api*       g_net       = nullptr;
     inline const ext_files_api*     g_files     = nullptr;
+    inline const ext_widgets_api*   g_widgets   = nullptr;
 
     // Whose fault a fault is. A fault raised while a function of the client runs is the client's, whoever called
     // that function: unwinding the client from the middle of it would leave what it was doing half done. So each
@@ -217,7 +243,9 @@ namespace wxl::host::client
     inline void Bind(const ext_host_api* api)
     {
         g_host      = api;
-        g_lua       = Get<ext_lua_api>("lua", kLuaVersion);
+        // Taken without its last three functions too: lua::HasKept says which.
+        g_lua       = Get<ext_lua_api>("lua", kLuaVersion, offsetof(ext_lua_api, keep_function));
+        g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion);
         g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         // Taken without its last function too: HasProvider says which.
@@ -225,7 +253,7 @@ namespace wxl::host::client
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
-    inline void Release() { g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr; }
+    inline void Release() { g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr; }
 
     inline void Unbind()
     {
@@ -554,6 +582,118 @@ namespace wxl::host::client
             const detail::Own own{ fn, user };
             const Into        into;
             g_lua->as_own(fn ? &detail::OnOwn : nullptr, const_cast<detail::Own*>(&own));
+        }
+
+        /// Whether this client's table has Keep, CallKept and Drop.
+        inline bool HasKept() { return g_lua && g_lua->struct_size >= sizeof(ext_lua_api); }
+        /// Keeps the script function at `index` alive: a number, 0 for anything that is not one. It raises nothing.
+        inline uint64_t Keep(void* s, int index)
+        {
+            if (!HasKept()) return 0;
+            const Into into;
+            return g_lua->keep_function(s, index);
+        }
+        /// Calls a kept function in the client's protected call. push(state, user) runs inside it, pushes the
+        /// arguments and answers how many; a script error it raises is the call's. Nonzero when the function
+        /// returned; an error went through the client's error handler. A function kept with a taint runs under it,
+        /// one kept without runs under the taint in place; the taint is then as it was before the call. The globals
+        /// `this`, `event` and `arg1` are not set. The function may do anything, the drop of `kept` included.
+        inline int CallKept(uint64_t kept, Function push, void* user)
+        {
+            if (!HasKept()) return 0;
+            const detail::Called called{ push, user };
+            const Into           into;
+            return g_lua->call_function(kept, push ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called));
+        }
+        inline void Drop(uint64_t kept)
+        {
+            if (!HasKept()) return;
+            const Into into;
+            g_lua->drop_function(kept);
+        }
+    }
+
+    namespace widgets
+    {
+        /// The handle of the widget at `index`; 0 for anything else. It raises nothing.
+        inline uint64_t FromScript(void* s, int index)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->from_script(s, index);
+        }
+        /// Pushes the widget's script object; 0, with nothing pushed, for a handle that no longer answers.
+        inline int Push(void* s, uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->push(s, widget);
+        }
+        inline int Alive(uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->alive(widget);
+        }
+        /// The name GetObjectType answers, valid for the whole session; null for a handle that no longer answers.
+        inline const char* Type(uint64_t widget)
+        {
+            if (!g_widgets) return nullptr;
+            const Into into;
+            return g_widgets->type(widget);
+        }
+        inline int IsType(uint64_t widget, const char* type)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->is_type(widget, type);
+        }
+        /// Copy it at once: the next call of the client may end it.
+        inline const char* Name(uint64_t widget)
+        {
+            if (!g_widgets) return nullptr;
+            const Into into;
+            return g_widgets->name(widget);
+        }
+        /// 0 for a parent no script can see.
+        inline uint64_t Parent(uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->parent(widget);
+        }
+        inline int Shown(uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->shown(widget);
+        }
+        inline int Visible(uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->visible(widget);
+        }
+        /// The rectangle after the pending layout, which may run OnSizeChanged scripts: they may change or destroy
+        /// any widget, the one asked included, and then there is no rectangle. Nothing of this DLL walks a list of
+        /// its own around this call.
+        inline int Rect(uint64_t widget, float* left, float* bottom, float* width, float* height)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->rect(widget, left, bottom, width, height);
+        }
+        inline float Scale(uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->scale(widget);
+        }
+        inline float Alpha(uint64_t widget)
+        {
+            if (!g_widgets) return 0;
+            const Into into;
+            return g_widgets->alpha(widget);
         }
     }
 

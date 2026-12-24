@@ -27,6 +27,7 @@ set(WXL_CORE_COMMON_SRC
     runtime/net/NetService.cpp
     runtime/script/Interface.cpp
     runtime/script/LuaValues.cpp
+    runtime/script/Script.cpp
     runtime/script/SettingsFunctions.cpp
     runtime/settings/Command.cpp
     runtime/settings/Ini.cpp
