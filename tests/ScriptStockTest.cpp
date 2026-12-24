@@ -146,7 +146,19 @@ namespace
     }
 
     int __cdecl HandlerRef() { return g_handlerRef; }
-    void __cdecl Where(void* state, int) { gs::PushString(state, "script: "); }
+    /// In place of luaL_where. It can be made to run the collection steps due before it pushes, as the place of an
+    /// error would if a step fell due in it.
+    bool g_stepInWhere = false;
+    void __cdecl Where(void* state, int)
+    {
+        if (g_stepInWhere)
+        {
+            g_stepInWhere = false;
+            Native<int(__cdecl*)(void*, int, int)>(off::lua_gc)(state, 5, 0);
+            g_stepInWhere = true;
+        }
+        gs::PushString(state, "script: ");
+    }
 
     void __cdecl OrigValidate(const void* function)
     {
@@ -936,6 +948,164 @@ int main(int argc, char** argv)
     }
 
     // ---- a fault disables the extension alone ----------------------------------------------------------------------
+
+    // ---- finalizers of an addon due while the core makes its own values ------------------------------------------
+    {
+        static int made = 0;
+        const auto gc        = [](int what) { return Native<GcFn>(off::lua_gc)(g_state, what, 0); };
+        const auto threshold = [] {
+            // lua_State::l_G at 0x14, global_State::GCthreshold at 0x40 (lua_gc 0x0084ED50).
+            const auto global = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(g_state) + 0x14);
+            return *reinterpret_cast<uint32_t*>(global + 0x40);
+        };
+        owners::Run(g_owner, "finalizers", [] {
+            api->AddFunction("X_NewC", [](WXL_ScriptCall* call) {
+                const Counted         counted;
+                const WXL_Object      object = api->ObjectNew(g_timer, &g_ends);
+                const WXL_ScriptValue v      = Bool(object != 0);
+                if (object) ++made;
+                api->Return(call, &v, 1);
+                if (object) api->ObjectRelease(object);
+            });
+            api->AddFunction("X_ParentC", [](WXL_ScriptCall* call) {
+                const Counted         counted;
+                const WXL_ScriptValue v = Bool(api->WidgetParent(g_widget) != 0);
+                api->Return(call, &v, 1);
+            });
+            api->AddFunction("X_FailA", [](WXL_ScriptCall* call) { api->Fail(call, std::string(40, 'A').c_str()); });
+            api->AddFunction("X_FailB", [](WXL_ScriptCall* call) { api->Fail(call, std::string(60, 'B').c_str()); });
+            api->AddFunction("X_FailC", [](WXL_ScriptCall* call) { api->Fail(call, std::string(3000, 'C').c_str()); });
+        });
+        // A new script state in which no added function has run yet, with proxies of an addon that nothing holds,
+        // brought to the phase where each collection step runs their finalizer; `body` is what it does when armed.
+        const auto ready = [&gc](const std::string& body, bool fresh = true) {
+            if (fresh)
+            {
+                Reload();
+                Native<int(__cdecl*)(void*)>(off::luaopen_base)(g_state);
+                gs::SetTop(g_state, 0);
+            }
+            gc(2);
+            gc(2);
+            Global("rounds", 5000);
+            Run("Fin = n0 Armed = false local function fin() Fin = Fin + n1 if Armed then " + body + " end end "
+                "for i = n1, rounds do local p = newproxy(true) getmetatable(p).__gc = fin end", "Addon");
+            for (int i = 0; i < 1000000; ++i)
+            {
+                gc(1); // LUA_GCRESTART: a step is due at the next allocation
+                gs::PushString(g_state, "a");
+                gs::SetTop(g_state, 0);
+                if (i % 4 == 0 && Run("return Fin") != "0") break;
+            }
+        };
+        const std::string as(40, 'A'), bs(60, 'B');
+
+        // A finalizer that raises, due at the first object of a state and of a type: it does not run while the
+        // extension's function is on the stack. Its error is the call's once the function has returned, its
+        // destructors run.
+        ready("error('boom')");
+        int before = g_alive, count = made;
+        std::string out = Run("collectgarbage('restart') Armed = true local ok, why = pcall(X_NewC) Armed = false return ok, why");
+        CHECK(g_alive == before && made == count + 1 && (out == "true,true" || out == "false,script: boom"));
+        // And at each of a thousand more.
+        Global("rounds", 1000);
+        count = made;
+        Run("for i = n1, rounds do collectgarbage('restart') Armed = true pcall(X_NewC) Armed = false end");
+        CHECK(g_alive == before && made == count + 1000);
+
+        {
+            ready("X_Note()", false);
+            Run("Armed = true", "Addon");
+            g_noted = "none";
+            gc(1);
+            taint::Set(kClean);
+            // Outside any script, with a step due each time: no finalizer runs in ObjectNew, and the collector's
+            // threshold is as it was found.
+            int wrong = 0;
+            for (int i = 0; i < 200; ++i)
+            {
+                gc(1);
+                const uint32_t found = threshold();
+                owners::Run(g_owner, "frame", [] { api->ObjectRelease(api->ObjectNew(g_timer, &g_ends)); });
+                if (g_noted != "none" || threshold() != found || !Same(taint::Now(), kClean)) ++wrong;
+            }
+            CHECK(wrong == 0);
+            // The same steps run at the next allocations of a script, here stock pushes.
+            for (int i = 0; i < 100000 && g_noted == "none"; ++i)
+            {
+                gc(1);
+                gs::PushString(g_state, "a stock push");
+                gs::SetTop(g_state, 0);
+            }
+            CHECK(g_noted != "none");
+            taint::Set(kClean);
+            Run("Armed = false");
+        }
+
+        // WidgetParent registers a parent no script has seen: a raising finalizer due there does not run in it.
+        {
+            static Widget lone, child;
+            ready("error('boom')");
+            Make(lone, "Lone", "Frame", { off::CScriptObject::s_objectType, off::CScriptRegion::s_objectType, off::CSimpleFrame::s_objectType });
+            Make(child, "Child", "Frame", { off::CScriptObject::s_objectType, off::CScriptRegion::s_objectType, off::CSimpleFrame::s_objectType }, &lone);
+            Register(child);
+            CHECK(Run("return X_Widget(Child)") == "true" && lone.registered == 0);
+            before = g_alive;
+            out    = Run("collectgarbage('restart') Armed = true local ok, why = pcall(X_ParentC) Armed = false return ok, why");
+            CHECK(g_alive == before && lone.registered == 1 && out == "true,true");
+            // From outside any script, where an error would end the process.
+            lone.registered = 0;
+            Make(lone, "Lone", "Frame", { off::CScriptObject::s_objectType, off::CScriptRegion::s_objectType, off::CSimpleFrame::s_objectType });
+            Run("Armed = true");
+            gc(1);
+            const uint32_t found = threshold();
+            taint::Set(kClean);
+            CHECK(api->WidgetParent(g_widget) != 0 && lone.registered == 1 && threshold() == found);
+            Run("Armed = false");
+        }
+
+        // A finalizer that calls an added function which fails, while another call's failure is being raised: each
+        // script gets its own text. The stood-in luaL_where runs the steps due, the worst a real one could do.
+        ready("Seen, Why = pcall(X_FailB)");
+        Run("pcall(X_FailC)");
+        g_stepInWhere = true;
+        out = Run("local ok, why, f0 for i = n1, rounds do f0 = Fin Armed = true ok, why = pcall(X_FailA) Armed = false "
+                  "if Fin ~= f0 then break end end return ok, why, Fin ~= f0, Seen, Why");
+        g_stepInWhere = false;
+        CHECK(out == "false,script: " + as + ",true,false,script: " + bs);
+        ready("pcall(X_FailC)");
+        g_stepInWhere = true;
+        out = Run("local ok, why, f0 for i = n1, rounds do f0 = Fin Armed = true ok, why = pcall(X_FailA) Armed = false "
+                  "if Fin ~= f0 then break end end return ok, why, Fin ~= f0");
+        g_stepInWhere = false;
+        CHECK(out == "false,script: " + as + ",true");
+        // Without the stand-in's steps, a Fail with a step due a thousand times: the text is always the call's.
+        ready("Seen, Why = pcall(X_FailB)");
+        Global("rounds", 1000);
+        CHECK(Run("local bad = n0 for i = n1, rounds do collectgarbage('restart') Armed = true local ok, why = pcall(X_FailA) "
+                  "Armed = false if ok or why ~= Expect then bad = bad + n1 end end return bad") != "0");
+        gs::PushString(g_state, "Expect");
+        gs::PushString(g_state, ("script: " + as).c_str());
+        gs::RawSet(g_state, gs::kGlobalsIndex);
+        CHECK(Run("local bad = n0 for i = n1, rounds do collectgarbage('restart') Armed = true local ok, why = pcall(X_FailA) "
+                  "Armed = false if ok or why ~= Expect then bad = bad + n1 end end return bad") == "0");
+
+        // A finalizer that makes an object, due in the first call of a state: what the core keeps in the state is
+        // made once, and the object answers.
+        ready("if not Got then Got = X_New() end");
+        out = Run("local made for i = n1, rounds do collectgarbage('restart') Armed = true made = X_NewC() local t = {} "
+                  "Armed = false if Got then break end end if not Got then return made end "
+                  "local is, timer = X_Is(Got) return made, type(Got), is, timer, Got:Value()");
+        CHECK(out == "true,userdata,true,true,1,true,Addon" && api->ObjectAlive(g_object) == 1);
+        Run("X_Let() Got = nil");
+        Reload();
+        Native<int(__cdecl*)(void*)>(off::luaopen_base)(g_state);
+        gs::SetTop(g_state, 0);
+        texture.registered = 0;
+        Make(texture, "Texture1", "Texture", { off::CScriptObject::s_objectType, off::CScriptRegion::s_objectType, off::CSimpleTexture::s_objectType });
+        Register(texture);
+        script::Frame();
+    }
     CHECK(Run("X_New()") == "" && api->ObjectAlive(g_object) == 1);
     owners::Run(g_owner, "fault", [] { api->AddFunction("X_Fault", &XFault); });
     CHECK(Run("return X_Fault()") == "error script: X_Fault: its extension faulted and is disabled");

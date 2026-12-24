@@ -59,6 +59,8 @@
 
 #include "engine/script/ScriptSeams.hpp"
 
+#include "engine/script/Collector.hpp"
+
 #include "common/Log.hpp"
 #include "engine/hook/Hook.hpp"
 #include "engine/script/LuaRegistry.hpp"
@@ -80,6 +82,7 @@
 #include "wxl/offsets/free/lua.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -90,6 +93,7 @@ namespace
     namespace gs     = wxl::game::script;
     namespace off    = wxl::offsets;
     namespace taint  = wxl::script::taint;
+    namespace collector = wxl::script::collector;
     namespace script = wxl::runtime::script;
     using wxl::game::Native;
     using wxl::game::Read;
@@ -114,6 +118,7 @@ namespace
     using PushLightFn   = void(__cdecl*)(void* state, void* pointer);
     using IndexFn       = void(__cdecl*)(void* state, int index);
     using StateFn       = int(__cdecl*)(void* state);
+    using WhereFn       = void(__cdecl*)(void* state, int level);
     using CallFn        = void(__cdecl*)(void* state, int args, int results);
     using RawEqualFn    = int(__cdecl*)(void* state, int a, int b);
     using CheckStackFn  = int(__cdecl*)(void* state, int extra);
@@ -236,10 +241,7 @@ namespace
     using NewUserDataFn  = void*(__cdecl*)(void* state, size_t size);
     using SetMetaFn      = int(__cdecl*)(void* state, int index);
     using RawSetIFn      = void(__cdecl*)(void* state, int index, int n);
-    using GcFn           = int(__cdecl*)(void* state, int what, int data);
-    constexpr int kGcStep       = 5; // LUA_GCSTEP
     constexpr int kTypeUserData = 7; // LUA_TUSERDATA
-    constexpr int kMakeTries    = 3;
     /// The bytes of an object's userdata. Nothing is kept in them: they are what the collector paces itself by. It works
     /// a fixed amount for each 1024 bytes allocated (luaC_step 0x0085B950), and an object costs it a finalizer: with
     /// one byte each, a script that makes objects in a loop makes them faster than they are collected, until the table
@@ -278,29 +280,19 @@ namespace
     std::unordered_map<void*, uint32_t>  g_objectAt; ///< the userdata that are objects now, by address
     uint32_t                             g_lastObject = 0;
 
-    /// Runs `make`, which pushes values, with no taint in place. A push runs a collection step when one is due
-    /// (luaC_step 0x0085B950), the step may run a finalizer of an addon, and the collector does not put lua_tainted
-    /// back (GCTM 0x0085B300): what is pushed after it would carry that taint. Nothing else in `make` sets
-    /// lua_tainted, so a taint found afterwards is a finalizer's: the values are dropped, the steps due are run and
-    /// the values made again.
+    /// Runs `make`, which pushes values, writes tables and takes references, with no taint in place and with no
+    /// collection step (collector::NoStep): no finalizer of a script runs in it, so nothing raises but Lua's memory
+    /// error, nothing enters the core again, and nothing sets lua_tainted. What is made is the core's own.
     template <class Make>
     void MakeClean(void* state, Make make)
     {
-        const int base = gs::ArgCount(state);
-        for (int attempt = 1;; ++attempt)
-        {
-            const taint::Own own;
-            make();
-            if (!taint::Now().tainted) return;
-            if (attempt == kMakeTries)
-            {
-                WLOG_WARN("script: a value is made under the taint a finalizer left, after %d tries", attempt);
-                return;
-            }
-            gs::SetTop(state, base);
-            Native<GcFn>(off::lua_gc)(state, kGcStep, 0);
-        }
+        const collector::NoStep quiet(state);
+        const taint::Own        own;
+        make();
     }
+
+    /// An object was made in the call of an added function that runs now: its bytes were counted with no step run.
+    bool g_stepOwed = false;
 
     void PushFunction(void* state, int (__cdecl* fn)(void*))
     {
@@ -322,13 +314,13 @@ namespace
             gs::PushString(state, "v");
             gs::RawSet(state, -3);
             Native<SetMetaFn>(off::lua_setmetatable)(state, -2);
+            // luaL_ref (0x0084F6C0) sets the taint globals aside itself: the values keep the taint they were pushed with.
+            g_weak       = gs::Ref(state, gs::kRegistryIndex);
+            g_createTramp = gs::Ref(state, gs::kRegistryIndex);
+            g_keptTramp  = gs::Ref(state, gs::kRegistryIndex);
+            g_trampoline = gs::Ref(state, gs::kRegistryIndex);
+            g_madeFor    = g_state;
         });
-        // luaL_ref (0x0084F6C0) sets the taint globals aside itself: the values keep the taint they were pushed with.
-        g_weak       = gs::Ref(state, gs::kRegistryIndex);
-        g_createTramp = gs::Ref(state, gs::kRegistryIndex);
-        g_keptTramp  = gs::Ref(state, gs::kRegistryIndex);
-        g_trampoline = gs::Ref(state, gs::kRegistryIndex);
-        g_madeFor    = g_state;
         return true;
     }
 
@@ -356,9 +348,9 @@ namespace
             gs::PushString(state, "__gc");
             PushFunction(state, &Collected);
             gs::RawSet(state, -3);
+            type.meta    = gs::Ref(state, gs::kRegistryIndex);
+            type.madeFor = g_state;
         });
-        type.meta    = gs::Ref(state, gs::kRegistryIndex);
-        type.madeFor = g_state;
         return true;
     }
 
@@ -419,7 +411,8 @@ namespace
 
     /// What lua_pcall runs to make an object: everything that allocates in Lua is here, so a memory error is the
     /// protected call's and jumps over no frame of an extension. lua_newuserdata (0x0084F0F0) runs the collection
-    /// step that is due, then gives the value lua_tainted as its taint; lua_setmetatable (0x0084EA90) and the block
+    /// step that is due, which the caller keeps from falling due, then gives the value lua_tainted as its taint;
+    /// lua_setmetatable (0x0084EA90) and the block
     /// itself carry none. The reference keeps the userdata from the collector while the object is held.
     int __cdecl CreateTrampoline(void* state)
     {
@@ -446,10 +439,8 @@ namespace
         Creating* const outer = g_creating;
         const int       base  = gs::ArgCount(state);
         int             status = 0;
-        // A try that a finalizer tainted leaves a userdata the core does not know: it is no object, and its
-        // reference is given back.
+        // No step in the making, and so no finalizer: the collector does that work at the script's next allocation.
         MakeClean(state, [state, &creating, &status] {
-            if (creating.strong) gs::Unref(state, gs::kRegistryIndex, creating.strong);
             creating.strong = 0;
             g_creating      = &creating;
             gs::RawGetI(state, gs::kRegistryIndex, g_createTramp);
@@ -467,6 +458,7 @@ namespace
         }
         g_objects[creating.number] = Object{ type, address, creating.strong };
         g_objectAt[address]        = creating.number;
+        g_stepOwed                 = true;
         return ObjectId(creating.number);
     }
 
@@ -540,9 +532,11 @@ namespace
     /// its reference would name another value of the next state. So everything is forgotten again after it.
     void __cdecl CloseDetour()
     {
+        collector::Settle();
         ForgetState();
         g_origClose();
         ForgetState();
+        collector::Forget();
         wxl::script::StateClosed();
     }
 
@@ -598,6 +592,7 @@ namespace
 
     int CallKept(uint64_t kept, int (*push)(void* state, void* user), void* user)
     {
+        collector::Settle();
         const KeptFn* held  = KeptOf(kept);
         void* const   state = gs::Context();
         if (!held || !state || !Native<CheckStackFn>(off::lua_checkstack)(state, 3) || !Prepare(state)) return 0;
@@ -640,12 +635,22 @@ namespace
             c->refused = true;
             return 0;
         }
+        if (g_stepOwed)
+        {
+            // The function made an object, whose bytes were counted with no step run. It has returned: the step that
+            // came due runs here, as at any allocation of a script function (lua_pushlstring 0x0084E300 runs it
+            // before it finds the empty string, which is always there), and a finalizer's error is this call's.
+            g_stepOwed = false;
+            gs::PushLString(state, "", 0);
+            gs::SetTop(state, -2);
+        }
         return script::Results(c->call, state);
     }
 
     /// Every added name: the entry is the first upvalue.
     int __cdecl Dispatch(void* state)
     {
+        collector::Settle();
         void* const entry = gs::ToUserData(state, kUpvalue1);
         if (!entry) return 0;
         const int          args  = gs::ArgCount(state);
@@ -667,11 +672,19 @@ namespace
         }
         if (c.refused)
         {
-            // The message outlives the record until the next call, and luaL_error copies it at once.
-            const char* const message = script::Message(c.call);
+            // The error is the place of the calling script and the text, as luaL_error (0x0084F280) makes it. The text
+            // is the record's until it is a Lua string: both pushes and the join run with no collection step, so no
+            // finalizer runs an added function that would take the record. Then the threshold is put back, the record
+            // given back, and the error raised.
+            {
+                const char* const message = script::Message(c.call);
+                collector::NoStep quiet(state);
+                Native<WhereFn>(off::luaL_where)(state, 1);
+                gs::PushLString(state, message, std::strlen(message));
+                Native<IndexFn>(off::lua_concat)(state, 2);
+            }
             script::End(c.call);
-            gs::Error(state, "%s", message);
-            return 0;
+            return Native<StateFn>(off::lua_error)(state);
         }
         script::End(c.call);
         return gs::ArgCount(state);
@@ -780,8 +793,12 @@ namespace
         void* const parent = object ? VirtualOf<ParentFn>(object, kGetParent)(object) : nullptr;
         if (!parent) return 0;
         // A parent no script has seen yet gets its table as the client's GetParent gives it one.
+        // The registration makes a table and a reference: no step, so no finalizer of a script, runs in it.
         if (Field<int32_t>(parent, kRegistered) == 0 && gs::Context())
+        {
+            const collector::NoStep quiet(gs::Context());
             Native<RegisterFn>(off::FrameScript_Object::RegisterScriptObject)(parent, nullptr);
+        }
         return HandleOf(parent);
     }
 
