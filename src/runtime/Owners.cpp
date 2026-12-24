@@ -191,34 +191,52 @@ namespace wxl::runtime::owners
     void SetHostFault(bool (*fn)()) { g_hostFault.store(fn, std::memory_order_release); }
 #endif
 
+    namespace
+    {
+        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last);
+    }
+
     bool Call(Id owner, const char* what, void (*fn)(void*), void* context)
     {
-        const Id previous = g_current;
-        g_current         = owner;
-        if (owner == kCore)
+        return CallAs(owner, what, fn, context, false);
+    }
+
+    bool CallLast(Id owner, const char* what, void (*fn)(void*), void* context)
+    {
+        return CallAs(owner, what, fn, context, true);
+    }
+
+    namespace
+    {
+        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last)
         {
-            fn(context);
-            g_current = previous;
-            return true;
-        }
-        // Disabled on another thread and not taken back yet: none of its code runs, whatever still names it.
-        if (const Owner* o = Find(owner); o && o->late.load(std::memory_order_acquire))
-        {
-            g_current = previous;
+            const Id previous = g_current;
+            g_current         = owner;
+            if (owner == kCore)
+            {
+                fn(context);
+                g_current = previous;
+                return true;
+            }
+            // Disabled on another thread and not taken back yet: none of its code runs, whatever still names it.
+            if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire))
+            {
+                g_current = previous;
+                return false;
+            }
+            seh::Fault fault;
+            const bool returned = Guarded(fn, context, &fault);
+            g_current           = previous;
+            if (returned) return true;
+
+            if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+            char described[256];
+            Describe(fault, described, sizeof described);
+            char reason[320];
+            std::snprintf(reason, sizeof reason, "%s in %s", described, what ? what : "a call");
+            Disable(owner, reason);
             return false;
         }
-        seh::Fault fault;
-        const bool returned = Guarded(fn, context, &fault);
-        g_current           = previous;
-        if (returned) return true;
-
-        if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
-        char described[256];
-        Describe(fault, described, sizeof described);
-        char reason[320];
-        std::snprintf(reason, sizeof reason, "%s in %s", described, what ? what : "a call");
-        Disable(owner, reason);
-        return false;
     }
 
     void OnDisable(const char* what, TakeBack takeBack, Kept kept)

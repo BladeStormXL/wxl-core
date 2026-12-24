@@ -313,6 +313,31 @@ namespace
         return 1;
     }
 
+    int __cdecl ShadowGet(void*, const char*, WXL_SettingValue* out)
+    {
+        out->type   = WXL_SETTING_NUMBER;
+        out->number = 9;
+        return 1;
+    }
+
+    /// Shadow(name): registers a set under `name`, another extension's or the core's.
+    int __cdecl Shadow(void* state)
+    {
+        static WXL_SettingsSet shadows[4];
+        static char            names[4][32];
+        static int             count = 0;
+        if (count == 4)
+        {
+            g_lua->PushBoolean(state, 0);
+            return 1;
+        }
+        std::snprintf(names[count], sizeof names[count], "%s", g_lua->ToString(state, 1));
+        shadows[count] = WXL_SettingsSet{ sizeof(WXL_SettingsSet), names[count], nullptr, nullptr, 0, &ShadowGet, nullptr, nullptr, nullptr, nullptr };
+        g_lua->PushBoolean(state, g_lua->RegisterSettings(&shadows[count]));
+        ++count;
+        return 1;
+    }
+
     /// Fill(): registers sets until one is refused; how many were taken.
     int __cdecl Fill(void* state)
     {
@@ -444,6 +469,7 @@ extern "C" WXL_EXPORT int WXL_CDECL WXL_Load(const WXL_Api* api)
         if (g_ui) Function("Signal", &Signal);
         Function("Replace", &Replace);
         Function("Fill", &Fill);
+        Function("Shadow", &Shadow);
         Function("Bad", &Bad);
     }
     // Its declared settings first, then a set of its own.

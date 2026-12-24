@@ -6,9 +6,13 @@
 // progress: a push may run a collection step, a finalizer may call a script function, and that one may be one of
 // these.
 //
-// A callback of a set is given copies: the key, the preset and the text are read from Lua's stack into buffers of the
-// frame before it runs, so it has no pointer into the stack to keep. The text a Get hands out is copied as soon as
+// A callback of a set is given copies: the key, the preset and the text are read from Lua's stack before it runs,
+// so it has no pointer into the stack to keep. They go into buffers of the frame and are cut to their size, but the
+// key of a Get, which is passed whole and lies with the call's storage. The text a Get hands out is copied as soon as
 // the Get returns, inside the same guarded call, and a key of GetAll is pushed before its Get runs.
+//
+// A set registered under the name of another one takes its place, and the one it replaced is kept under it: it
+// comes back when the owner of the new one goes, if its own still runs.
 
 #include "runtime/script/SettingsFunctions.hpp"
 
@@ -34,11 +38,18 @@ namespace wxl::runtime::luasettings
         constexpr size_t kMaxText     = 128;
         constexpr int    kMaxSets     = 32;
 
+        /// A set another one of its name replaced, of another owner.
+        struct Under
+        {
+            const WXL_SettingsSet* set;
+            owners::Id             owner;
+        };
         struct Entry
         {
             const WXL_SettingsSet* set = nullptr;
             owners::Id             owner = owners::kCore;
-            std::string            name; ///< a copy: what Lua names the set by
+            std::string            name;  ///< a copy: what Lua names the set by
+            std::vector<Under>     under; ///< what it replaced, the oldest first
         };
         Entry       g_sets[kMaxSets];
         int         g_setCount = 0;
@@ -48,6 +59,7 @@ namespace wxl::runtime::luasettings
         struct Scratch
         {
             std::string              text;  ///< the text a Get handed out
+            std::string              key;   ///< the key of a Get, whole
             std::vector<std::string> lines; ///< the lines of WXL_Command
             uintptr_t                frame; ///< where the frame of its function lies on the stack
         };
@@ -103,6 +115,23 @@ namespace wxl::runtime::luasettings
             if (!text) return false;
             std::snprintf(out, size, "%s", text);
             return true;
+        }
+
+        /// The string argument at `index`, whole, kept in `scratch`; null without one or without memory for it.
+        __declspec(noinline) const char* KeyArg(void* state, int index, Scratch* scratch)
+        {
+            if (g_host->top(state) < index || g_host->type(state, index) != kTypeString) return nullptr;
+            const char* text = g_host->toString(state, index);
+            if (!text) return nullptr;
+            try
+            {
+                scratch->key.assign(text);
+            }
+            catch (const std::bad_alloc&)
+            {
+                return nullptr;
+            }
+            return scratch->key.c_str();
         }
 
         enum class Which { Get, Set, ApplyPreset, Save, IsAvailable };
@@ -204,17 +233,17 @@ namespace wxl::runtime::luasettings
         int __cdecl LuaGet(void* state)
         {
             Found found;
-            char  key[kMaxKey];
             char  here = 0;
-            Scratch* const scratch = SetArg(state, &found) && TextArg(state, 2, key, sizeof key) ? Take(&here) : nullptr;
+            Scratch* const scratch = SetArg(state, &found) ? Take(&here) : nullptr;
             if (!scratch)
             {
                 g_host->pushNil(state);
                 return 1;
             }
-            const size_t depth = g_depth - 1;
-            Calling      c{ found.set, Which::Get, key, nullptr, scratch, {}, 0 };
-            if (Invoke(found, c, "WXL_SettingsSet::Get") && c.answer)
+            const size_t      depth = g_depth - 1;
+            const char* const key   = KeyArg(state, 2, scratch);
+            Calling           c{ found.set, Which::Get, key, nullptr, scratch, {}, 0 };
+            if (key && Invoke(found, c, "WXL_SettingsSet::Get") && c.answer)
                 PushValue(state, c.out, scratch);
             else
                 g_host->pushNil(state);
@@ -378,8 +407,12 @@ namespace wxl::runtime::luasettings
         for (int i = 0; i < g_setCount; ++i)
             if (g_sets[i].name == set->name)
             {
-                g_sets[i].set   = set;
-                g_sets[i].owner = owner;
+                Entry& entry = g_sets[i];
+                // Another owner's stays under the new one; an owner has one set of a name, the last it registered.
+                std::erase_if(entry.under, [&](const Under& u) { return u.owner == owner; });
+                if (entry.owner != owner) entry.under.push_back(Under{ entry.set, entry.owner });
+                entry.set   = set;
+                entry.owner = owner;
                 return true;
             }
         if (g_setCount == kMaxSets) return false;
@@ -402,14 +435,25 @@ namespace wxl::runtime::luasettings
     uint32_t TakeBack(owners::Id owner)
     {
         if (owner == owners::kCore) return 0;
-        int kept = 0;
+        int      kept  = 0;
+        uint32_t taken = 0;
         for (int i = 0; i < g_setCount; ++i)
         {
-            if (g_sets[i].owner == owner) continue;
-            if (kept != i) g_sets[kept] = std::move(g_sets[i]);
+            Entry& entry = g_sets[i];
+            taken += static_cast<uint32_t>(std::erase_if(entry.under, [&](const Under& u) { return u.owner == owner; }));
+            if (entry.owner == owner)
+            {
+                ++taken;
+                // The last one it replaced whose owner still runs takes the place back; with none the name goes.
+                while (!entry.under.empty() && !owners::Running(entry.under.back().owner)) entry.under.pop_back();
+                if (entry.under.empty()) continue;
+                entry.set   = entry.under.back().set;
+                entry.owner = entry.under.back().owner;
+                entry.under.pop_back();
+            }
+            if (kept != i) g_sets[kept] = std::move(entry);
             ++kept;
         }
-        const uint32_t taken = static_cast<uint32_t>(g_setCount - kept);
         for (int i = kept; i < g_setCount; ++i) g_sets[i] = Entry{};
         g_setCount = kept;
         return taken;

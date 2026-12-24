@@ -56,6 +56,8 @@ namespace wxl::runtime::extensions
                 owners::Disable(id, "it declined to initialise (WXL_Load returned 0)");
                 return false;
             }
+            // Disabled meanwhile by a fault on a thread of its own: the log said so, and it is not loaded.
+            if (!owners::Running(id)) return false;
             WLOG_INFO("extensions: loaded '%s' %s", ext.name, ext.version.empty() ? "(no version)" : ext.version.c_str());
             // What it cost: the DLL (mapping and static initialisers), then WXL_Load (OnStart, what it attached).
             const loader::Mark end = loader::Mark::Now();
@@ -153,10 +155,22 @@ namespace wxl::runtime::extensions
             HMODULE          module = g_modules.back().module;
             const owners::Id owner  = g_modules.back().owner;
             g_modules.pop_back();
-            owners::Call(owner, "its unload", [](void* p) { FreeLibrary(*static_cast<HMODULE*>(p)); }, &module);
+            // Always made, under the guard: an extension disabled a moment ago on another thread goes too.
+            struct Freeing
+            {
+                HMODULE module;
+                bool    freed;
+            } freeing{ module, false };
+            owners::CallLast(
+                owner, "its unload",
+                [](void* p) {
+                    auto* f  = static_cast<Freeing*>(p);
+                    f->freed = FreeLibrary(f->module) != 0;
+                },
+                &freeing);
             // What it did not give back itself: only the core's own records, none of its code is called.
             owners::Retire(owner);
-            ++freed;
+            if (freeing.freed) ++freed;
         }
         if (freed) WLOG_INFO("extensions: %u unloaded, the last loaded first", freed);
         return freed;

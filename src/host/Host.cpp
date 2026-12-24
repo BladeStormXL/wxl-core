@@ -8,9 +8,9 @@
 // (WorldBridge.cpp), and one for each extension that asks for its own through wxl.ecs (EcsBridge.cpp). It gives the
 // client a call guard (set_call): a call into an extension's table runs under the owners' guard
 // (runtime/Owners.hpp), as each call the host itself makes into an extension does, and a call into the host's own
-// table is the host's code, called like the functions of this file. A fault raised inside a function of a table is
-// the client's and is let through. A line logged through a table goes to the core's log, which is safe from any
-// thread.
+// table is the host's code, called like the functions of this file. A fault raised while a function of the client
+// runs, of a table of entities or of the tables behind `get`, is the client's and is let through, whichever extension
+// called it (ClientTables.hpp). A line logged through a table goes to the core's log, which is safe from any thread.
 //
 // The client asks the host's resolver and provider of file names (StorageBridge.cpp) on any thread. An extension that
 // faults there, off the main thread, is stopped at once, and what it holds is taken back at the next frame or at the
@@ -152,6 +152,7 @@ extern "C" WXL_EXPORT void ext_host_stop(void)
     client::SetStage(nullptr);
     client::SetLog(nullptr);
     client::Unbind();
-    // A line that still arrives finds the log closed and is dropped.
+    // A line that arrives once the log is closed is dropped. Closing does not wait for a thread that is writing a
+    // line at this very moment: the file then stays open, and its lines are still written.
     wxl::log::Close("wxl-core stopped");
 }

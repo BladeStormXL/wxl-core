@@ -40,11 +40,16 @@ namespace wxl::runtime::owners
     /// returned. The core's own code runs unguarded. `what` names the call for the log ("WXL_Load").
     bool Call(Id owner, const char* what, void (*fn)(void* context), void* context);
 
+    /// The same for the last call into an owner, the one that frees its DLL: made whatever the owner's state, also
+    /// for one that was disabled on another thread and whose take-back still waits.
+    bool CallLast(Id owner, const char* what, void (*fn)(void* context), void* context);
+
 #if !defined(WXL_ARCH_X86)
-    /// For a host whose own functions an extension calls directly. The guard asks `fn` at the moment of a fault, on
-    /// the thread that faulted and before any frame is unwound: true says the fault was raised inside the host's own
-    /// code. The guard then lets it through as if it were not there: the owner is not disabled and the fault goes to
-    /// whatever is outside. `fn` only reads. Null: none.
+    /// For a host that stands on a client whose functions the extensions reach, through the host's services or
+    /// directly. The guard asks `fn` at the moment of a fault, on the thread that faulted and before any frame is
+    /// unwound: true says the fault was raised while a function of the client ran, whoever called it. The guard then
+    /// lets it through as if it were not there: the owner is not disabled, no frame of the client is unwound, and the
+    /// fault goes to whatever is outside, which ends the process when nothing is. `fn` only reads. Null: none.
     void SetHostFault(bool (*fn)());
 #endif
 

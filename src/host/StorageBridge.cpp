@@ -172,9 +172,9 @@ namespace
         p->claimed = p->fn(p->name, p->sink);
     }
 
-    /// The client's provider. Any thread, two at once. `write` null: the client asks whether the file exists, the
+    /// The client's provider. Any thread, two at once. When the client only asks whether the file exists, the
     /// providers run as usual and the bytes are dropped.
-    int Provide(const char* name, void (*write)(void* user, const void* bytes, uint32_t size), void* user)
+    int Provide(const char* name, const cf::Writer* writer)
     {
         if (!name) return 0;
         Gathered           g{ nullptr, 0, 0, false };
@@ -203,7 +203,7 @@ namespace
             claimed = 1;
         }
         // Outside every guard, with nothing of an extension on the stack.
-        if (claimed && write && g.size) write(user, g.bytes, static_cast<uint32_t>(g.size));
+        if (claimed && cf::Wants(writer) && g.size) cf::Write(writer, g.bytes, static_cast<uint32_t>(g.size));
         std::free(g.bytes);
         return claimed;
     }

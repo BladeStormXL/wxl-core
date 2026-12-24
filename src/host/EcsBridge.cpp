@@ -157,7 +157,7 @@ namespace wxl::host
     bool PublishEcs()
     {
         owners::OnDisable("tables of entities", &CloseOf);
-        owners::SetHostFault(&client::InHostCode);
+        owners::SetHostFault(&client::Faulting);
         client::SetCall(&OnCall);
         g_serving = true;
         runtime::extensions::PublishInterface(WXL_ECS_API_NAME, WXL_ECS_API_VERSION, &g_api);

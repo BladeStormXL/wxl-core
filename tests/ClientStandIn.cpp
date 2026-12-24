@@ -23,6 +23,9 @@
 //   storage-older  a client whose "files" table ends before set_provider: redirects and no provider
 //   storage-none  a client without its "files" table
 //   storage-idle  an extension that registers nothing: the client is given neither a resolver nor a provider
+//   unload-fault  an extension that faults on a thread of its own during its load, and one during the unload
+//   client-fault  the client faults inside a file read and inside a push an extension asked for: a child process
+//            ends on each
 //   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
 //   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
@@ -363,9 +366,11 @@ namespace
     int                   g_calledBack = 0;  ///< calls of a table made from inside the write of a read
 
     // A file name, as a client looks for it: the resolver, then the provider with the name it gave, then the
-    // archive. On whatever thread opens the file, two at once. Not for the code of the interface, not with the raw
-    // flag, and not for what a resolver or a provider opens itself. A resolver or a provider is put in place or
-    // removed on the main thread, outside both, and the call returns once no thread is inside the one before.
+    // archive. On whatever thread opens the file, two at once. Not with the raw flag, and not for what a resolver
+    // or a provider opens itself. For a name of the code of the interface the resolver is asked and its answer taken
+    // only when it is another such name; the provider is never asked for such a name, the one asked or the one the
+    // resolver gave. A resolver or a provider is put in place or removed on the main thread, outside both, and the
+    // call returns once no thread is inside the one before.
     const DWORD                    g_mainThread = GetCurrentThreadId();
     std::atomic<ext_file_resolver> g_resolver{ nullptr };
     std::atomic<ext_file_provider> g_provider{ nullptr };
@@ -431,17 +436,19 @@ namespace
     int Find(const char* name, uint32_t flags, std::string* bytes)
     {
         std::string asked = name;
-        if (!(flags & 1) && !t_asking && !InterfaceCode(name))
+        if (!(flags & 1) && !t_asking)
         {
             char other[260] = {};
             ++t_asking;
             ++g_inResolver;
-            if (const auto resolver = g_resolver.load(); resolver && resolver(name, other, sizeof other)) asked = other;
+            if (const auto resolver = g_resolver.load();
+                resolver && resolver(name, other, sizeof other) && (!InterfaceCode(name) || InterfaceCode(other)))
+                asked = other;
             --g_inResolver;
             Collected c;
             c.asker = g_whoRuns ? g_whoRuns() : 0;
             ++g_inProvider;
-            const auto provider = g_provider.load();
+            const auto provider = InterfaceCode(name) || InterfaceCode(asked.c_str()) ? nullptr : g_provider.load();
             const int  own      = provider ? provider(asked.c_str(), bytes ? &Collect : nullptr, &c) : 0;
             --g_inProvider;
             --t_asking;
@@ -466,8 +473,11 @@ namespace
         return found ? bytes : "<none>";
     }
 
+    bool          g_readFaults = false; ///< the client faults in its read, inside its own code
+    int* volatile g_absent     = nullptr;
     int ReadArchive(const char* name, uint32_t flags, uint32_t maxSize, void (*write)(void*, const void*, uint32_t), void* user)
     {
+        if (g_readFaults) *g_absent = 1;
         g_readFlags.push_back(flags);
         if (g_reading) ++g_calledBack;
         std::string bytes;
@@ -561,6 +571,7 @@ namespace
     std::atomic<int>      g_droppedLines{ 0 };
     thread_local int      t_hostDepth = 0;
     void (*g_lastWatch)(const ext_life*) = nullptr; ///< kept past the close of its table
+    void (*g_onClose)(const std::string& name) = nullptr; ///< told each table that was closed
     int* volatile         g_nowhere = nullptr;
 
     /// Marks a function of a table for in_host_code.
@@ -1114,6 +1125,7 @@ namespace
             t.watches.clear();
             t.fieldWatches.clear();
             t.systems.clear();
+            if (g_onClose) g_onClose(t.name);
         }
     }
     int32_t IsRunning(const ext_api* table)
@@ -1749,7 +1761,8 @@ namespace
         CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(63, 'k')), S(std::string(127, 'x')) }) == "true" &&
               Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0" && Ask("WXL_Settings_Get", { S("ta"), S("textLength") }) == "127.0");
         CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(30, 'k')), S("") }) == "true" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "30.0");
-        CHECK(Ask("WXL_Settings_Get", { S("ta"), S(std::string(90, 'k')) }) == "nil" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0");
+        // The key of a Get is passed whole.
+        CHECK(Ask("WXL_Settings_Get", { S("ta"), S(std::string(90, 'k')) }) == "nil" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "90.0");
         CHECK(Ask("WXL_Settings_Set", { S("ta"), S(std::string(30, 'k')), S("") }) == "true" &&
               Ask("WXL_Settings_ApplyPreset", { S("ta"), S(std::string(90, 'p')) }) == "false" && Ask("WXL_Settings_Get", { S("ta"), S("keyLength") }) == "63.0");
         // A text a set hands out is not cut.
@@ -1822,12 +1835,23 @@ namespace
               Ask("WXL_Settings_ApplyPreset", { S("ta"), S("high") }) == "false" && Ask("WXL_Settings_Save", { S("ta") }) == "false" &&
               Ask("WXL_Settings_IsAvailable", { S("ta") }) == "true");
 
+        // A set registered under the name of another owner's, an extension's and the core's: the new one answers, in
+        // the same place, and the list is as long as before.
+        const std::string declared = Ask("WXL_Settings_GetAll", { S("scripted-a") });
+        CHECK(Ask("TB_Shadow", { S("ta") }) == "true" && Ask("TB_Shadow", { S("scripted-a") }) == "true" &&
+              Ask("TB_Shadow", { S("ta") }) == "true");
+        CHECK(Ask("WXL_Settings_Get", { S("scripted-a"), S("Times") }) == "9.0" && Ask("WXL_Settings_Get", { S("ta"), S("only") }) == "9.0" &&
+              Call("WXL_Settings_List").Printed() == full.Printed());
+
         // A callback that faults: false, that extension alone disabled, its sets gone, nothing of it called again.
-        // The set made of its declared settings is the core's and stays, as its lines of /wxl do.
+        // The set made of its declared settings is the core's and stays, as its lines of /wxl do. The sets it
+        // had registered over another's are gone too, and the ones they replaced are back.
         {
             CHECK(Ask("WXL_Settings_Set", { S("tb"), S("crash"), fakelua::Boolean(true) }) == "false");
             CHECK(Logged("extensions: 'scripted-b' is disabled: an access violation writing 0x00000000 at 0x") &&
-                  Logged(" in WXL_SettingsSet::Set; taken back:") && Logged(", 29 settings sets"));
+                  Logged(" in WXL_SettingsSet::Set; taken back:") && Logged(", 31 settings sets"));
+            CHECK(Ask("WXL_Settings_GetAll", { S("scripted-a") }) == declared && Ask("WXL_Settings_Get", { S("ta"), S("only") }) == "7.0" &&
+                  SelfOf("scripted-a.dll") == 0);
             CHECK(SelfOf("scripted-a.dll") == 0 && g.stack.empty() && !g_jump);
             CHECK(Ask("WXL_Settings_List") == "{1.0='scripted-a',2.0='ta',3.0='scripted-b',}");
             CHECK(Ask("WXL_Settings_Get", { S("tb"), S("flag") }) == "nil" && Ask("WXL_Settings_IsAvailable", { S("tb") }) == "false" &&
@@ -2143,6 +2167,21 @@ namespace
             CHECK(FileExists("Stored\\stored-a\\from.txt", 0) == 1 && FileExists("Stored\\stored-a\\empty.txt", 0) == 1);
             CHECK(FileExists("Stored\\nobody.txt", 0) == 0);
         }
+        // The code of the interface. A redirect is asked, and answered with another file of that code it is followed;
+        // with a file that is not, the client keeps the name it asked. The provider is never asked: not for the name
+        // asked, not for the one the redirect gave, and not when a redirect leads into that code from outside.
+        {
+            g_archive["Interface\\FrameXML\\stored-a-asked.lua"]  = "asked";
+            g_archive["Interface\\GlueXML\\stored-a-given.lua"]   = "given";
+            g_archive["Interface\\FrameXML\\stored-a-out.lua"]    = "out";
+            g_archive["Interface\\FrameXML\\stored-a-inside.lua"] = "inside";
+            const uint32_t redirects = Told("stored-a", 1), provides = Told("stored-a", 2);
+            CHECK(Opened("Interface\\FrameXML\\stored-a-asked.lua", &how) == "given" && how == 1);
+            CHECK(Opened("Interface\\FrameXML\\stored-a-out.lua", &how) == "out" && how == 1);
+            CHECK(Opened("Stored\\stored-a\\into-code.txt", &how) == "inside" && how == 1);
+            CHECK(FileExists("Interface\\GlueXML\\stored-a-given.lua", 0) == 1);
+            CHECK(Told("stored-a", 1) == redirects + 4 && Told("stored-a", 2) == provides);
+        }
         // A provider that reads through wxl.files: on the main thread it is answered, on another it is not.
         CHECK(Opened("Stored\\stored-a\\copy.txt") == "hello");
         CHECK(OpenOnThread("Stored\\stored-a\\copy.txt").how == 0);
@@ -2253,7 +2292,8 @@ namespace
         return 0;
     }
 
-    /// The client closes, from inside a world, while one of its threads is inside a provider.
+    /// The client closes, from inside a world, while one of its threads is inside a provider, which faults when it
+    /// is let go: its extension is disabled on that thread while the closing stage waits for it.
     void StorageEnd()
     {
         StageStored("stored-a");
@@ -2283,10 +2323,21 @@ namespace
         // The closing stage returns once that thread is out, and only then do the DLLs go.
         g_stage(3);
         CHECK(g_inProvider.load() == 0 && g_withdrawnLoaded && g_setWrong == 0 && g_writeWrong == 0);
-        CHECK(inside && WaitForSingleObject(inside, 20000) == WAIT_OBJECT_0 && held.bytes == "held" && held.how == 2);
+        CHECK(inside && WaitForSingleObject(inside, 20000) == WAIT_OBJECT_0 && held.bytes == "<none>" && held.how == 0);
         CHECK(later && WaitForSingleObject(later, 20000) == WAIT_OBJECT_0);
         CHECK(g_resolverSets == 2 && g_providerSets == 2 && !g_resolver.load() && !g_provider.load());
-        CHECK(!GetModuleHandleA("stored-a.dll") && !GetModuleHandleA("stored-m.dll") && !Logged("is disabled"));
+        // The fault came while the client was asked to forget the provider: what stored-a held was taken back after
+        // that, on the main thread, with its DLL still loaded; then both DLLs went.
+        CHECK(Count("is disabled") == 1 &&
+              Has(LineWith("extensions: 'stored-a' is disabled: an access violation"),
+                  " in a provider of wxl.storage; what it holds is taken back on the main thread"));
+        CHECK(Has(LineWith("extensions: 'stored-a', disabled on another thread: taken back: "), "1 redirects, 1 providers"));
+        CHECK(LoggedInOrder("extensions: 'stored-a', disabled on another thread: taken back: ", "unloaded, the last loaded first"));
+        {
+            WorldTable* t = TableNamed("stored-a");
+            CHECK(t && !t->open && t->closes == 1 && t->closedLoaded && g_offThread == 0);
+        }
+        CHECK(!GetModuleHandleA("stored-a.dll") && !GetModuleHandleA("stored-m.dll") && Logged("extensions: 2 unloaded, the last loaded first"));
         // The world was left first, with the redirect and the provider still asked.
         CHECK(Count("stored-a: world leave: read 0, to of stored-a") == 1);
         CHECK(LoggedInOrder("stored-a: world leave: read 0, to of stored-a", "unloaded, the last loaded first"));
@@ -2370,6 +2421,90 @@ namespace
         CHECK(!Has(LineWith("extensions: 'stored-n' ends; taken back: "), "redirects"));
         g_stop();
         CHECK(FreeLibrary(g_dll));
+    }
+
+    // ---- a fault on another thread during the load and the unload ----
+
+    int  g_faultStatus = -2;
+    bool g_firstGone   = false; ///< the DLL of stored-y was freed when stored-w faulted
+    void FaultStoredW(const std::string& closed)
+    {
+        if (closed != "stored-y") return;
+        g_firstGone = !GetModuleHandleA("stored-y.dll");
+        const auto fault = Export<int (*)()>("stored-w", "Test_FaultOnThread");
+        g_faultStatus    = fault ? fault() : -3;
+    }
+
+    void UnloadFault()
+    {
+        for (const char* name : { "stored-l", "stored-w", "stored-y" }) StageStored(name);
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        // stored-l faulted on a thread of its own before its load returned: disabled, not loaded, not counted.
+        CHECK(Has(LineWith("extensions: 'stored-l' is disabled: an access violation"),
+                  "; what it holds is taken back on the main thread"));
+        CHECK(!Logged("extensions: loaded 'stored-l'") && Logged("extensions: loaded 'stored-w'") &&
+              Logged("extensions: loaded 'stored-y'") && Logged("extensions: 2 loaded at engine start"));
+        Frame();
+        CHECK(Has(LineWith("extensions: 'stored-l', disabled on another thread: taken back: "), "1 redirects, 1 providers"));
+        // stored-y goes first. Once its DLL is freed, stored-w faults on a thread of its own: the unload is past its
+        // late take-back, and stored-w must still be freed.
+        g_onClose = &FaultStoredW;
+        g_stage(3);
+        g_onClose = nullptr;
+        CHECK(g_faultStatus == WXL_E_EXPIRED);
+        CHECK(Has(LineWith("extensions: 'stored-w' is disabled: an access violation"),
+                  "; what it holds is taken back on the main thread"));
+        CHECK(g_firstGone);
+        CHECK(!GetModuleHandleA("stored-w.dll") && !GetModuleHandleA("stored-l.dll") && !GetModuleHandleA("stored-y.dll"));
+        CHECK(Logged("extensions: 3 unloaded, the last loaded first"));
+        // What it held was taken back at its end, on the main thread.
+        CHECK(Has(LineWith("extensions: 'stored-w' ends; taken back: "), "1 redirects, 1 providers"));
+        WorldTable* t = TableNamed("stored-w");
+        CHECK(t && !t->open && t->closes == 1 && g_offThread == 0);
+        g_stop();
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    // ---- a fault of the client's own, inside a function an extension called ----
+
+    bool g_pushFaults = false;
+    void FaultingPush(void* state, double value)
+    {
+        if (g_pushFaults) *g_absent = 1;
+        fakelua::PushNumber(state, value);
+    }
+
+    /// The child of ClientFault. A script error and a fault of an extension first: both are held as before. Then the
+    /// client faults inside a function an extension called from its script function, a file read or a push: the
+    /// fault is the client's, nothing catches it and this process ends there.
+    void ClientFaultChild(bool push)
+    {
+        g_archive["Data\\note.txt"] = "hello";
+        StageScripted("scripted-a");
+        StageScripted("scripted-b");
+        g_lua.push_number = &FaultingPush;
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        BuildInterface(1, { "SHOW" }, "Interface\\GlueXML\\GlueXML.toc");
+        CHECK(Call("TA_Fail", { fakelua::String("boom") }).Printed() == "error Test.lua:7: boom");
+        CHECK(Call("TB_Crash").raised && Logged("extensions: 'scripted-b' is disabled: an access violation"));
+        CHECK(Call("TA_ReadFile", { fakelua::String("Data\\note.txt"), fakelua::Number(64) }).Printed() == "0.0,'hello'");
+        std::printf("the client faults now, %d failure(s) before\n", g_failures);
+        if (push)
+        {
+            g_pushFaults = true;
+            Call("TA_Add", { fakelua::Number(2), fakelua::Number(3) });
+        }
+        else
+        {
+            g_readFaults = true;
+            Call("TA_ReadFile", { fakelua::String("Data\\note.txt"), fakelua::Number(64) });
+        }
+        std::printf("FAIL the fault of the client was caught\n");
+        ExitProcess(3);
     }
 
     /// The child of EntitiesClientFault: the client faults inside a function of a table an extension called from its
@@ -2461,7 +2596,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|storage|storage-end|storage-older|storage-none|storage-idle|given> "
+                    "client-fault|refused|missing|older|settings|storage|storage-end|storage-older|storage-none|storage-idle|unload-fault|client-fault|given> "
                     "<WarcraftXL.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -2535,6 +2670,23 @@ int main(int argc, char** argv)
     else if (mode == "storage-older") StorageOlder();
     else if (mode == "storage-none") StorageNone();
     else if (mode == "storage-idle") StorageIdle();
+    else if (mode == "unload-fault") UnloadFault();
+    else if (mode == "client-fault")
+    {
+        // Nothing catches either fault: each child ends on it. Its log holds the extension that faulted before,
+        // disabled, and not the one whose call the client faulted in.
+        for (const char* child : { "client-fault-read-child", "client-fault-push-child" })
+        {
+            const DWORD code = RunChild(child, dll, g_root + "\\" + child);
+            std::printf("%s ended with 0x%08lX\n", child, code);
+            const std::string log = ReadFile(g_root + "\\" + child + "\\Logs\\wxl-core.log");
+            CHECK(code == 0xC0000005);
+            CHECK(log.find("extensions: 'scripted-b' is disabled") != std::string::npos &&
+                  log.find("extensions: 'scripted-a' is disabled") == std::string::npos);
+        }
+    }
+    else if (mode == "client-fault-read-child") ClientFaultChild(false);
+    else if (mode == "client-fault-push-child") ClientFaultChild(true);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

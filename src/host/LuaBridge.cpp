@@ -158,38 +158,43 @@ namespace
         return wxl::runtime::luasettings::Add(set, owners::Current()) ? 1 : 0;
     }
 
-    int __cdecl ApiArgCount(void* state) { return lua::Top(state); }
-    int __cdecl ApiType(void* state, int i) { return lua::Type(state, i); }
-    double __cdecl ApiToNumber(void* state, int i) { return lua::ToNumber(state, i); }
-    const char* __cdecl ApiToString(void* state, int i) { return lua::ToLString(state, i, nullptr); }
-    int __cdecl ApiToBoolean(void* state, int i) { return lua::ToBoolean(state, i) ? 1 : 0; }
-    void __cdecl ApiPushNil(void* state) { lua::PushNil(state); }
-    void __cdecl ApiPushNumber(void* state, double v) { lua::PushNumber(state, v); }
+    // A fault of the client on what an extension hands it is the client's and ends it: a script state that is null
+    // is refused here, where the test costs nothing.
+    int __cdecl ApiArgCount(void* state) { return state ? lua::Top(state) : 0; }
+    int __cdecl ApiType(void* state, int i) { return state ? lua::Type(state, i) : 0; }
+    double __cdecl ApiToNumber(void* state, int i) { return state ? lua::ToNumber(state, i) : 0; }
+    const char* __cdecl ApiToString(void* state, int i) { return state ? lua::ToLString(state, i, nullptr) : nullptr; }
+    int __cdecl ApiToBoolean(void* state, int i) { return state && lua::ToBoolean(state, i) ? 1 : 0; }
+    void __cdecl ApiPushNil(void* state) { if (state) lua::PushNil(state); }
+    void __cdecl ApiPushNumber(void* state, double v) { if (state) lua::PushNumber(state, v); }
     void PushText(void* state, const char* v) { lua::PushLString(state, v ? v : "", v ? std::strlen(v) : 0); }
-    void __cdecl ApiPushString(void* state, const char* v) { PushText(state, v); }
-    void __cdecl ApiPushBoolean(void* state, int v) { lua::PushBoolean(state, v != 0); }
-    void __cdecl ApiNewTable(void* state) { lua::CreateTable(state, 0, 0); }
+    void __cdecl ApiPushString(void* state, const char* v) { if (state) PushText(state, v); }
+    void __cdecl ApiPushBoolean(void* state, int v) { if (state) lua::PushBoolean(state, v != 0); }
+    void __cdecl ApiNewTable(void* state) { if (state) lua::CreateTable(state, 0, 0); }
 
     /// t[key] = value on the table at the top: key and value pushed above it, then a raw set at -3.
     void __cdecl ApiSetFieldNumber(void* state, const char* key, double v)
     {
+        if (!state) return;
         PushText(state, key);
         lua::PushNumber(state, v);
         lua::RawSet(state, -3);
     }
     void __cdecl ApiSetFieldString(void* state, const char* key, const char* v)
     {
+        if (!state) return;
         PushText(state, key);
         PushText(state, v);
         lua::RawSet(state, -3);
     }
     void __cdecl ApiSetFieldBoolean(void* state, const char* key, int v)
     {
+        if (!state) return;
         PushText(state, key);
         lua::PushBoolean(state, v != 0);
         lua::RawSet(state, -3);
     }
-    void __cdecl ApiError(void* state, const char* message) { lua::Error(state, message ? message : "error"); }
+    void __cdecl ApiError(void* state, const char* message) { if (state) lua::Error(state, message ? message : "error"); }
 
     const WXL_LuaApi g_api = {
         sizeof(WXL_LuaApi), WXL_LUA_API_VERSION, &ApiRegisterFunction, &ApiRegisterSettings, &ApiArgCount,

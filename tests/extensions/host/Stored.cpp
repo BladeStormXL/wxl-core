@@ -2,8 +2,9 @@
 // Test extension with hand-written entry points, for a host that serves wxl.storage. Staged under several folder
 // names, its name is its file's. It registers one redirect and one provider, which answer for the names under
 // "Stored\<its name>\" and "Stored\shared\", a transform twice, and both again from another thread; one whose name
-// ends with "n" registers nothing, one with "m" seventy of each, one with "o" its provider twice. It also holds what
-// a disable takes back through the client: a table of entities, a message handler, a subscription.
+// ends with "n" registers nothing, one with "m" seventy of each, one with "o" its provider twice, and one with "l"
+// faults on a thread of its own before its load returns. It also holds what a disable takes back through the client:
+// a table of entities, a message handler, a subscription.
 
 #include "wxl/abi/Ecs.h"
 #include "wxl/abi/Files.h"
@@ -26,6 +27,7 @@ namespace
     const WXL_EcsTable*   g_table   = nullptr;
     char                  g_name[64] = "stored";
     char                  g_letter  = 'x';
+    uint32_t              g_self    = 0;
     int* volatile         g_null    = nullptr;
 
     std::atomic<uint32_t> g_redirects{ 0 }, g_provides{ 0 }, g_handled{ 0 }, g_strays{ 0 };
@@ -64,11 +66,31 @@ namespace
         return 1;
     }
 
+    /// What follows "<folder>\<its name>-" in `name`, or null.
+    const char* Code(const char* name, const char* folder)
+    {
+        char         prefix[96];
+        const size_t length = size_t(std::snprintf(prefix, sizeof prefix, "%s\\%s-", folder, g_name));
+        return std::strncmp(name, prefix, length) == 0 ? name + length : nullptr;
+    }
+
     int __cdecl Redirect(const char* name, char* out, uint32_t capacity)
     {
         ++g_redirects;
         const char* own    = Under(name, g_name);
         const char* shared = Under(name, "shared");
+        // The code of the interface: to another file of it, to a file that is not, and from outside into it.
+        if (Is(Code(name, "Interface\\FrameXML"), "asked.lua"))
+        {
+            std::snprintf(out, capacity, "Interface\\GlueXML\\%s-given.lua", g_name);
+            return 1;
+        }
+        if (Is(Code(name, "Interface\\FrameXML"), "out.lua")) return ToOwn(out, capacity);
+        if (Is(own, "into-code.txt"))
+        {
+            std::snprintf(out, capacity, "Interface\\FrameXML\\%s-inside.lua", g_name);
+            return 1;
+        }
         if (Is(own, "from.txt") || Is(shared, "from.txt")) return ToOwn(out, capacity);
         if (Is(own, "fault-redirect.txt"))
         {
@@ -98,6 +120,12 @@ namespace
         ++g_provides;
         const char* own    = Under(name, g_name);
         const char* shared = Under(name, "shared");
+        // Never asked for the code of the interface: it would claim it.
+        if (Code(name, "Interface\\FrameXML") || Code(name, "Interface\\GlueXML"))
+        {
+            Write(sink, "provided");
+            return 1;
+        }
         if (Is(own, "to.txt"))
         {
             Write(sink, "to of ");
@@ -122,7 +150,8 @@ namespace
             SetEvent(g_entered);
             WaitForSingleObject(g_release, 10000);
             Write(sink, "held");
-            return 1;
+            // Faults once it is let go, with the client's thread still inside it.
+            *g_null = 1;
         }
         // Waits for a second thread to be inside with it.
         if (Is(own, "slow.txt"))
@@ -162,6 +191,23 @@ namespace
     {
         ++g_strays;
         return 0;
+    }
+
+    void __cdecl Fault(void*) { *g_null = 1; }
+    DWORD WINAPI FaultThread(void* status)
+    {
+        *static_cast<int*>(status) = g_api->Run(g_self, &Fault, nullptr);
+        return 0;
+    }
+    /// A fault in this extension's code on a thread of its own, under the core's guard; what Run answered.
+    int FaultOnThread()
+    {
+        int          status = -1;
+        const HANDLE thread = CreateThread(nullptr, 0, &FaultThread, &status, 0, nullptr);
+        if (!thread) return -1;
+        WaitForSingleObject(thread, 10000);
+        CloseHandle(thread);
+        return status;
     }
 
     DWORD WINAPI RegisterThread(void*)
@@ -214,6 +260,7 @@ extern "C"
     /// 1 once a thread is inside the provider for hold.txt.
     WXL_EXPORT int Test_Entered() { return WaitForSingleObject(g_entered, 10000) == WAIT_OBJECT_0; }
     WXL_EXPORT void Test_Release() { SetEvent(g_release); }
+    WXL_EXPORT int Test_FaultOnThread() { return FaultOnThread(); }
 
     WXL_EXPORT const WXL_PluginInfo* __cdecl WXL_Query(void)
     {
@@ -224,6 +271,7 @@ extern "C"
     WXL_EXPORT int __cdecl WXL_Load(const WXL_Api* api)
     {
         g_api     = api;
+        g_self    = api->Self();
         g_entered = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         g_release = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         g_storage = static_cast<const WXL_StorageApi*>(api->GetInterface("wxl.storage", WXL_STORAGE_API_VERSION));
@@ -258,6 +306,7 @@ extern "C"
         }
         api->Log(WXL_LOG_INFO, g_name, "loaded: %d of each registered, a table of entities %s", times,
                  g_table ? "open" : "not open");
+        if (g_letter == 'l') FaultOnThread();
         return 1;
     }
 }
