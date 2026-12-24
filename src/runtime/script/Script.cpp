@@ -4,6 +4,7 @@
 
 #include "common/Log.hpp"
 #include "runtime/script/Interface.hpp"
+#include "runtime/script/LuaValues.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -11,11 +12,12 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace wxl::runtime::script
 {
-    /// A value of a result, with its own copy of a string's bytes.
+    /// A value of a result, with its own copy of a string's bytes, or of a table's list.
     struct Held
     {
         int32_t     type    = 0;
@@ -23,6 +25,7 @@ namespace wxl::runtime::script
         double      number  = 0;
         std::string text;
         uint64_t    handle = 0;
+        luavalues::Copy table;
     };
 
     struct Type;
@@ -96,6 +99,8 @@ namespace wxl::runtime::script
         std::vector<uint64_t> g_ended;
         bool                  g_toldObjects = false, g_toldTables = false;
 
+        std::unordered_set<std::string> g_toldLists; ///< whose refused list the log has named
+
         bool Serving() { return g_host && iface::IsMainThread(); }
 
         /// The call whose function runs now, innermost: the only one that answers. A call kept by its function and
@@ -112,7 +117,17 @@ namespace wxl::runtime::script
             return c && c == g_running && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
         }
 
-        void Hold(Held& held, const WXL_ScriptValue& value)
+        /// Says once for a name that a list it gave is no table.
+        void TellRefused(const char* name)
+        {
+            if (!g_toldLists.insert(name).second) return;
+            WLOG_WARN("script: %s gave a table whose list is refused (not one whole value, a key or a depth no table takes, or "
+                      "no memory for it): nil is passed",
+                      name);
+        }
+
+        /// Copies a value of the extension's; `name` is what the log calls the function that gave it.
+        void Hold(Held& held, const WXL_ScriptValue& value, const char* name)
         {
             const bool text = value.type == 4 && value.bytes;
             held.type       = value.type;
@@ -120,8 +135,14 @@ namespace wxl::runtime::script
             held.number     = value.number;
             held.handle     = value.handle;
             held.text.assign(text ? value.bytes : "", text ? value.size : 0);
+            if (value.type != WXL_SCRIPT_TABLE) return;
+            if (luavalues::CopyList(held.table, reinterpret_cast<const WXL_LuaValue*>(value.bytes), value.size)) return;
+            held.type = 0;
+            TellRefused(name);
         }
 
+        /// Pushes the value, nil for one that cannot be pushed: one value in every case. A table is built in a protected
+        /// call of its own, so an error raised while it is built leaves nil in its place and the values after it follow.
         void PushHeld(void* state, const Held& held)
         {
             switch (held.type)
@@ -134,6 +155,9 @@ namespace wxl::runtime::script
                     break;
                 case WXL_SCRIPT_OBJECT:
                     if (!held.handle || !g_host->ObjectPush || !g_host->ObjectPush(state, held.handle)) g_host->PushNil(state);
+                    break;
+                case WXL_SCRIPT_TABLE:
+                    if (!luavalues::PushCopy(state, held.table)) g_host->PushNil(state);
                     break;
                 default: g_host->PushNil(state); break;
             }
@@ -245,7 +269,7 @@ namespace wxl::runtime::script
             if (!c) return;
             if (!values) count = 0;
             if (c->results.size() < count) c->results.resize(count);
-            for (uint32_t i = 0; i < count; ++i) Hold(c->results[i], values[i]);
+            for (uint32_t i = 0; i < count; ++i) Hold(c->results[i], values[i], c->entry->name.c_str());
             c->count   = count;
             c->outcome = Outcome::Returned;
         }
@@ -355,7 +379,8 @@ namespace wxl::runtime::script
             pushing->count = 0;
             if (!values) count = 0;
             if (pushing->values.size() < count) pushing->values.resize(count);
-            for (uint32_t i = 0; i < count; ++i) Hold(pushing->values[i], values[i]);
+            const char* const name = g_running ? g_running->entry->name.c_str() : owners::Name(kept->owner);
+            for (uint32_t i = 0; i < count; ++i) Hold(pushing->values[i], values[i], name);
             pushing->count = count;
             // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
             // table of kept functions is held over it; the records of arguments never move.
@@ -406,6 +431,30 @@ namespace wxl::runtime::script
             }
             if (kept->host) g_host->Drop(kept->host);
             g_kept.erase(function);
+        }
+
+        // ---- the table: a text of the interface -------------------------------------------------------------------
+
+        int __cdecl ApiGlobalText(WXL_ScriptCall* call, const char* name, char* buffer, uint32_t capacity, uint32_t* size)
+        {
+            if (buffer && capacity) buffer[0] = '\0';
+            if (size) *size = 0;
+            const Call* c = Of(call);
+            if (!c || !name || !g_host->Global) return 0;
+            // The name is read here first: a bad pointer faults in the extension's own call, with no frame of the client
+            // on the stack. Nothing of the text is kept: the next read asks the client again, which tells its security.
+            const size_t nameSize = std::strlen(name);
+            size_t       length   = 0;
+            const char*  bytes    = g_host->Global(c->head.state, name, nameSize, &length);
+            if (!bytes) return 0;
+            if (buffer && capacity)
+            {
+                const size_t copied = length < capacity ? length : capacity - 1;
+                std::memcpy(buffer, bytes, copied);
+                buffer[copied] = '\0';
+            }
+            if (size) *size = static_cast<uint32_t>(length);
+            return 1;
         }
 
         // ---- the table: objects -----------------------------------------------------------------------------------
@@ -527,7 +576,7 @@ namespace wxl::runtime::script
             &ApiWidgetVisible,     &ApiWidgetRect,         &ApiWidgetScale,   &ApiWidgetAlpha, &ApiFunctionAlive,
             &ApiFunctionCall,      &ApiFunctionDrop,       &ApiObjectType,    &ApiObjectNew,   &ApiObject,
             &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease, &ApiFunctionIs,
-            &ApiFunctionForward,
+            &ApiFunctionForward,  &ApiGlobalText,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.
@@ -748,5 +797,6 @@ namespace wxl::runtime::script
         g_made.clear();
         g_ended.clear();
         g_types.clear();
+        g_toldLists.clear();
     }
 }

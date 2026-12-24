@@ -102,6 +102,12 @@ namespace wxl::runtime::script
         /// Whether `extra` more values can be pushed on `state` from here, asked before the first push of a list: a
         /// function the client calls is sure of 20 slots only. It raises nothing but Lua's memory error.
         int (*Room)(void* state, int extra);
+
+        /// The bytes of the global `name`, a string: null for one that is absent or of another type. Null member for a
+        /// client that reads no global. It is read raw and raises nothing but Lua's memory error, and the security the
+        /// value has is told to the code that runs, as when a script reads it: what the call's script does next is an
+        /// addon's when the value is. Valid until anything else is asked of the script state.
+        const char* (*Global)(void* state, const char* name, size_t nameSize, size_t* size);
     };
 
     /// Names the host, null for none: the service then answers nothing. Registers what a disabled extension gives

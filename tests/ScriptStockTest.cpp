@@ -19,12 +19,14 @@
 
 #include "engine/hook/Hook.hpp"
 #include "engine/script/LuaRegistry.hpp"
+#include "engine/script/LuaValuesSeams.hpp"
 #include "engine/script/ScriptSeams.hpp"
 #include "engine/script/Taint.hpp"
 #include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
+#include "wxl/LuaValues.hpp"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/CScriptObject.hpp"
 #include "wxl/offsets/CScriptRegion.hpp"
@@ -37,6 +39,7 @@
 #include "wxl/offsets/free/lua.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -491,6 +494,128 @@ namespace
         api->Return(g_outer, &wrong, 1);
         api->Fail(g_outer, "wrong");
     }
+    // ---- tables, and the text of a global -----------------------------------------------------------------------
+    WXL_ScriptValue Tab(const WXL_LuaValue* list, uint32_t count)
+    {
+        WXL_ScriptValue v{};
+        v.type  = WXL_SCRIPT_TABLE;
+        v.bytes = reinterpret_cast<const char*>(list);
+        v.size  = count;
+        return v;
+    }
+    WXL_ScriptValue Tab(const wxl::LuaList& list) { return Tab(list.Data(), list.Size()); }
+    WXL_LuaValue Entry(int type, uint32_t pairs = 0, double number = 0)
+    {
+        WXL_LuaValue v{};
+        v.type   = type;
+        v.pairs  = pairs;
+        v.number = number;
+        return v;
+    }
+    /// {name = "a\0b", ["in"] = {4, 8, deep = {x = true}}}; the strings are the list's own.
+    void Nested(wxl::LuaList& list)
+    {
+        list.BeginTable().Key("name").String(std::string_view("a\0b", 3)).Key("in");
+        list.BeginTable().Number(4).Number(8).Key("deep").BeginTable().Key("x").Boolean(true).EndTable().EndTable().EndTable();
+    }
+    /// A table, a number, an empty table, an array: the lists are gone, and written over, before the function returns.
+    void __cdecl XTables(WXL_ScriptCall* call)
+    {
+        wxl::LuaList first, empty, array;
+        Nested(first);
+        empty.BeginTable().EndTable();
+        array.BeginTable().Number(2).String("two").Number(3).EndTable();
+        std::vector<WXL_LuaValue> list(array.Data(), array.Data() + array.Size());
+        char                      two[] = "two";
+        for (WXL_LuaValue& v : list)
+            if (v.type == 4) v.bytes = two;
+        const WXL_ScriptValue v[] = { Tab(first), Num(5), Tab(empty), Tab(list.data(), static_cast<uint32_t>(list.size())) };
+        api->Return(call, v, 4);
+        std::memset(two, '!', 3);
+        std::memset(list.data(), 0xFF, list.size() * sizeof list[0]);
+    }
+    /// X_Refused(n): 1, a list PushValue refuses, 3.
+    void __cdecl XRefused(WXL_ScriptCall* call)
+    {
+        std::vector<WXL_LuaValue> list;
+        switch (static_cast<int>(api->Number(call, 1)))
+        {
+            case 0: list = { Entry(5, 1), Entry(3, 0, 1) }; break;               // a pair cut short
+            case 1: list = { Entry(5), Entry(0) }; break;                        // two values
+            case 2: list = { Entry(5, 1), Entry(0), Entry(3) }; break;           // a nil key
+            case 3: list = { Entry(5, 1), Entry(3, 0, std::nan("")), Entry(3) }; break;
+            case 4: list = { Entry(5, 1), Entry(5), Entry(3) }; break;           // a table as a key
+            default: list = { Entry(6) }; break;                                 // a function
+        }
+        const WXL_ScriptValue v[] = { Num(1), Tab(list.data(), static_cast<uint32_t>(list.size())), Num(3) };
+        api->Return(call, v, 3);
+    }
+    /// X_Deep(depth): tables in tables.
+    void __cdecl XDeep(WXL_ScriptCall* call)
+    {
+        const int    depth = static_cast<int>(api->Number(call, 1));
+        wxl::LuaList list;
+        for (int i = 0; i < depth; ++i) list.BeginTable();
+        for (int i = 0; i < depth; ++i) list.EndTable();
+        const WXL_ScriptValue v[] = { Tab(list), Bool(true) };
+        api->Return(call, v, 2);
+    }
+    /// X_Wide(count, how): one table of `count` values (0), or `count` tables of one (1).
+    void __cdecl XWide(WXL_ScriptCall* call)
+    {
+        const int    count = static_cast<int>(api->Number(call, 1));
+        wxl::LuaList wide, one;
+        wide.BeginTable();
+        for (int i = 0; i < count; ++i) wide.Number(i);
+        wide.EndTable();
+        one.BeginTable().Number(2).EndTable();
+        const std::vector<WXL_ScriptValue> values(api->Number(call, 2) ? static_cast<size_t>(count) : 1, api->Number(call, 2) ? Tab(one) : Tab(wide));
+        api->Return(call, values.data(), static_cast<uint32_t>(values.size()));
+    }
+    /// The function kept gets a table and a number, by a call, then with the call's own arguments after them.
+    void __cdecl XTableTo(WXL_ScriptCall* call)
+    {
+        wxl::LuaList list;
+        Nested(list);
+        const WXL_ScriptValue given[] = { Tab(list), Num(5) };
+        const WXL_ScriptValue v[]     = { Bool(api->FunctionCall(g_heard, given, 2) != 0), Bool(api->FunctionForward(g_heard, given, 2, call, 1) != 0) };
+        api->Return(call, v, 2);
+    }
+    void __cdecl XEndTable(WXL_ScriptCall* call)
+    {
+        wxl::LuaList list;
+        Nested(list);
+        const WXL_ScriptValue v = Tab(list);
+        api->Return(call, &v, 1);
+        api->FunctionCall(g_heard, nullptr, 0);
+        api->Return(call, &v, 1);
+        g_noted = "text " + std::to_string(api->GlobalText(call, "n1", nullptr, 0, nullptr));
+    }
+    /// X_Text(name, capacity): what GlobalText answers, the text cut to the capacity, the whole size, whether the call
+    /// is still the client's own code's.
+    void __cdecl XText(WXL_ScriptCall* call)
+    {
+        char                  buffer[32];
+        uint32_t              size = 77, ignored = 0;
+        const char*           name = api->Text(call, 1, &ignored);
+        std::memset(buffer, '#', sizeof buffer);
+        const uint32_t        capacity = api->Count(call) > 1 ? static_cast<uint32_t>(api->Number(call, 2)) : 31;
+        const int             answer   = api->GlobalText(call, name, buffer, capacity, &size);
+        const bool            whole    = api->GlobalText(call, name, nullptr, 0, nullptr) == answer && buffer[capacity] == '#';
+        const WXL_ScriptValue v[]      = { Num(answer), Str(capacity ? buffer : "-"), Num(size), Bool(api->Secure(call) != 0), Bool(whole) };
+        api->Return(call, v, 5);
+    }
+    void __cdecl XTextFail(WXL_ScriptCall* call)
+    {
+        api->GlobalText(call, "Theirs", nullptr, 0, nullptr);
+        api->Fail(call, "after the read");
+    }
+    void __cdecl XTextOuter(WXL_ScriptCall*)
+    {
+        char buffer[8] = "#";
+        g_inner = std::to_string(api->GlobalText(g_outer, "Theirs", buffer, sizeof buffer, nullptr)) + buffer;
+    }
+
     /// A plain C function of the script state: the taint each of its arguments carries, which a copy with a scope
     /// open tells (lua_pushvalue 0x0084DE50), then the taint it was entered under.
     int __cdecl Probe(void* state)
@@ -716,7 +841,7 @@ int main(int argc, char** argv)
     wxl::runtime::iface::MainThread();
     // The seams first: the client checks every function it runs protected (luaD_rawrunprotected 0x00855AF0), the
     // one that opens a state included, and its own check ends the process here.
-    CHECK(wxl::script::InstallSeams() && wxl::script::InstallScriptSeams());
+    CHECK(wxl::script::InstallSeams() && wxl::script::InstallLuaValuesSeams() && wxl::script::InstallScriptSeams());
     CHECK(wxl::script::AllowCallback(&ErrorHandler));
     OpenState();
     CHECK(g_state != nullptr && gs::Context() == g_state);
@@ -1218,6 +1343,43 @@ int main(int argc, char** argv)
         CHECK(Run("local bad = n0 for i = n1, rounds do collectgarbage('restart') Armed = true local ok, why = pcall(X_FailA) "
                   "Armed = false if ok or why ~= Expect then bad = bad + n1 end end return bad") == "0");
 
+        // A table made for a result while a finalizer calls another added function that answers one: each script gets
+        // its own, whole. A finalizer that raises in the middle of it leaves nil in the table's place, and the value
+        // after it keeps its own.
+        owners::Run(g_owner, "tables", [] {
+            api->AddFunction("X_TabA", [](WXL_ScriptCall* call) {
+                const Counted counted;
+                wxl::LuaList  list;
+                list.BeginTable();
+                for (int i = 0; i < 40; ++i) list.BeginTable().Key("who").String("first " + std::to_string(i)).EndTable();
+                list.EndTable();
+                const WXL_ScriptValue v[] = { Tab(list), Str("after") };
+                api->Return(call, v, 2);
+                // A step is due some bytes further (GCthreshold, totalbytes): past the closure of the protected call, in the table.
+                char* const global = *reinterpret_cast<char**>(static_cast<char*>(g_state) + 0x14);
+                *reinterpret_cast<uint32_t*>(global + 0x40) = *reinterpret_cast<uint32_t*>(global + 0x44) + 200;
+            });
+            api->AddFunction("X_TabB", [](WXL_ScriptCall* call) {
+                wxl::LuaList list;
+                list.BeginTable().Key("who").String("second").EndTable();
+                const WXL_ScriptValue v[] = { Tab(list), Str("later") };
+                api->Return(call, v, 2);
+            });
+        });
+        const std::string loop = "local whole, none, raised, bad = n0, n0, n0, n0 for i = n1, rounds do collectgarbage('stop') Armed = true "
+                                 "local ok, t, after = pcall(X_TabA) Armed = false "
+                                 "if not ok then raised = raised + n1 elseif after ~= 'after' then bad = bad + n1 "
+                                 "elseif t == nil then none = none + n1 elseif #t == some and t[some].who == 'first 39' then whole = whole + n1 "
+                                 "else bad = bad + n1 end end return ";
+        ready("local t, l = X_TabB() Seen = t.who .. l Times = (Times or n0) + n1");
+        Global("some", 40);
+        Global("rounds", 300);
+        CHECK(Run(loop + "whole, none, raised, bad, Seen, Times > n5") == "300,0,0,0,secondlater,true" && g_alive == 0);
+        ready("error('boom')");
+        Global("some", 40);
+        Global("rounds", 300);
+        CHECK(Run(loop + "bad, raised, none > n5, whole + none") == "0,0,true,300" && g_alive == 0 && gs::ArgCount(g_state) == 0 && owners::Current() == owners::kCore);
+
         // A finalizer that makes an object, due in the first call of a state: what the core keeps in the state is
         // made once, and the object answers.
         ready("if not Got then Got = X_New() end");
@@ -1430,6 +1592,133 @@ int main(int argc, char** argv)
         }
         Run("X_Hear(F)");
         CHECK(g_refused == 0 && owners::Current() == owners::kCore);
+    }
+
+    // ---- a table as a value, and the text of a global --------------------------------------------------------------
+    {
+        const taint::State clean1{ nullptr, 1, 0 };
+        owners::Run(g_owner, "tables and texts", [] {
+            const auto add = [](const char* name, WXL_ScriptFn fn) { CHECK(api->AddFunction(name, fn) == WXL_OK); };
+            add("X_Tables", &XTables);
+            add("X_Refused", &XRefused);
+            add("X_Deep", &XDeep);
+            add("X_Wide", &XWide);
+            add("X_TableTo", &XTableTo);
+            add("X_EndTable", &XEndTable);
+            add("X_Text", &XText);
+            add("X_TextFail", &XTextFail);
+            add("X_TextOuter", &XTextOuter);
+        });
+        gs::PushString(g_state, "Zero");
+        gs::PushLString(g_state, "a\0b", 3);
+        gs::RawSet(g_state, gs::kGlobalsIndex);
+        const std::string nested = "t.name == Zero, #t['in'], t['in'][n1], t['in'][n2], t['in'].deep.x";
+        CHECK(Run("local t, five, none, list, more = X_Tables() return " + nested + ", five, next(none), #list, list[n2], list[n3], more") ==
+                  "true,2,4,8,true,5,nil,3,two,3,nil" &&
+              Same(g_left, clean1));
+        CHECK(Run("return select('#', X_Tables())") == "4" && Run("return X_Tables() == X_Tables()") == "false");
+        for (int i = 0; i <= 5; ++i) CHECK(Run("return X_Refused(n" + std::to_string(i) + ")") == "1,nil,3");
+        // As deep as a list may be, and one more.
+        Global("some", WXL_LUA_VALUES_MAX_DEPTH);
+        Global("most", WXL_LUA_VALUES_MAX_DEPTH + 1);
+        CHECK(Run("local t, after = X_Deep(some) local depth = n0 while t do depth = depth + n1 t = t[n1] end return depth, after") == "64,true");
+        CHECK(Run("return X_Deep(most)") == "nil,true");
+        // 2000 values in one table; 300 tables from a stack that was shrunk; more than the stack takes.
+        Global("some", 2000);
+        CHECK(Run("local t = X_Wide(some, n0) return #t, t[some]") == "2000,1999");
+        Global("rounds", 1900);
+        Run("local t = {} for i = n1, rounds do t[i] = i end X_Nothing(unpack(t))");
+        for (int i = 0; i < 12; ++i) Native<GcFn>(off::lua_gc)(g_state, 2, 0);
+        Global("some", 300);
+        CHECK(Run("local list = {X_Wide(some, n1)} return #list, list[n1][n1], list[some][n1], list[n1] == list[n2]") == "300,2,2,false");
+        Global("some", 2000);
+        CHECK(Run("return select('#', X_Wide(some, n1))") == "2000");
+        Global("some", 5000);
+        CHECK(Run("return pcall(X_Wide, some, n1)") == "false,script: X_Wide: more values returned than the script stack takes");
+
+        // To a kept function, by a call and with arguments passed on after it.
+        Run("Heard = {} X_Hear(function(...) Heard[#Heard + n1] = {...} end)");
+        CHECK(Run("local a, b = X_TableTo('more', T) local t, u = Heard[n1][n1], Heard[n2][n1] return a, b, #Heard, " + nested +
+                  ", Heard[n1][n2], #Heard[n1], u.name == Zero, u == t, Heard[n2][n3], Heard[n2][n4] == T") ==
+              "true,true,2,true,2,4,8,true,5,2,true,false,more,true");
+        // The interface ends in the function: what it returned before and after is dropped.
+        Run("X_Hear(function() X_Ended() end)");
+        CHECK(Run("return pcall(X_EndTable)") == "true" && g_noted == "text 0" && gs::ArgCount(g_state) == 0);
+
+        // The taint a value carries, found from a global and the keys under it.
+        const auto taintOf = [](const std::vector<const char*>& path) {
+            taint::Set(kClean);
+            const char* own = nullptr;
+            for (size_t i = 0; i < path.size(); ++i)
+            {
+                gs::PushString(g_state, path[i]);
+                taint::Set(taint::State{ nullptr, 1, 0 });
+                gs::RawGet(g_state, i ? -2 : gs::kGlobalsIndex);
+                own = taint::Now().tainted;
+                taint::Set(kClean);
+            }
+            gs::SetTop(g_state, 0);
+            return std::string(own ? own : "clean");
+        };
+        // The table and all it holds are the calling code's.
+        Run("Made = X_Tables()");
+        CHECK(taintOf({ "Made" }) == "clean" && taintOf({ "Made", "name" }) == "clean" && taintOf({ "Made", "in", "deep", "x" }) == "clean");
+        Run("Made = X_Tables()", "Addon");
+        CHECK(taintOf({ "Made" }) == "Addon" && taintOf({ "Made", "name" }) == "Addon" && taintOf({ "Made", "in" }) == "Addon" &&
+              taintOf({ "Made", "in", "deep" }) == "Addon" && taintOf({ "Made", "in", "deep", "x" }) == "Addon");
+
+        // ---- the text of a global: a string, an empty one, one with a zero byte, absent, other types, cut
+        Run("Ours = 'there' Empty = ''");
+        CHECK(Run("return X_Text('Ours')") == "1,there,5,true,true" && Same(g_left, clean1));
+        CHECK(Run("return X_Text('Empty')") == "1,,0,true,true" && Run("return X_Text('Zero')") == "1,a,3,true,true");
+        CHECK(Run("return X_Text('Nobody')") == "0,,0,true,true" && Run("return X_Text('n1')") == "0,,0,true,true" &&
+              Run("return X_Text('T')") == "0,,0,true,true" && Same(g_left, clean1));
+        CHECK(Run("return X_Text('Ours', n3)") == "1,th,5,true,true" && Run("return X_Text('Ours', n1)") == "1,,5,true,true" &&
+              Run("return X_Text('Ours', n0)") == "1,-,5,true,true");
+        // No metamethod, and no error of one.
+        Run("setmetatable(_G, {__index = function(t, k) if k == 'Nobody' then error('asked') end end})");
+        CHECK(Run("return X_Text('Nobody')") == "0,,0,true,true");
+        Run("setmetatable(_G, nil)");
+        // From a coroutine, and from a function whose environment is another table.
+        CHECK(Run("return coroutine.resume(coroutine.create(function() return X_Text('Ours') end))") == "true,1,there,5,true,true");
+        CHECK(Run("return setfenv(function() return X_Text('Ours') end, {X_Text = X_Text, Ours = 'wrong'})()") == "1,there,5,true,true");
+
+        // ---- its security: the call ends as if the script had read the global itself
+        Run("Theirs = ',' TheirNumber = n3 TheirTable = {} Gone = 'was' Gone = nil", "Addon");
+        CHECK(taintOf({ "Theirs" }) == "Addon" && taintOf({ "Ours" }) == "clean");
+        CHECK(Run("return X_Text('Theirs')") == "1,,,1,false,true" && g_left.tainted && std::string(g_left.tainted) == "Addon" && g_left.expected == 1 &&
+              g_left.closure == 0);
+        // What the client's own code does next is the addon's: a global it writes. Before the read it was its own.
+        Run("Before = 'x' X_Text('Theirs') After = 'x'");
+        CHECK(taintOf({ "Before" }) == "clean" && taintOf({ "After" }) == "Addon");
+        Run("Before = 'x' X_Text('Ours') AfterOurs = 'x'");
+        CHECK(taintOf({ "AfterOurs" }) == "clean");
+        // Every kind of global, from code of the client's own, of the same addon and of another: the taint left by the
+        // function is the one left by a read of the script's.
+        for (const char* name : { "Ours", "Empty", "Theirs", "TheirNumber", "TheirTable", "Gone", "Nobody", "n1" })
+            for (const char* caller : { static_cast<const char*>(nullptr), "Addon", "Other" })
+            {
+                Run(std::string("local read = ") + name, caller);
+                const taint::State read = g_left;
+                Run(std::string("X_Text('") + name + "')", caller);
+                const bool same = Same(g_left, read);
+                Run(std::string("local read = (function() return ") + name + " end)()", caller);
+                const taint::State inner = g_left;
+                Run(std::string("(function() X_Text('") + name + "') end)()", caller);
+                if (!same || !Same(g_left, inner)) std::printf("the taint after %s, called by %s, is not a read's\n", name, caller ? caller : "clean code");
+                CHECK(same && Same(g_left, inner));
+            }
+        // A script error after the read keeps it, and a function called from the core's own calls takes nothing out.
+        CHECK(Run("local ok, why = pcall(X_TextFail) After = why return ok, why") == "false,script: after the read" && taintOf({ "After" }) == "Addon");
+        Run("X_Hear(function() X_Text('Theirs') Inside = 'x' end) X_Pass() Outside = 'x'");
+        CHECK(taintOf({ "Inside" }) == "Addon" && taintOf({ "Outside" }) == "clean" && Same(g_left, clean1));
+        // Asked on a call that is not the innermost one: nothing is read, and nothing is told.
+        Run("X_Hear(function() X_TextOuter() Inside = 'x' end)");
+        CHECK(Run("return X_Outer()") == "0" && g_inner == "0" && taintOf({ "Inside" }) == "clean" && Same(g_left, clean1));
+        CHECK(g_refused == 0 && owners::Current() == owners::kCore && owners::Running(g_owner) && gs::ArgCount(g_state) == 0);
+        std::printf("cost per call, ns: the text of a global %.0f; a table of three tables %.0f\n",
+                    Nanoseconds("X_Text('Ours')", 200000), Nanoseconds("X_Tables()", 50000));
+        Run("X_Hear(F)");
     }
 
     CHECK(Run("X_New()") == "" && api->ObjectAlive(g_object) == 1);

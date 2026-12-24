@@ -151,7 +151,8 @@ if(NOT WXL_ARCH STREQUAL "x86")
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
                      entities-client-fault refused missing older settings storage storage-end storage-older
-                     storage-none storage-idle script script-older script-short progress progress-none unload-fault client-fault given)
+                     storage-none storage-idle script script-older script-short script-globals progress
+                     progress-none unload-fault client-fault given)
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"
                              "${CMAKE_CURRENT_BINARY_DIR}/built/current" "${CMAKE_CURRENT_BINARY_DIR}/scratch-client-${mode}"
@@ -333,12 +334,14 @@ if(WXL_SDK_DIR AND WXL_LUAJIT AND EXISTS "${WXL_SDK_DIR}/tools/offsets/gen.lua" 
 endif()
 
 # --- wxl.script over the client's own Lua: the stock Wow.exe laid in the test, a script state made by its lua_newstate,
-# the registry and the script seams linked in. Skipped without a Wow.exe (WXL_WOW_EXE).
+# the registry, the walk of tables and their seams linked in. Skipped without a Wow.exe (WXL_WOW_EXE).
 wxl_add_stock_test(script-stock
     SOURCES ScriptStockTest.cpp
             "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
+            "${PROJECT_SOURCE_DIR}/src/engine/script/LuaValuesSeams.cpp"
             "${PROJECT_SOURCE_DIR}/src/engine/script/ScriptSeams.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     LINK wxl_common WarcraftXL::game)

@@ -63,6 +63,18 @@
 // under the taint in place; the error handler and the function lua_pcall runs are read with no scope open, and tell
 // nothing to the call.
 //
+// The text of a global. The name is pushed (lua_pushlstring 0x0084E300) with no collection step, then lua_rawget
+// (0x0084E600) reads LUA_GLOBALSINDEX (index2adr 0x0084D9C0) of the context's own state: the globals of the interface,
+// whichever coroutine called and whatever environment its function has. It runs no metamethod and raises nothing. A
+// value that has a taint sets lua_tainted to it when a scope is open and no closure is marked: the same three
+// conditions and the same write as luaV_gettable (0x00857250), which a script's own read of a global goes through
+// (luaV_execute 0x00857CA0). A name nobody wrote is luaO_nilobject, which has no taint. luaV_execute clears the mark
+// before it calls a C function, and the code of a marked closure runs with its addon's taint already. So lua_tainted is
+// NOT put back here, unlike in the other reads of this file: Dispatch leaves it as the call left it, and luaV_execute
+// then goes on with it in code of the client's own, or puts the addon's back in a marked closure. lua_tolstring
+// (0x0084E0E0) on a string allocates nothing, and its bytes hold after the pop: the table of the globals holds the
+// string, and no step and no script runs until the caller has copied them.
+//
 // An object. A small userdata whose metatable the core made for its type: __index is the table of the methods,
 // each the function Dispatch over its entry, __metatable is false, __gc is Collected. Taint is kept in values, not in
 // the blocks: a value pushed takes lua_tainted (lua_newuserdata 0x0084F0F0, lua_rawgeti 0x0084E670), a value stored
@@ -121,6 +133,7 @@ namespace
     constexpr int kUpvalue1      = gs::kGlobalsIndex - 1;
     constexpr int kAllResults    = -1; // LUA_MULTRET
     constexpr int kTypeLightData = 2;  // LUA_TLIGHTUSERDATA
+    constexpr int kTypeString    = 4;  // LUA_TSTRING
 
     // FrameScript_Object and the classes over it, as the client lays them out.
     constexpr uintptr_t kRegistered  = 0x04; // FrameScript_Object::lua_registered
@@ -875,6 +888,20 @@ namespace
     void PushNumber(void* state, double value) { gs::PushNumber(state, value); }
     void PushText(void* state, const char* bytes, size_t size) { gs::PushLString(state, bytes, size); }
 
+    /// A global read raw, for its text. lua_tainted is left as the read left it: the script that called is then running
+    /// as if it had read the value itself.
+    const char* Global(void*, const char* name, size_t nameSize, size_t* size)
+    {
+        void* const state = gs::Context();
+        if (!state || !Native<CheckStackFn>(off::lua_checkstack)(state, 1)) return nullptr;
+        const collector::NoStep quiet(state);
+        gs::PushLString(state, name, nameSize);
+        gs::RawGet(state, gs::kGlobalsIndex);
+        const char* const bytes = gs::Type(state, -1) == kTypeString ? Text(state, -1, size) : nullptr;
+        gs::SetTop(state, -2);
+        return bytes;
+    }
+
     int32_t RefOf(void* object) { return Read<int32_t>(reinterpret_cast<uintptr_t>(object) + kObjectRef); }
 
     /// The widget a table of a script is: its key 0 names an object registered now, and it is that object's table.
@@ -1029,7 +1056,7 @@ namespace
         &PushNil,     &PushBoolean,  &PushNumber,   &PushText,    &PushWidget,  &WidgetAlive, &WidgetType, &WidgetIs,    &WidgetName,
         &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect, &WidgetScale, &WidgetAlpha, &CallKept,   &Drop,
         &TakesTables, &TypeAdd,     &ObjectCreate, &ObjectAt,    &ObjectPush,  &ObjectAlive, &ObjectHold, &ObjectRelease,
-        &Is,          &Forward,     &Room,
+        &Is,          &Forward,     &Room,         &Global,
     };
 
     template <class Detour, class Original>

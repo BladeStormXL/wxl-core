@@ -14,6 +14,7 @@ using namespace wxl;
 namespace
 {
     Service<Interface> ui;
+    Service<LuaValues> values;
     Widget             widget;
     ScriptFunction     kept;
     ScriptFunction     heard; ///< what TS_Hear keeps, for Is and Forward
@@ -120,6 +121,33 @@ namespace
         script->Return(outerCall, &wrong, 1);
         script->Fail(outerCall, "wrong");
         script->FunctionDrop(held);
+    }
+
+    // ---- tables, and the text of a global
+
+    /// {name = "a\0b", ["in"] = {4, 8, deep = {x = true}}}
+    LuaList Nested()
+    {
+        LuaList list;
+        list.BeginTable().Key("name").String(std::string_view("a\0b", 3)).Key("in");
+        list.BeginTable().Number(4).Number(8).Key("deep").BeginTable().Key("x").Boolean(true).EndTable().EndTable().EndTable();
+        return list;
+    }
+    /// A list the header says is refused, a nil as a key, between two numbers.
+    void __cdecl RefusedList(WXL_ScriptCall* call)
+    {
+        WXL_LuaValue list[3]{};
+        list[0].type  = 5;
+        list[0].pairs = 1;
+        list[2].type  = 3;
+        WXL_ScriptValue v[3]{};
+        v[0].type = v[2].type = 3;
+        v[0].number           = 1;
+        v[1].type             = WXL_SCRIPT_TABLE;
+        v[1].bytes            = reinterpret_cast<const char*>(list);
+        v[1].size             = 3;
+        v[2].number           = 3;
+        detail::ScriptApi()->Return(call, v, 3);
     }
 }
 
@@ -230,6 +258,55 @@ class Scripts : public Extension
             return call.Return();
         });
         add("TS.Ended", [](ScriptCall& call) { return call.Return(Thing::thingsEnded); });
+        add("TS_Tables", [](ScriptCall& call) {
+            const Counted counted;
+            LuaList       empty, array;
+            empty.BeginTable().EndTable();
+            array.BeginTable().Number(2).String("two").EndTable();
+            return call.Return(Nested(), 5, empty, array);
+        });
+        add("TS_OpenTable", [](ScriptCall& call) {
+            LuaList open;
+            open.BeginTable();
+            return call.Return(1, open, 3);
+        });
+        add("TS_TableTo", [](ScriptCall& call) {
+            const Counted counted;
+            return call.Return(heard.Call(Nested(), 5), heard.Forward(call, 1, Nested()));
+        });
+        // TS_Wide(count, tables): one table of `count` values, that many times.
+        add("TS_Wide", [](ScriptCall& call) {
+            LuaList list;
+            list.BeginTable();
+            for (int i = 0; i < static_cast<int>(call.Number(1)); ++i) list.Number(i);
+            list.EndTable();
+            return call.Number(2) == 2 ? call.Return(list, list) : call.Return(list);
+        });
+        // TS_Text(name, other name, function): the texts of the two globals, "-" for none, the function called between.
+        add("TS_Text", [](ScriptCall& call) {
+            const Counted     counted;
+            const std::string name(call.Text(1)), other(call.Text(2));
+            const std::string first = call.GlobalText(name.c_str()).value_or("-");
+            const bool        after = call.Secure();
+            if (const ScriptFunction between = call.Function(3)) between.Call(first);
+            const std::string second = other.empty() ? "" : call.GlobalText(other.c_str()).value_or("-");
+            LuaList           list;
+            list.BeginTable().String(first).String(second).EndTable();
+            return call.Return(list, after, call.Secure(), ScriptCall::CanReturnTables());
+        });
+        add("TS_TextFail", [](ScriptCall& call) {
+            const Counted counted;
+            return call.Fail("after " + call.GlobalText("THEIRS").value_or("-"));
+        });
+        // TS_Read(value, fail): the table read with all it holds, how many pairs, whether the call is still secure.
+        add("TS_Read", [](ScriptCall& call) {
+            const Counted  counted;
+            const auto     read  = values->Read(call.State(), 1);
+            const uint32_t count = read ? static_cast<uint32_t>(read->Size()) : 0;
+            if (call.Bool(2)) return call.Fail("after the read");
+            return call.Return(count, call.Secure());
+        });
+        if (detail::ScriptApi()->AddFunction("TS_RefusedList", &RefusedList) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_Many", &Many) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_Outer", &Outer) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_Inner", &Inner) == WXL_OK) ++added;

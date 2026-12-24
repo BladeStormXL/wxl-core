@@ -20,6 +20,9 @@
 // A push may be entered again from inside itself: an allocation may run a collection step, a finalizer may call a
 // script function, and that function may read and push. So each push in progress has storage of its own, and takes
 // the list ReadValue handed out when it is given that one: a read made meanwhile fills another.
+//
+// The core pushes the lists it was given earlier the same way (CopyList, then PushCopy): the copy is its caller's, so
+// nothing is held here for it, and no owner is asked for.
 
 #include "runtime/script/LuaValues.hpp"
 
@@ -29,7 +32,10 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <deque>
+#include <exception>
 #include <new>
 #include <vector>
 
@@ -362,6 +368,44 @@ namespace wxl::runtime::luavalues
     }
 
     void Bind(const Host* host) { g_host = host; }
+
+    bool CopyList(Copy& copy, const WXL_LuaValue* values, uint32_t count)
+    {
+        if (!values || !count) return false;
+        try
+        {
+            // The copy is checked, and not what the caller holds: what is pushed is what was checked.
+            copy.values.assign(values, values + count);
+            copy.array.assign(count, 0);
+            uint32_t at = 0;
+            if (!Check(copy.values.data(), count, copy.array.data(), at, 1, false) || at != count) return false;
+            uint64_t total = 0; // of a list that names one long string many times, more than an address holds
+            for (const WXL_LuaValue& v : copy.values)
+                if (v.type == kString) total += v.size;
+            if (total > static_cast<uint64_t>(PTRDIFF_MAX)) return false;
+            copy.bytes.resize(static_cast<size_t>(total));
+            char* to = copy.bytes.data();
+            for (WXL_LuaValue& v : copy.values)
+            {
+                if (v.type != kString || !v.size) continue;
+                std::memcpy(to, v.bytes, v.size);
+                v.bytes = to;
+                to += v.size;
+            }
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            return false; // no memory for the copy
+        }
+    }
+
+    int PushCopy(void* state, const Copy& copy)
+    {
+        if (!g_host || copy.values.empty()) return 0;
+        Pushing p{ copy.values.data(), copy.array.data(), 0 };
+        return g_host->protect(state, &PushBody, &p) ? 1 : 0;
+    }
 
     const WXL_LuaValuesApi* Api() { return &g_api; }
 }

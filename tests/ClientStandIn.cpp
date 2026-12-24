@@ -30,6 +30,9 @@
 //   client-fault  the client faults inside a file read and inside a push an extension asked for: a child process
 //            ends on each
 //   older    a client whose "interface" and "files" tables are of version 1: taken as lacking them
+//   script, script-older, script-short, script-globals  wxl.script: functions, widgets, kept functions, objects, tables,
+//            the text of a global and the taint it leaves; a client whose "lua" table ends before keep_function, before
+//            is_function, before get_global
 //   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
@@ -150,11 +153,18 @@ namespace
     }
     void RaiseMemory() { Error(nullptr, "not enough memory"); }
 
+    /// Inside as_own: the running code takes no taint there.
+    int g_untold = 0;
+    /// Whether the client's protected call leaves the taint its function ended with on code it found clean: with
+    /// get_global in the table, and not before.
+    bool LeavesTaint();
+
     struct Frame
     {
         size_t      base, newBase;
         jmp_buf*    jump;
         const char* taint;
+        int         untold;
     };
     int Protect(void* s, int args, ext_lua_fn fn, void* user)
     {
@@ -168,7 +178,7 @@ namespace
             return -1;
         }
         Frame&       frame = frames[depth++];
-        frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint };
+        frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint, g_untold };
         jmp_buf here;
         int     answer;
         if (setjmp(here) == 0)
@@ -204,18 +214,62 @@ namespace
             g.stack.push_back(error);
             answer = -1;
         }
-        g.base  = frame.base;
-        g_jump  = frame.jump;
-        g_taint = frame.taint;
+        g.base   = frame.base;
+        g_jump   = frame.jump;
+        g_untold = frame.untold;
+        if (frame.taint || !LeavesTaint()) g_taint = frame.taint;
         --depth;
         return answer;
     }
+    // ---- the globals an extension reads ----
+
+    std::map<std::string, Value> g_globals;          ///< each with the taint of the code that wrote it
+    int                          g_globalReads = 0;
+    int                          g_failGlobal  = 0;  ///< the read that finds no memory for the name, counted from 1; 0: none
+    int                          g_slotsAsked  = 0;  ///< by the check_stack just before
+    /// A value an addon wrote, read: its taint is told to the code that runs.
+    void Tell(const Value& v)
+    {
+        if (v.taint && !g_untold) g_taint = v.taint;
+    }
+    int Next(void* s, int index)
+    {
+        if (!fakelua::Next(s, index)) return 0;
+        Tell(g.stack[g.stack.size() - 2]);
+        Tell(g.stack.back());
+        return 1;
+    }
+    void RawGetI(void* s, int index, int n)
+    {
+        fakelua::RawGetI(s, index, n);
+        Tell(g.stack.back());
+    }
+    int GetGlobal(void* s, const char* name)
+    {
+        // Without a slot asked for: a use the client does not check, and the core must not make.
+        if (!g_slotsAsked) ++g_wrongUses;
+        g_slotsAsked = 0;
+        if (s != &g_state || !name || ++g_globalReads == g_failGlobal) return -1;
+        const auto found = g_globals.find(name);
+        if (found == g_globals.end())
+        {
+            fakelua::PushNil(s);
+            return 0;
+        }
+        // The value as it is, its taint with it, and that taint told to the code that runs.
+        g.stack.push_back(found->second);
+        Tell(found->second);
+        return found->second.type;
+    }
+
     int  IsSecure(void*) { return g_taint == nullptr; }
     void AsOwn(void (*fn)(void*), void* user)
     {
         const char* found = g_taint;
         g_taint           = nullptr;
+        ++g_untold;
         fn(user);
+        --g_untold;
         g_taint = found;
     }
 
@@ -547,15 +601,20 @@ namespace
                                      &ObjectAlive, &ObjectHold, &ObjectRelease };
 
     /// A stack takes 2000 values more at most, as a script state has its limit.
-    int CheckStack(void* s, int extra) { return extra <= 2000 ? fakelua::CheckStack(s, extra) : 0; }
+    int CheckStack(void* s, int extra)
+    {
+        g_slotsAsked = extra;
+        return extra <= 2000 ? fakelua::CheckStack(s, extra) : 0;
+    }
 
     ext_lua_api g_lua = {
         sizeof(ext_lua_api), 1, &LuaState, &fakelua::GetTop, &fakelua::SetTop, &CheckStack, &fakelua::Type,
-        &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &fakelua::Next, &fakelua::RawGetI, &fakelua::RawSet,
+        &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &Next, &RawGetI, &fakelua::RawSet,
         &SetField, &fakelua::PushNil, &fakelua::PushBoolean, &fakelua::PushNumber, &fakelua::PushLString,
         &fakelua::CreateTable, &Error, &Protect, &IsSecure, &AsOwn, &KeepFunction, &CallFunction, &DropFunction,
-        &IsFunction, &ForwardFunction,
+        &IsFunction, &ForwardFunction, &GetGlobal,
     };
+    bool LeavesTaint() { return g_lua.struct_size >= sizeof(ext_lua_api); }
 
     // ---- the interface ----
 
@@ -2185,6 +2244,247 @@ namespace
             taint);
     }
 
+    /// The taint of a value and of all a table of it holds: "clean", one addon's name, or "mixed".
+    std::string TaintOf(const Value& v)
+    {
+        std::string own = v.taint ? v.taint : "clean";
+        if (v.type == 5)
+            for (const auto& pair : v.table->pairs)
+                if (TaintOf(pair.first) != own || TaintOf(pair.second) != own) return "mixed";
+        return own;
+    }
+    std::string RunningAs() { return g_taint ? g_taint : "clean"; }
+    Value       WrittenBy(const char* taint, Value v)
+    {
+        v.taint = taint;
+        return v;
+    }
+
+    /// Tables as values of wxl.script, on any client that serves it.
+    void Tables()
+    {
+        const std::string nested = "{'name'='" + std::string("a\0b", 3) + "','in'={1.0=4.0,2.0=8.0,'deep'={'x'=true,},},}";
+        const std::string whole  = nested + ",5.0,{},{1.0=2.0,2.0='two',}";
+        CHECK(Call("TS_Tables").Printed() == whole && g_taint == nullptr);
+        {
+            const Outcome one = Call("TS_Tables"), two = Call("TS_Tables");
+            CHECK(one.results.size() == 4 && two.results.size() == 4 && one.results[0].table != two.results[0].table);
+            CHECK(TaintOf(one.results[0]) == "clean");
+        }
+        // Called by an addon's code: the table is the addon's, with all it holds.
+        g_taint = "Asking";
+        {
+            const Outcome made = Call("TS_Tables");
+            CHECK(made.results.size() == 4 && TaintOf(made.results[0]) == "Asking" && TaintOf(made.results[2]) == "Asking" &&
+                  TaintOf(made.results[3]) == "Asking" && RunningAs() == "Asking");
+        }
+        g_taint = nullptr;
+        // A list that is refused is nil, the values after it keep their place, and the log says it once.
+        CHECK(Call("TS_RefusedList").Printed() == "1.0,nil,3.0" && Call("TS_RefusedList").Printed() == "1.0,nil,3.0");
+        CHECK(Count("script: TS_RefusedList gave a table whose list is refused") == 1);
+        CHECK(Call("TS_OpenTable").Printed() == "1.0,nil,3.0");
+        {
+            const Outcome wide = Call("TS_Wide", { N(2000), N(2) });
+            CHECK(wide.results.size() == 2 && wide.results[1].type == 5 && wide.results[1].table->pairs.size() == 2000 &&
+                  wide.results[0].table != wide.results[1].table);
+        }
+        // Each allocation of the push finds no memory in turn: nil in the table's place or the call's error, never a
+        // part of a table, never a value of another place.
+        {
+            g.raise = &RaiseMemory;
+            int  nils = 0, errors = 0, wrong = 0;
+            long failAt = 1;
+            for (;; ++failAt)
+            {
+                g.allocations      = 0;
+                g.failAt           = failAt;
+                const Outcome made = Call("TS_Tables");
+                const bool    none = g.allocations < failAt;
+                g.failAt           = 0;
+                if (none) break;
+                if (made.raised) ++errors;
+                else if (made.results.size() == 4 && made.results[1].number == 5 && made.Printed() != whole)
+                {
+                    ++nils;
+                    for (const size_t at : { 0, 2, 3 })
+                        if (made.results[at].type != 0 && fakelua::Print(made.results[at]) != (at == 0 ? nested : at == 2 ? "{}" : "{1.0=2.0,2.0='two',}"))
+                            ++wrong;
+                }
+                else
+                    ++wrong;
+                if (!g.stack.empty() || g.base || g_jump) ++wrong;
+            }
+            CHECK(failAt > 10 && nils > 10 && errors == 0 && wrong == 0);
+        }
+        // A finalizer of a collection step, at each allocation of the push, calls another added function that answers
+        // tables too: each call gets its own.
+        {
+            static int runs, wrong, before;
+            runs = wrong = 0;
+            void (*const finalizer)() = [] {
+                if (before--) return;
+                g.onAllocate       = nullptr;
+                const Outcome made = Call("TS_Wide", { N(3), N(2) });
+                if (made.Printed() != "{1.0=0.0,2.0=1.0,3.0=2.0,},{1.0=0.0,2.0=1.0,3.0=2.0,}") ++wrong;
+                ++runs;
+            };
+            for (int i = 0; i < 20; ++i)
+            {
+                before       = i % 10;
+                g.onAllocate = finalizer;
+                if (Call("TS_Tables").Printed() != whole) ++wrong;
+            }
+            g.onAllocate = nullptr;
+            CHECK(runs == 20 && wrong == 0);
+        }
+        CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+    }
+
+    /// Tables given to a kept function, by a call and before the arguments passed on.
+    void TablesTo()
+    {
+        static std::vector<std::string> told, taints;
+        told.clear();
+        taints.clear();
+        const auto hearing = [](const char* taint) {
+            return FunctionValue(
+                [](const std::vector<Value>& args) {
+                    std::string text;
+                    for (const Value& v : args) text += (text.empty() ? "" : ",") + fakelua::Print(v);
+                    told.push_back(text);
+                    taints.push_back(args.empty() ? "" : TaintOf(args[0]));
+                    return true;
+                },
+                taint);
+        };
+        const std::string nested = "{'name'='" + std::string("a\0b", 3) + "','in'={1.0=4.0,2.0=8.0,'deep'={'x'=true,},},}";
+        CHECK(Call("TS_Hear", { hearing(nullptr) }).Printed() == "true,true,true");
+        CHECK(Call("TS_TableTo", { S("more"), N(7) }).Printed() == "true,true" && told.size() == 2 && told[0] == nested + ",5.0" &&
+              told[1] == nested + ",'more',7.0");
+        CHECK(taints.size() == 2 && taints[0] == "clean" && taints[1] == "clean" && g_taint == nullptr);
+        CHECK(Call("TS_Hear", { hearing("Addon") }).Printed() == "true,true,true");
+        CHECK(Call("TS_TableTo").Printed() == "true,true" && taints.size() == 4 && taints[2] == "Addon" && taints[3] == "Addon" &&
+              g_taint == nullptr);
+        CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+    }
+
+    /// The text of a global, and what reading it does to the script that called.
+    void Texts()
+    {
+        g_globals["OURS"]         = S("there");
+        g_globals["EMPTY"]        = S("");
+        g_globals["LONG"]         = S(std::string(300, 'x') + std::string("\0y", 2));
+        g_globals["NUMBER"]       = N(3);
+        g_globals["TABLE"]        = fakelua::NewTable();
+        g_globals["THEIRS"]       = WrittenBy("Addon", S(","));
+        g_globals["OTHERS"]       = WrittenBy("Other", S(";"));
+        g_globals["THEIR_NUMBER"] = WrittenBy("Addon", N(3));
+        const auto text = [](const char* name) { return Call("TS_Text", { S(name) }).Printed(); };
+        CHECK(text("OURS") == "{1.0='there',2.0='',},true,true,true" && g_taint == nullptr);
+        CHECK(text("EMPTY") == "{1.0='',2.0='',},true,true,true" && text("NOBODY") == "{1.0='-',2.0='',},true,true,true" &&
+              text("NUMBER") == "{1.0='-',2.0='',},true,true,true" && text("TABLE") == "{1.0='-',2.0='',},true,true,true");
+        CHECK(text("LONG") == "{1.0='" + *g_globals["LONG"].text + "',2.0='',},true,true,true" && g_taint == nullptr);
+
+        // One an addon wrote, read by a function the client's own code called: that code goes on as the addon's, and
+        // what the function answered is the addon's.
+        {
+            const Outcome read = Call("TS_Text", { S("THEIRS") });
+            CHECK(RunningAs() == "Addon" && read.results.size() == 4 && read.results[0].table->pairs.size() == 2 &&
+                  *read.results[0].table->pairs[0].second.text == "," && !read.results[1].boolean && !read.results[2].boolean);
+            for (const Value& v : read.results) CHECK(TaintOf(v) == "Addon");
+            g_taint = nullptr;
+        }
+        // Its type changes nothing to it.
+        CHECK(!Call("TS_Text", { S("THEIR_NUMBER") }).raised && RunningAs() == "Addon");
+        g_taint = nullptr;
+        // Two addons' globals, a clean one first: the script goes on tainted.
+        CHECK(!Call("TS_Text", { S("OURS"), S("THEIRS") }).raised && RunningAs() == "Addon");
+        g_taint = nullptr;
+        CHECK(!Call("TS_Text", { S("THEIRS"), S("OTHERS") }).raised && g_taint != nullptr);
+        g_taint = nullptr;
+        // Called by an addon's code, which keeps its own taint whatever the global is.
+        g_taint = "Asking";
+        CHECK(!Call("TS_Text", { S("OURS") }).raised && RunningAs() == "Asking");
+        CHECK(!Call("TS_Text", { S("THEIRS") }).raised && RunningAs() == "Asking");
+        CHECK(Call("TS_TextFail").raised && RunningAs() == "Asking");
+        g_taint = nullptr;
+        // An error after the read: the script that called gets it as the addon's code.
+        CHECK(Call("TS_TextFail").Printed() == "error Test.lua:7: after ," && RunningAs() == "Addon");
+        g_taint = nullptr;
+        // The function called between two reads runs as the addon's, and so does what is called after it.
+        CHECK(!Call("TS_Text", { S("THEIRS"), S(""), Noting() }).raised && g_ranAs && std::string(g_ranAs) == "Addon" && RunningAs() == "Addon");
+        g_taint = nullptr;
+        // An added function called from inside another one's kept function: each script goes on with its own.
+        {
+            const char* inside = "?";
+            CHECK(!Call("TS_Text", { S("OURS"), S(""), FunctionValue([&inside](const std::vector<Value>&) {
+                                         Call("TS_Text", { S("THEIRS") });
+                                         inside = g_taint;
+                                         return true;
+                                     }) }).raised);
+            CHECK(inside && std::string(inside) == "Addon" && g_taint == nullptr);
+        }
+        // Written anew by the client's own code during the call: the taint of what was read stays all the same.
+        CHECK(!Call("TS_Text", { S("THEIRS"), S(""), FunctionValue([](const std::vector<Value>&) {
+                                     g_globals["THEIRS"] = WrittenBy(nullptr, S("clean"));
+                                     return true;
+                                 }) }).raised && RunningAs() == "Addon");
+        g_taint             = nullptr;
+        g_globals["THEIRS"] = WrittenBy("Addon", S(","));
+        // No memory for the name: no text.
+        g_globalReads = 0;
+        g_failGlobal  = 1;
+        CHECK(text("OURS") == "{1.0='-',2.0='',},true,true,true");
+        g_failGlobal = 0;
+        // The text is asked of the client at each call.
+        g_globals["OURS"] = S("again");
+        CHECK(text("OURS") == "{1.0='again',2.0='',},true,true,true");
+        CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump && g_wrongUses == 0);
+    }
+
+    /// What reading a value an addon wrote, in a table of the client's own code, does to the script that called: with
+    /// `told`, a client whose protected call leaves the taint; else one from before, which puts it back as found.
+    void Fields(bool told)
+    {
+        const std::string left = told ? "Addon" : "clean";
+        Value             deep = fakelua::NewTable(), field = fakelua::NewTable(), key = fakelua::NewTable(), clean = fakelua::NewTable();
+        fakelua::Set(deep, S("theirs"), WrittenBy("Addon", N(3)));
+        fakelua::Set(field, S("ours"), N(1));
+        fakelua::Set(field, S("in"), deep);
+        fakelua::Set(key, WrittenBy("Addon", S("theirs")), N(1));
+        fakelua::Set(clean, S("ours"), N(1));
+        const auto read = [](const Value& v, bool fail = false) { return Call("TS_Read", { v, fakelua::Boolean(fail) }); };
+        for (const Value* const v : { &field, &key })
+        {
+            // By a result: the function runs as the addon's from the read on, and so does the script after it.
+            const Outcome made = read(*v);
+            CHECK(made.results.size() == 2 && made.results[0].number == v->table->pairs.size() && !made.results[1].boolean && TaintOf(made.results[0]) == "Addon");
+            CHECK(RunningAs() == left);
+            g_taint = nullptr;
+            // By an error.
+            CHECK(read(*v, true).Printed() == "error Test.lua:7: after the read" && RunningAs() == left);
+            g_taint = nullptr;
+            // Code that was an addon's already keeps its own.
+            g_taint = "Asking";
+            CHECK(!read(*v).raised && RunningAs() == "Asking" && read(*v, true).raised && RunningAs() == "Asking");
+            g_taint = nullptr;
+        }
+        // Nothing of an addon's: nothing changes.
+        CHECK(read(clean).results.size() == 2 && g_taint == nullptr && read(clean, true).raised && g_taint == nullptr);
+        // Read inside a kept function: that function goes on as the addon's, and its caller as before.
+        if (g_lua.struct_size > 200)
+        {
+            std::string inside;
+            CHECK(!Call("TS_Text", { S(""), S(""), FunctionValue([&](const std::vector<Value>&) {
+                                         read(field);
+                                         inside = RunningAs();
+                                         return true;
+                                     }) }).raised);
+            CHECK(inside == left && g_taint == nullptr);
+        }
+        CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump && g_wrongUses == 0);
+    }
+
     void Scripts(bool older)
     {
         if (older)
@@ -2203,7 +2503,7 @@ namespace
         g_stage(2);
         // A client without "objects" takes no function in a table: the four of TS are refused by the core, with one line.
         CHECK(!Logged("host: wxl.script is not published") &&
-              Logged(older ? "wxl-test-scripts: loaded: 621 functions added" : "wxl-test-scripts: loaded: 625 functions added"));
+              Logged(older ? "wxl-test-scripts: loaded: 629 functions added" : "wxl-test-scripts: loaded: 633 functions added"));
         CHECK(Count("script: this client takes no function in a table") == (older ? 1u : 0u) &&
               Count("script: this client has no script objects") == (older ? 1u : 0u));
         CHECK(Logged("wxl-script: #1 start: five functions and one type added"));
@@ -2524,6 +2824,22 @@ namespace
             CHECK(Call("TS.Ended").Printed() == "4.0" && g.stack.empty() && !g_jump);
         }
 
+        Tables();
+        if (!older)
+        {
+            TablesTo();
+            Texts();
+        }
+        Fields(!older);
+        // The same through a function of wxl.lua, whose read is in a protected call too.
+        {
+            Value table = fakelua::NewTable();
+            fakelua::Set(table, S("theirs"), WrittenBy("Addon", N(3)));
+            const Outcome echo = Call("TA_Echo", { table });
+            CHECK(echo.results.size() == 2 && !echo.results[1].boolean && RunningAs() == (older ? "clean" : "Addon"));
+            g_taint = nullptr;
+        }
+
         // One name given to wxl.script, then to wxl.lua, then to wxl.script again: the last one answers, in the context
         // in place and in the next one.
         CHECK(Call("TS_Take", { S("TS_Both") }).Printed() == "true" && Call("TS_Both").Printed() == "'script'");
@@ -2576,13 +2892,37 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 625 functions added"));
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 633 functions added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         g_ranFns = 0;
         CHECK(Call("TS_Hear", { Noting() }).Printed() == "false,false,false" && Call("TS_Keep", { Noting() }).Printed() == "false");
         CHECK(Call("TS_Tell", { S("word"), N(1) }).Printed() == "false,false,2.0" && Call("TS_Call").Printed() == "false,false");
         CHECK(g_keptFns.empty() && g_ranFns == 0 && Count("script: this client keeps no script function") == 1);
         CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0");
+    }
+
+    /// A client whose "lua" table ends before get_global: tables are values, functions are kept, and no text is read.
+    void ScriptsWithoutGlobals()
+    {
+        g_lua.struct_size = 216;
+        StageScripts("wxl-test-scripts");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 633 functions added"));
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        Tables();
+        TablesTo();
+        g_globals["OURS"]   = S("there");
+        g_globals["THEIRS"] = WrittenBy("Addon", S(","));
+        CHECK(Call("TS_Text", { S("OURS"), S("THEIRS") }).Printed() == "{1.0='-',2.0='-',},true,true,true");
+        CHECK(g_globalReads == 0 && g_taint == nullptr && g_wrongUses == 0);
+        Fields(false);
+        CHECK(Call("TS_Tell", { S("word") }).Printed() == "true,true,1.0");
+        g_frame();
+        g_stage(3);
+        g_stop();
+        CHECK(g_dropsOfUnknown == 0 && g_trapped == 0 && FreeLibrary(g_dll));
     }
 
     // ---- the settings ----
@@ -3697,7 +4037,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
                     "<WarcraftXL.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -3755,6 +4095,7 @@ int main(int argc, char** argv)
     else if (mode == "script") Scripts(false);
     else if (mode == "script-older") Scripts(true);
     else if (mode == "script-short") ScriptsShort();
+    else if (mode == "script-globals") ScriptsWithoutGlobals();
     else if (mode == "entities") Entities(0);
     else if (mode == "entities-stop") Entities(1);
     else if (mode == "entities-left") Entities(2);

@@ -91,6 +91,9 @@ extern "C"
         void (*push_lstring)(void* state, const char* bytes, size_t length);
         void (*create_table)(void* state, int array, int records);
         void (*error)(void* state, const char* message);
+        /* Of a table that holds get_global: code found clean that `fn` ended tainted, by a result or by an error, is
+           left with that taint, and code found tainted keeps its own; the rest of the taint state goes back as found. A
+           shorter table puts all of it back as found. Where no taint rises, as in as_own, none is left either. */
         int (*protect)(void* state, int args, ext_lua_fn fn, void* user);
         int (*is_secure)(void* state);
         void (*as_own)(void (*fn)(void* user), void* user);
@@ -104,6 +107,11 @@ extern "C"
         /* call_function, with the values of `from` from `first` to its top passed after those `push` pushed, as they
            are. `first` counts from 1; below 1, or a `from` of another script context: 0, nothing called. */
         int (*forward_function)(uint64_t kept, int (*push)(void* state, void* user), void* user, void* from, int first);
+        /* This one came after them: a table of 216 bytes ends before it. Pushes the value of the global `name` of the
+           context, read raw, and answers its Lua type; an absent one: nil pushed, 0. It takes one free slot and raises
+           nothing. -1 with nothing pushed: no memory for the name, a null name, a state that is not of the context in
+           place. A value an addon wrote tells its taint to the code that runs, as a read by a script does. */
+        int (*get_global)(void* state, const char* name);
     };
 
     /// The widgets of the interface as handles: a handle is never given again to another object.
@@ -224,9 +232,9 @@ static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
-static_assert(sizeof(ext_lua_api) == 216 && offsetof(ext_lua_api, as_own) == 168 &&
+static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
-              offsetof(ext_lua_api, forward_function) == 208);
+              offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
 static_assert(sizeof(ext_widgets_api) == 104 && offsetof(ext_widgets_api, from_script) == 8);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 56);
@@ -313,7 +321,7 @@ namespace wxl::host::client
     inline void Bind(const ext_host_api* api)
     {
         g_host      = api;
-        // Taken without its last five functions too: lua::HasKept says which.
+        // Taken without its last six functions too: lua::HasKept and lua::HasGlobals say which.
         g_lua       = Get<ext_lua_api>("lua", kLuaVersion, offsetof(ext_lua_api, keep_function));
         g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion);
         g_objects   = Get<ext_objects_api>("objects", kObjectsVersion);
@@ -632,8 +640,10 @@ namespace wxl::host::client
         /// values are its arguments and are removed. Answers the number of results, now on top, or -1 with the error
         /// value on top: a script error raised in `fn`, an answer of -1 from it (the value on its top is the error),
         /// or more results than its stack holds. A wrong use (no function, `args` under 0 or above the top) answers
-        /// -1 with a message on top and calls nothing. An error's jump crosses the frames of `fn`. The taint is left
-        /// as found.
+        /// -1 with a message on top and calls nothing. An error's jump crosses the frames of `fn`. Code found tainted
+        /// keeps its taint. Code found clean has afterwards the taint `fn` ended with, by a result or by an error: what an
+        /// addon wrote and `fn` read is told to the script that called. Nothing is told inside AsOwn, and a client without
+        /// GetGlobal (HasGlobals) puts the taint back as found.
         inline int Protect(void* s, int args, Function fn, void* user)
         {
             if (!g_lua) return 0;
@@ -661,7 +671,7 @@ namespace wxl::host::client
         }
 
         /// Whether this client's table has Keep, CallKept, Drop, IsKept and Forward: all five, or none is used.
-        inline bool HasKept() { return g_lua && g_lua->struct_size >= sizeof(ext_lua_api); }
+        inline bool HasKept() { return g_lua && g_lua->struct_size >= offsetof(ext_lua_api, get_global); }
         /// Keeps the script function at `index` alive: a number, 0 for anything that is not one. It raises nothing.
         inline uint64_t Keep(void* s, int index)
         {
@@ -705,6 +715,19 @@ namespace wxl::host::client
             const Into           into;
             return g_lua->forward_function(kept, push ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called),
                                            from, first);
+        }
+
+        /// Whether this client's table has GetGlobal, and its Protect leaves the taint its function ended with.
+        inline bool HasGlobals() { return g_lua && g_lua->struct_size >= sizeof(ext_lua_api); }
+        /// Pushes the value of a global of the context, read raw, and answers its Lua type: 0 with nil pushed for an
+        /// absent one, -1 with nothing pushed when it could not be read. It raises nothing. Ask CheckStack for its one
+        /// slot before. A value an addon wrote tells its taint to the code that runs, and from inside Protect to the
+        /// code that called it; inside AsOwn nothing is told.
+        inline int GetGlobal(void* s, const char* name)
+        {
+            if (!HasGlobals()) return -1;
+            const Into into;
+            return g_lua->get_global(s, name);
         }
     }
 

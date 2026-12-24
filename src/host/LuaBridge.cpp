@@ -13,6 +13,8 @@
 //  - The function of a disabled extension is not called: a script error says so.
 //  - The count the function answers is checked against its stack: a negative one, or more than the values there, is
 //    a script error that names the function. The client would take -1 as the order to raise the value on top.
+//  - What an addon wrote and the function read, in a table of its arguments, tells its taint to the script that called
+//    (lua::Protect).
 // No frame the jump crosses holds an object with a destructor.
 
 #include "host/Bridges.hpp"

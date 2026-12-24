@@ -7,6 +7,7 @@
 #include "wxl/abi/LuaValues.h"
 
 #include <cstddef>
+#include <vector>
 
 namespace wxl::runtime::luavalues
 {
@@ -44,6 +45,30 @@ namespace wxl::runtime::luavalues
 
     /// Names the host, null for none: every call is then refused.
     void Bind(const Host* host);
+
+    /// A list with its own copies of its strings. It is moved and never copied: its values name the bytes it holds.
+    struct Copy
+    {
+        std::vector<WXL_LuaValue> values;
+        std::vector<uint32_t>     array; ///< at a table's place, its pairs 1 to n in order
+        std::vector<char>         bytes;
+
+        Copy()                       = default;
+        Copy(Copy&&)                 = default;
+        Copy& operator=(Copy&&)      = default;
+        Copy(const Copy&)            = delete;
+        Copy& operator=(const Copy&) = delete;
+    };
+
+    /// Checks a list as PushValue does and copies it, strings included. False for one PushValue would refuse, and with no
+    /// memory for the copy: `copy` is then not to be pushed. Nothing of the script state is touched, so this is where
+    /// the memory of an extension is read.
+    bool CopyList(Copy& copy, const WXL_LuaValue* values, uint32_t count);
+
+    /// Pushes a copy CopyList answered true for, in the host's protected call and under the security of the code that runs,
+    /// whoever the current owner is. Nonzero with the one value pushed; 0 with nothing pushed. The copy must stay as it is
+    /// until the answer, whatever a push runs meanwhile. No frame of it holds an object with a destructor.
+    int PushCopy(void* state, const Copy& copy);
 
     /// The service's table.
     const WXL_LuaValuesApi* Api();

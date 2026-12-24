@@ -19,6 +19,13 @@
 // the extensions hear it from the frame. The objects are not ended at an interface load: the client has said every
 // end by then, and an object made since belongs to the new state.
 //
+// The text of a global. A value an addon wrote must leave the script that called with that addon's taint, as if it had
+// read the global itself. The client tells the taint to the code that runs, here the protected call, and leaves it on a
+// script it found clean once that call has ended, by a result or by an error; one it found tainted keeps its own. The
+// same holds for what an addon wrote in a table the extension walks (LuaValuesBridge.cpp). So nothing is done here for
+// it, but the read must not run inside AsOwn, where no taint rises. The results are pushed after the read, under that
+// taint. A client without get_global puts the taint back as found: Host::Global is null there and no text is given.
+//
 // A client without "widgets", or whose "lua" table ends before forward_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
@@ -140,6 +147,18 @@ namespace
     }
     int Room(void* state, int extra) { return lua::CheckStack(state, extra) ? 1 : 0; }
 
+    /// Its text. The taint of the value is told to the code that runs, and so to the script that called.
+    const char* Global(void* state, const char* name, size_t, size_t* size)
+    {
+        if (!lua::CheckStack(state, 1)) return nullptr;
+        const int type = lua::GetGlobal(state, name);
+        if (type < 0) return nullptr;
+        // The table of the globals holds the string after the pop, and nothing runs until the caller has copied it.
+        const char* const bytes = type == 4 ? lua::ToLString(state, -1, size) : nullptr;
+        lua::SetTop(state, -2);
+        return bytes;
+    }
+
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
         &WidgetAt,        &Keep,            &lua::IsSecure,    &lua::PushNil,      &lua::PushBoolean, &lua::PushNumber,
@@ -147,7 +166,7 @@ namespace
         &widgets::Parent, &widgets::Shown,  &widgets::Visible, &widgets::Rect,     &widgets::Scale,   &widgets::Alpha,
         &CallKept,        &lua::Drop,       &TakesTables,     &TypeAdd,          &objects::Create, &objects::FromScript,
         &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release, &lua::IsKept,     &Forward,
-        &Room,
+        &Room,            &Global,
     };
 }
 
@@ -159,6 +178,8 @@ namespace wxl::host
         // A client without "objects": no type is made and no dotted name is passed on, each said once in the log.
         static script::Host host = g_host;
         if (!client::g_objects) host.TakesTables = nullptr, host.TypeAdd = nullptr;
+        // A client from before get_global: a table is a value all the same, and GlobalText answers 0.
+        if (!lua::HasGlobals()) host.Global = nullptr;
         script::Bind(&host);
         // A client that keeps no script function can neither compare one nor pass arguments on: the table published
         // then ends before FunctionIs, which is what an extension asks at its start. Its other members are the
