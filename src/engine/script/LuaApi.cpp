@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The wxl.lua, wxl.interface, wxl.lua-values and wxl.script services; a Boot feature, since the glue screen's interface loads long
-// before the Normal phase.
+// The wxl.lua, wxl.interface, wxl.lua-values and wxl.script services; a Boot feature, since the glue screen's interface
+// loads long before the Normal phase.
 
 #include "engine/hook/Registry.hpp"
 #include "engine/script/InterfaceSeams.hpp"

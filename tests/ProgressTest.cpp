@@ -44,7 +44,7 @@ namespace
 int main()
 {
     ProgressDialog dialog;
-    if (!dialog.Open(WXL_PROGRESS_ALLOW_CANCEL | WXL_PROGRESS_INDETERMINATE, "Progress test", "Scanning...", "Stop", 0))
+    if (!dialog.Open(WXL_PROGRESS_ALLOW_CANCEL, "Progress test", "Scanning...", "Stop", 0))
     {
         std::printf("skip: no window\n");
         return 77;
@@ -125,6 +125,33 @@ int main()
         SendMessageW(hwnd, WM_CLOSE, 0, 0);
         ClickCancel(hwnd);
         CHECK(!dialog.IsCancelled());
+    }
+
+    // Opened as indeterminate, the bar stays a marquee whatever totals the updates give: the label moves, the bar
+    // takes neither the range nor the position.
+    CHECK(dialog.Open(WXL_PROGRESS_INDETERMINATE, "Marquee", "", nullptr, 50));
+    hwnd = dialog.WindowHandle();
+    CHECK(hwnd != nullptr);
+    if (hwnd)
+    {
+        const HWND     marquee = Child(hwnd, PROGRESS_CLASSW);
+        const HWND     words   = Child(hwnd, L"STATIC");
+        const LONG_PTR style   = GetWindowLongPtrW(marquee, GWL_STYLE);
+        dialog.Update(777, 4321, "seven");
+        CHECK(Eventually([&]
+        {
+            GetWindowTextW(words, text, 64);
+            return std::wcscmp(text, L"seven") == 0;
+        }));
+        CHECK(GetWindowLongPtrW(marquee, GWL_STYLE) == style);
+        CHECK(SendMessageW(marquee, PBM_GETRANGE, FALSE, 0) != 4321 && SendMessageW(marquee, PBM_GETPOS, 0, 0) != 777);
+        dialog.Update(1, 2, "two");
+        CHECK(Eventually([&]
+        {
+            GetWindowTextW(words, text, 64);
+            return std::wcscmp(text, L"two") == 0;
+        }));
+        CHECK(GetWindowLongPtrW(marquee, GWL_STYLE) == style && SendMessageW(marquee, PBM_GETRANGE, FALSE, 0) != 2);
     }
 
     // Close twice, and an update after it, change nothing.

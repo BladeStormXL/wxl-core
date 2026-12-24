@@ -105,7 +105,8 @@ namespace wxl::runtime::ui
         spec->cancelLabel   = Utf8ToWide(cancelLabelUtf8, kDefaultCancel);
         spec->total         = total;
         spec->allowCancel   = (flags & WXL_PROGRESS_ALLOW_CANCEL) != 0;
-        spec->indeterminate = (flags & WXL_PROGRESS_INDETERMINATE) != 0 || total == 0;
+        spec->always        = (flags & WXL_PROGRESS_INDETERMINATE) != 0;
+        spec->indeterminate = spec->always || total == 0;
 
         m_thread = CreateThread(nullptr, 0, &ThreadEntry, spec.get(), 0, nullptr);
         if (!m_thread)
@@ -270,6 +271,7 @@ namespace wxl::runtime::ui
         if (m_label) SendMessageW(m_label, WM_SETFONT, reinterpret_cast<WPARAM>(m_font), FALSE);
         if (m_cancel) SendMessageW(m_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(m_font), FALSE);
 
+        m_alwaysMarquee = spec.always;
         if (spec.indeterminate) SetIndeterminate(true);
         else if (m_bar)
         {
@@ -305,7 +307,8 @@ namespace wxl::runtime::ui
         if (hasMessage && m_label) SetWindowTextW(m_label, message.c_str());
         if (!hasRange || !m_bar) return;
 
-        if (total == 0)
+        // A marquee for a total of 0, and for good in a window opened as indeterminate.
+        if (total == 0 || m_alwaysMarquee)
         {
             SetIndeterminate(true);
             return;

@@ -51,6 +51,7 @@ namespace wxl::runtime::ui
             uint32_t        total         = 0;
             bool            allowCancel   = false;
             bool            indeterminate = false;
+            bool            always        = false; ///< a marquee whatever the totals
         };
 
         static DWORD WINAPI     ThreadEntry(LPVOID param);
@@ -82,6 +83,7 @@ namespace wxl::runtime::ui
 
         // Owned by the dialog's thread.
         bool  m_allowCancel     = false;
+        bool  m_alwaysMarquee   = false; ///< opened with WXL_PROGRESS_INDETERMINATE: no update makes it a real bar
         bool  m_indeterminate   = false;
         bool  m_nativeMarquee   = false; ///< the common controls animate PBS_MARQUEE (version 6); else a timer sweeps
         int   m_sweepPos        = 0;
