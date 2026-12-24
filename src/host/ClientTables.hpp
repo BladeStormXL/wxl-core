@@ -5,11 +5,11 @@
 // the client renames is then renamed here alone; a layout that moves stops the build at the sizes.
 //
 // Every function of every table is called on the main thread, the one that called ext_host_start; from another one
-// the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files". The
-// functions given to `set_resolver` and `set_provider` of "files" are called by the client on any thread. What
-// `get` answered works until the call of the closing stage has returned (until ext_host_stop when that stage is never
-// told): the tables are then let go (Release), and each function below does nothing and answers 0, null, or what it
-// says.
+// the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files", and so
+// is every function of "progress", two threads at once. The functions given to `set_resolver` and `set_provider` of
+// "files" are called by the client on any thread. What `get` answered works until the call of the closing stage has
+// returned (until ext_host_stop when that stage is never told): the tables are then let go (Release), and each
+// function below does nothing and answers 0, null, or what it says.
 
 #pragma once
 
@@ -187,6 +187,31 @@ extern "C"
         void (*set_resolver)(ext_file_resolver fn);
         void (*set_provider)(ext_file_provider fn);
     };
+
+    /// What `open` of "progress" shows. The texts are UTF-8, copied during the call, 8192 bytes of each at most;
+    /// a null title or label gets the client's own, a null message shows nothing.
+    struct ext_progress_desc
+    {
+        uint32_t    struct_size;
+        uint32_t    flags;
+        const char* title;
+        const char* message;
+        const char* cancel_label;
+        uint32_t    total;
+    };
+
+    /// A window of the client that shows how far a job is, on a thread of its own. A handle is never given again,
+    /// 0 is none. Every function is for any thread, two at once, from ext_host_start on; `open` and `close` wait
+    /// for the window's thread.
+    struct ext_progress_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint64_t (*open)(const ext_progress_desc* desc);
+        int (*update)(uint64_t handle, uint32_t current, uint32_t total, const char* message);
+        int (*is_cancelled)(uint64_t handle);
+        int (*close)(uint64_t handle);
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -201,6 +226,8 @@ static_assert(sizeof(ext_interface_api) == 56);
 static_assert(sizeof(ext_net_api) == 48);
 static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolver) == 24 &&
               offsetof(ext_files_api, set_provider) == 32);
+static_assert(sizeof(ext_progress_desc) == 40 && offsetof(ext_progress_desc, total) == 32);
+static_assert(sizeof(ext_progress_api) == 40 && offsetof(ext_progress_api, close) == 32);
 
 namespace wxl::host::client
 {
@@ -208,7 +235,11 @@ namespace wxl::host::client
 
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
-                       kObjectsVersion = 1;
+                       kObjectsVersion = 1, kProgressVersion = 1;
+
+    /// Flags of ext_progress_desc, and the most bytes the client copies of each of its texts.
+    constexpr uint32_t kProgressCancel = 1, kProgressNoTotal = 2;
+    constexpr size_t   kProgressText   = 8192;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -223,6 +254,8 @@ namespace wxl::host::client
     inline const ext_files_api*     g_files     = nullptr;
     inline const ext_widgets_api*   g_widgets   = nullptr;
     inline const ext_objects_api*   g_objects   = nullptr;
+    /// Read on any thread, written on the main one.
+    inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
 
     // Whose fault a fault is. A fault raised while a function of the client runs is the client's, whoever called
     // that function: unwinding the client from the middle of it would leave what it was doing half done. So each
@@ -281,10 +314,15 @@ namespace wxl::host::client
         g_net       = Get<ext_net_api>("net", kNetVersion);
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
+        g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
-    inline void Release() { g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr; }
+    inline void Release()
+    {
+        g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
+        g_progress.store(nullptr, std::memory_order_release);
+    }
 
     inline void Unbind()
     {
@@ -1026,5 +1064,43 @@ namespace wxl::host::client
         }
         /// Whether the client asked for the bytes, and not only whether the file exists.
         inline bool Wants(const Writer* writer) { return writer && writer->write; }
+    }
+
+    namespace progress
+    {
+        // Any thread, two at once. Each reads the table once: a call that began before the tables were let go ends
+        // in the client, which answers 0 for a window that is closed.
+
+        /// A window, or 0. The client reads `desc` and its texts during the call: they are the caller's own memory.
+        inline uint64_t Open(const ext_progress_desc* desc)
+        {
+            const auto* table = g_progress.load(std::memory_order_acquire);
+            if (!table) return 0;
+            const Into into;
+            return table->open(desc);
+        }
+        /// 1, or 0 for a window that is not open. A null `message` leaves the text as it is.
+        inline int Update(uint64_t handle, uint32_t current, uint32_t total, const char* message)
+        {
+            const auto* table = g_progress.load(std::memory_order_acquire);
+            if (!table) return 0;
+            const Into into;
+            return table->update(handle, current, total, message);
+        }
+        inline int IsCancelled(uint64_t handle)
+        {
+            const auto* table = g_progress.load(std::memory_order_acquire);
+            if (!table) return 0;
+            const Into into;
+            return table->is_cancelled(handle);
+        }
+        /// 1 once the window is gone, or 0 for one that is not open.
+        inline int Close(uint64_t handle)
+        {
+            const auto* table = g_progress.load(std::memory_order_acquire);
+            if (!table) return 0;
+            const Into into;
+            return table->close(handle);
+        }
     }
 }

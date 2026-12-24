@@ -60,6 +60,7 @@ namespace
         wxl::host::WithdrawStorage();
         wxl::runtime::owners::TakeBackLate();
         ext::Unload();
+        wxl::host::WithdrawProgress();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
@@ -133,6 +134,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishNet(), "wxl.net", "the \"net\" table");
     Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");
     Missing(wxl::host::PublishStorage(), "wxl.storage", "the \"files\" table");
+    Missing(wxl::host::PublishProgress(), "wxl.progress", "the \"progress\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);

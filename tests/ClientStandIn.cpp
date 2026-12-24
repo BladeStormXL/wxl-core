@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // wxl-client-stand-in <mode> <WarcraftXL.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
-// client. It loads the real DLL, gives it the table of ext_host_start and the four tables behind `get`, and tells it
+// client. It loads the real DLL, gives it the table of ext_host_start and the tables behind `get`, and tells it
 // stages, frames, interface loads, messages and the events of its world. Its script state is the stand-in of FakeLua.hpp with a protected call
 // whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension. It looks for a
 // file as a client does: the resolver then the provider it was given, on whatever thread opens the file.
@@ -23,6 +23,9 @@
 //   storage-older  a client whose "files" table ends before set_provider: redirects and no provider
 //   storage-none  a client without its "files" table
 //   storage-idle  an extension that registers nothing: the client is given neither a resolver nor a provider
+//   progress wxl.progress: each call, the texts copied and cut, handles that are wrong or closed, other threads,
+//            a text that cannot be read on the main thread and on another, the end with windows open
+//   progress-none  a client without its "progress" table
 //   unload-fault  an extension that faults on a thread of its own during its load, and one during the unload
 //   client-fault  the client faults inside a file read and inside a push an extension asked for: a child process
 //            ends on each
@@ -46,6 +49,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -808,6 +812,107 @@ namespace
     int  FileExists(const char* name, uint32_t flags) { return Find(name, flags, nullptr) ? 1 : 0; }
     ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver, &SetProvider };
 
+    // ---- the "progress" table: no window is made, each is a record. Any thread, two at once. ----
+
+    struct ProgressWindow
+    {
+        bool        open = true, cancelled = false, hasTitle = false, hasMessage = false, hasLabel = false;
+        std::string title, message, label;
+        const char* titleAt = nullptr; ///< where the title given was
+        uint32_t    flags = 0, current = 0, total = 0;
+        DWORD       openedOn = 0, closedOn = 0;
+        int         updates = 0;
+    };
+    std::mutex                         g_progressLock;
+    std::map<uint64_t, ProgressWindow> g_progressWindows;        ///< under g_progressLock, the closed ones too
+    uint64_t                           g_progressNext = 0x500000001ull;
+    std::atomic<int> g_progressOpens{ 0 }, g_progressRefused{ 0 }, g_progressCalls{ 0 }, g_progressStray{ 0 },
+        g_progressLong{ 0 };
+
+    std::string ProgressText(const char* text, bool* has)
+    {
+        *has = text != nullptr;
+        if (!text) return {};
+        const size_t length = strnlen(text, 8193);
+        if (length > 8192) ++g_progressLong;
+        return std::string(text, length > 8192 ? 8192 : length);
+    }
+    uint64_t ProgressOpen(const ext_progress_desc* desc)
+    {
+        ++g_progressCalls;
+        if (!desc || desc->struct_size < sizeof(ext_progress_desc) || (desc->flags & ~3u))
+        {
+            ++g_progressRefused;
+            return 0;
+        }
+        ProgressWindow w;
+        w.title    = ProgressText(desc->title, &w.hasTitle);
+        w.message  = ProgressText(desc->message, &w.hasMessage);
+        w.label    = ProgressText(desc->cancel_label, &w.hasLabel);
+        w.titleAt  = desc->title;
+        w.flags    = desc->flags;
+        w.total    = desc->total;
+        w.openedOn = GetCurrentThreadId();
+        ++g_progressOpens;
+        std::lock_guard<std::mutex> guard(g_progressLock);
+        g_progressWindows[g_progressNext] = w;
+        return g_progressNext++;
+    }
+    /// The open window of a handle, under the lock; a call for another one is counted.
+    ProgressWindow* ProgressFind(uint64_t handle)
+    {
+        ++g_progressCalls;
+        const auto it = g_progressWindows.find(handle);
+        if (it != g_progressWindows.end() && it->second.open) return &it->second;
+        ++g_progressStray;
+        return nullptr;
+    }
+    int ProgressUpdate(uint64_t handle, uint32_t current, uint32_t total, const char* message)
+    {
+        bool              has  = false;
+        const std::string text = ProgressText(message, &has);
+        std::lock_guard<std::mutex> guard(g_progressLock);
+        ProgressWindow* w = ProgressFind(handle);
+        if (!w) return 0;
+        w->current = current, w->total = total, ++w->updates;
+        if (has) w->message = text;
+        return 1;
+    }
+    int ProgressIsCancelled(uint64_t handle)
+    {
+        std::lock_guard<std::mutex> guard(g_progressLock);
+        const ProgressWindow* w = ProgressFind(handle);
+        return w && w->cancelled ? 1 : 0;
+    }
+    int ProgressClose(uint64_t handle)
+    {
+        std::lock_guard<std::mutex> guard(g_progressLock);
+        ProgressWindow* w = ProgressFind(handle);
+        if (!w) return 0;
+        w->open     = false;
+        w->closedOn = GetCurrentThreadId();
+        return 1;
+    }
+    ext_progress_api g_progressApi = { sizeof(ext_progress_api), 1, &ProgressOpen, &ProgressUpdate, &ProgressIsCancelled,
+                                       &ProgressClose };
+    /// A copy of the record of a window; one never opened reads as closed.
+    ProgressWindow WindowOf(uint64_t handle)
+    {
+        std::lock_guard<std::mutex> guard(g_progressLock);
+        const auto it = g_progressWindows.find(handle);
+        if (it != g_progressWindows.end()) return it->second;
+        ProgressWindow none;
+        none.open = false;
+        return none;
+    }
+    int OpenWindows()
+    {
+        std::lock_guard<std::mutex> guard(g_progressLock);
+        int n = 0;
+        for (const auto& entry : g_progressWindows) n += entry.second.open ? 1 : 0;
+        return n;
+    }
+
     // ---- the table of ext_host_start ----
 
     void (*g_frame)(void)                                         = nullptr;
@@ -1473,6 +1578,7 @@ namespace
         if (!std::strcmp(name, "interface")) table = &g_interface, has = g_interface.version;
         if (!std::strcmp(name, "net")) table = &g_net, has = g_net.version;
         if (!std::strcmp(name, "files")) table = &g_files, has = g_files.version;
+        if (!std::strcmp(name, "progress")) table = &g_progressApi, has = g_progressApi.version;
         if (!std::strcmp(name, "widgets") && !g_noWidgets) table = &g_widgets, has = g_widgets.version;
         if (!std::strcmp(name, "objects") && !g_noObjects) table = &g_objectsApi, has = g_objectsApi.version;
         return g_older || version == has ? table : nullptr;
@@ -1493,6 +1599,7 @@ namespace
         Poison(g_interface);
         Poison(g_net);
         Poison(g_files);
+        Poison(g_progressApi);
     }
 
     HMODULE g_dll = nullptr;
@@ -3009,6 +3116,212 @@ namespace
         CHECK(FreeLibrary(g_dll));
     }
 
+    // ---- wxl.progress ----
+
+    void StageWindowed(const std::string& name)
+    {
+        Stage(name, g_built + "\\wxl-test-windowed\\wxl-test-windowed.dll", ManifestOf(g_built + "\\wxl-test-windowed\\wxl.json"));
+    }
+    uint64_t OpenWindow(const std::string& module, int how, int* answer = nullptr)
+    {
+        const auto open = Export<uint64_t (*)(int, int*)>(module, "Test_Open");
+        return open ? open(how, answer) : 0;
+    }
+    int UpdateWindow(const std::string& module, uint64_t id, uint32_t current, uint32_t total, int message)
+    {
+        return Export<int (*)(uint64_t, uint32_t, uint32_t, int)>(module, "Test_Update")(id, current, total, message);
+    }
+    int  WindowCancelled(const std::string& module, uint64_t id) { return Export<int (*)(uint64_t)>(module, "Test_Cancelled")(id); }
+    void CloseWindow(const std::string& module, uint64_t id) { Export<void (*)(uint64_t)>(module, "Test_Close")(id); }
+    /// Runs `fn` on a thread of its own; false when it did not end in twenty seconds.
+    bool OnThread(std::function<void()> fn)
+    {
+        std::atomic<bool> done{ false };
+        std::thread       thread([&] { fn(); done = true; });
+        for (int waited = 0; !done && waited < 20000; ++waited) Sleep(1);
+        if (!done)
+        {
+            thread.detach();
+            return false;
+        }
+        thread.join();
+        return true;
+    }
+
+    void Progress()
+    {
+        for (const char* name : { "windowed-a", "windowed-b", "windowed-c" }) StageWindowed(name);
+        CHECK(g_start(&g_api) == 1);
+        CHECK(g_asked["progress"] == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count(": loaded: wxl.progress answers") == 3 && !Logged("wxl.progress is not published"));
+        const DWORD main = GetCurrentThreadId();
+
+        // Every text, a cancel button and a total. The handle is the client's; the texts are copies.
+        int            answer = -1;
+        const uint64_t first  = OpenWindow("windowed-a", 0, &answer);
+        ProgressWindow w      = WindowOf(first);
+        CHECK(answer == 1 && first >= 0x500000001ull && w.open && w.openedOn == main);
+        CHECK(w.title == "Title" && w.message == "one\ntwo" && w.label == "&Stop && go" && w.flags == 1 && w.total == 10);
+        CHECK(w.titleAt && w.titleAt != Export<const char* (*)()>("windowed-a", "Test_Title")());
+
+        // No text: the client's own title and label. Empty ones: the same, and an empty message.
+        const uint64_t bare = OpenWindow("windowed-a", 1, &answer);
+        w                   = WindowOf(bare);
+        CHECK(answer == 1 && w.open && !w.hasTitle && !w.hasMessage && !w.hasLabel && w.flags == 0 && w.total == 0);
+        const uint64_t empty = OpenWindow("windowed-a", 2, &answer);
+        w                    = WindowOf(empty);
+        CHECK(answer == 1 && w.open && !w.hasTitle && w.hasMessage && w.message.empty() && !w.hasLabel);
+        // A flag the service does not name is dropped, as the window of a 32-bit client ignores it.
+        const uint64_t flagged = OpenWindow("windowed-a", 3, &answer);
+        CHECK(answer == 1 && WindowOf(flagged).open && WindowOf(flagged).flags == 2 && g_progressRefused == 0);
+        // Texts longer than the client copies are cut by the host.
+        const uint64_t lengthy = OpenWindow("windowed-a", 7, &answer);
+        w                      = WindowOf(lengthy);
+        CHECK(answer == 1 && w.title.size() == 8192 && w.message.size() == 8192 && w.label.size() == 8192 && g_progressLong == 0);
+
+        // Refused before the client is asked: a short description, none, nowhere to write the handle.
+        int calls = g_progressCalls;
+        for (const int how : { 4, 5, 9 })
+        {
+            answer = -1;
+            CHECK(OpenWindow("windowed-a", how, &answer) == 0 && answer == 0);
+        }
+        CHECK(g_progressCalls == calls && OpenWindows() == 5);
+
+        // Updates: a message, none, an empty one.
+        CHECK(UpdateWindow("windowed-a", first, 3, 10, 1) == WXL_OK);
+        w = WindowOf(first);
+        CHECK(w.current == 3 && w.total == 10 && w.message == "text" && w.updates == 1);
+        UpdateWindow("windowed-a", first, 4, 0, 0);
+        w = WindowOf(first);
+        CHECK(w.current == 4 && w.total == 0 && w.message == "text" && w.updates == 2);
+        UpdateWindow("windowed-a", first, 5, 10, 2);
+        CHECK(WindowOf(first).message.empty() && WindowOf(first).updates == 3);
+
+        // A cancel: the window stays until it is closed.
+        CHECK(WindowCancelled("windowed-a", first) == 0);
+        {
+            std::lock_guard<std::mutex> guard(g_progressLock);
+            g_progressWindows[first].cancelled = true;
+        }
+        CHECK(WindowCancelled("windowed-a", first) == 1 && WindowCancelled("windowed-a", bare) == 0 && WindowOf(first).open);
+        // Another extension may use the handle, as in a 32-bit client.
+        CHECK(WindowCancelled("windowed-b", first) == 1);
+
+        // A handle that was never given, none, and a closed one: the client is not asked.
+        CloseWindow("windowed-a", first);
+        CHECK(!WindowOf(first).open && WindowOf(first).closedOn == main);
+        calls = g_progressCalls;
+        for (const uint64_t wrong : { uint64_t(0), uint64_t(1), first, first + 1000, ~uint64_t(0) })
+        {
+            CHECK(UpdateWindow("windowed-a", wrong, 1, 2, 1) == WXL_OK && WindowCancelled("windowed-a", wrong) == 0);
+            CloseWindow("windowed-a", wrong);
+        }
+        CHECK(g_progressCalls == calls && g_progressStray == 0 && WindowOf(first).updates == 3 && OpenWindows() == 4);
+        for (const uint64_t id : { bare, empty, flagged, lengthy }) CloseWindow("windowed-a", id);
+        CHECK(OpenWindows() == 0);
+
+        // Another thread: each call, as the extension's code.
+        uint64_t threaded = 0;
+        int      seen     = -1;
+        DWORD    other    = 0;
+        CHECK(OnThread([&] {
+            other    = GetCurrentThreadId();
+            threaded = OpenWindow("windowed-b", 0);
+            UpdateWindow("windowed-b", threaded, 7, 9, 1);
+            seen = WindowCancelled("windowed-b", threaded);
+        }));
+        w = WindowOf(threaded);
+        CHECK(threaded && w.open && w.openedOn == other && other != main && w.current == 7 && w.message == "text" && seen == 0);
+        // Four threads at once, two extensions: every window opened is closed, by its thread or by another.
+        std::atomic<int> opened{ 0 };
+        uint64_t         shared[4] = {};
+        {
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t)
+                threads.emplace_back([&, t] {
+                    const char* module = t % 2 ? "windowed-a" : "windowed-c";
+                    for (int i = 0; i < 200; ++i)
+                    {
+                        const uint64_t id = OpenWindow(module, i % 3);
+                        if (id) ++opened;
+                        UpdateWindow(module, id, uint32_t(i), 200, i % 3);
+                        WindowCancelled(module, id);
+                        if (i == 199) shared[t] = id;
+                        else CloseWindow(module, id);
+                    }
+                });
+            for (std::thread& thread : threads) thread.join();
+            threads.clear();
+            for (int t = 0; t < 4; ++t)
+                threads.emplace_back([&, t] {
+                    for (int i = 0; i < 4; ++i) CloseWindow("windowed-a", shared[(t + i) % 4]);
+                });
+            for (std::thread& thread : threads) thread.join();
+        }
+        CHECK(opened == 800 && OpenWindows() == 1 && g_progressStray == 0);
+
+        // A title that cannot be read faults in the extension's call, before the client is asked: windowed-b is
+        // disabled, on the main thread, and its windows are closed there, the one it opened on a thread included.
+        const uint64_t second = OpenWindow("windowed-b", 0);
+        const uint64_t kept   = OpenWindow("windowed-a", 0);
+        CHECK(second && kept && OpenWindows() == 3);
+        calls  = g_progressCalls;
+        answer = 5;
+        CHECK(OpenWindow("windowed-b", 6, &answer) == 0 && answer == -1);
+        CHECK(g_progressCalls == calls + 2 && g_progressOpens == 808);
+        CHECK(Has(LineWith("extensions: 'windowed-b' is disabled: an access violation"), "2 progress dialogs"));
+        CHECK(!WindowOf(threaded).open && !WindowOf(second).open && WindowOf(second).closedOn == main && WindowOf(kept).open);
+        // Disabled: no window, and the client is not asked.
+        calls = g_progressCalls;
+        CHECK(OpenWindow("windowed-b", 0, &answer) == 0 && g_progressCalls == calls);
+
+        // A message that cannot be read, on another thread: windowed-c is stopped there, the client was not asked,
+        // and its window is closed at the next frame, on the main thread.
+        const uint64_t late = OpenWindow("windowed-c", 0);
+        int            ran  = -1;
+        calls               = g_progressCalls;
+        CHECK(OnThread([&] { ran = UpdateWindow("windowed-c", late, 1, 2, 3); }));
+        CHECK(ran == WXL_E_EXPIRED && g_progressCalls == calls && WindowOf(late).open && WindowOf(late).updates == 0);
+        CHECK(Has(LineWith("extensions: 'windowed-c' is disabled: an access violation"),
+                  "; what it holds is taken back on the main thread"));
+        CHECK(OnThread([&] { CHECK(OpenWindow("windowed-c", 0) == 0); }) && g_progressCalls == calls);
+        Frame();
+        CHECK(!WindowOf(late).open && WindowOf(late).closedOn == main);
+        CHECK(Has(LineWith("extensions: 'windowed-c', disabled on another thread: taken back: "), "1 progress dialogs"));
+
+        // The end with windows open: one of windowed-a, closed as the extension ends, and one opened outside any
+        // extension's code, closed by the host before it lets the tables go.
+        const uint64_t nobodys = Export<uint64_t (*)()>("windowed-a", "Test_OpenAsNone")();
+        CHECK(nobodys && WindowOf(nobodys).open && OpenWindows() == 2);
+        g_stage(3);
+        CHECK(Has(LineWith("extensions: 'windowed-a' ends; taken back: "), "1 progress dialogs"));
+        CHECK(!WindowOf(kept).open && !WindowOf(nobodys).open && OpenWindows() == 0 && g_progressStray == 0);
+        CHECK(LoggedInOrder("extensions: 'windowed-a' ends", "progress: 1 dialog(s) no extension closed, closed with the host"));
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && g_progressLong == 0 && FreeLibrary(g_dll));
+    }
+
+    /// A client without its "progress" table: the service is not there, and everything else is.
+    void ProgressNone()
+    {
+        g_lacks = "progress";
+        StageWindowed("windowed-n");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count("host: wxl.progress is not published: the client lacks the \"progress\" table") == 1);
+        CHECK(Logged("windowed-n: loaded: no wxl.progress") && Count("is not published") == 1);
+        Frame();
+        g_stage(3);
+        PoisonTables();
+        g_stop();
+        CHECK(g_progressCalls == 0 && g_trapped == 0 && !Logged("is disabled") && FreeLibrary(g_dll));
+    }
+
     // ---- a fault on another thread during the load and the unload ----
 
     int  g_faultStatus = -2;
@@ -3182,7 +3495,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|storage|storage-end|storage-older|storage-none|storage-idle|unload-fault|client-fault|given> "
+                    "client-fault|refused|missing|older|settings|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
                     "<WarcraftXL.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -3258,6 +3571,8 @@ int main(int argc, char** argv)
     else if (mode == "storage-older") StorageOlder();
     else if (mode == "storage-none") StorageNone();
     else if (mode == "storage-idle") StorageIdle();
+    else if (mode == "progress") Progress();
+    else if (mode == "progress-none") ProgressNone();
     else if (mode == "unload-fault") UnloadFault();
     else if (mode == "client-fault")
     {

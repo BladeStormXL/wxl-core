@@ -29,6 +29,12 @@ namespace wxl::host
     /// before the first extension's DLL is freed. Nothing is registered from here on.
     void WithdrawStorage();
 
+    /// wxl.progress: over the "progress" table. Its functions answer on any thread.
+    bool PublishProgress();
+    /// Closes the windows still open, those no extension owns included; none is opened from here on. After the
+    /// extensions are unloaded, before the client's tables are let go.
+    void WithdrawProgress();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

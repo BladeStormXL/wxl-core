@@ -26,7 +26,8 @@ settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test`
 `WarcraftXL.dll`, the core for a 64-bit client that loads that DLL by itself and gives it its tables (`src/host`): the
 extensions load at the same stages and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
 `OnWorldLeave`, through `wxl.ecs` a table each of the client's world of entities, and through `wxl.storage` redirects
-and providers of the files the client opens, without transforms. The hooks, the patches and everything under
+and providers of the files the client opens, without transforms, and through `wxl.progress` the progress window of
+the client. The hooks, the patches and everything under
 `src/client` stay the 32-bit client's.
 
 Documentation: wxl_docs/core
