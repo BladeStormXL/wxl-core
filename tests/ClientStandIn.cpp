@@ -2503,7 +2503,7 @@ namespace
         g_stage(2);
         // A client without "objects" takes no function in a table: the four of TS are refused by the core, with one line.
         CHECK(!Logged("host: wxl.script is not published") &&
-              Logged(older ? "wxl-test-scripts: loaded: 629 functions added" : "wxl-test-scripts: loaded: 633 functions added"));
+              Logged(older ? "wxl-test-scripts: loaded: 630 functions added" : "wxl-test-scripts: loaded: 634 functions added"));
         CHECK(Count("script: this client takes no function in a table") == (older ? 1u : 0u) &&
               Count("script: this client has no script objects") == (older ? 1u : 0u));
         CHECK(Logged("wxl-script: #1 start: five functions and one type added"));
@@ -2513,6 +2513,18 @@ namespace
         CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0" && Call("TS_Many599", { N(5) }).Printed() == "10.0");
         CHECK(Call("TS_Many7", { N(4) }).Printed() == "'replaced'");
         CHECK(Call("TA_Add", { N(2), N(3) }).Printed() == "5.0");
+
+        // The longest name of a function, and one character more: in a table where the client takes one. wxl.lua keeps
+        // the 63 characters of its header.
+        {
+            const std::string longest = older ? std::string(127, 'n') : "C_Long." + std::string(120, 'n'), longer = longest + "n";
+            CHECK(Call("TS_Take", { S(longest) }).Printed() == "true" && Call(longest.c_str()).Printed() == "'script'");
+            CHECK(Call("TS_Take", { S(longer) }).Printed() == "false" && Call(longer.c_str()).raised);
+            CHECK(Call("TS_TakeLua", { S(std::string(63, 'L')) }).Printed() == "true" && Call(std::string(63, 'L').c_str()).Printed() == "'lua'");
+            CHECK(Call("TS_TakeLua", { S(std::string(64, 'L')) }).Printed() == "false" && Call(std::string(64, 'L').c_str()).raised);
+            BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+            CHECK(Call(longest.c_str()).Printed() == "'script'");
+        }
 
         // Fail with an object alive: its destructor ran before the error was raised, with the place of the script.
         CHECK(Call("TS_Fail").Printed() == "error Test.lua:7: refused with 1 object(s) alive");
@@ -2822,6 +2834,13 @@ namespace
             CHECK(Call("TS.Is", { made.results[0] }).Printed() == "false,nil,false" && Call("TS.Ended").Printed() == "3.0");
             g_frame();
             CHECK(Call("TS.Ended").Printed() == "4.0" && g.stack.empty() && !g_jump);
+            // The longest name of a type, whole in the message, and one character more.
+            const std::string longest(127, 't');
+            made = Call("TS_Type", { S(longest) });
+            CHECK(made.results.size() == 1 && made.results[0].type == 7 && Method(longest, "Count", { made.results[0], N(1) }).Printed() == "2.0");
+            CHECK(Method(longest, "Count", { N(1) }).Printed() == "error Test.lua:7: Usage: " + longest + ":Count()");
+            CHECK(Call("TS_Type", { S(longest + "t") }).Printed() == "false" && CollectObjects() == 1);
+            g_frame();
         }
 
         Tables();
@@ -2892,7 +2911,7 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 633 functions added"));
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 634 functions added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         g_ranFns = 0;
         CHECK(Call("TS_Hear", { Noting() }).Printed() == "false,false,false" && Call("TS_Keep", { Noting() }).Printed() == "false");
@@ -2909,7 +2928,7 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 633 functions added"));
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 634 functions added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         Tables();
         TablesTo();

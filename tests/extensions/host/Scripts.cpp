@@ -123,6 +123,30 @@ namespace
         script->FunctionDrop(held);
     }
 
+    void __cdecl CountOf(WXL_ScriptCall* call)
+    {
+        WXL_ScriptValue v{};
+        v.type   = 3;
+        v.number = detail::ScriptApi()->Count(call);
+        detail::ScriptApi()->Return(call, &v, 1);
+    }
+    void __cdecl NoEnd(void*) {}
+    /// TS_Type(name): an object of a new type of that name, whose method Count answers how many arguments it got; false
+    /// for a type refused.
+    void __cdecl TypeNamed(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptApi*   script   = detail::ScriptApi();
+        const WXL_ScriptMethod method   = { "Count", &CountOf };
+        uint32_t               size     = 0;
+        const WXL_ObjectType   type     = script->ObjectType(script->Text(call, 1, &size), &method, 1, &NoEnd);
+        const WXL_Object       made     = type ? script->ObjectNew(type, &alive) : 0;
+        WXL_ScriptValue        v{};
+        v.type   = made ? WXL_SCRIPT_OBJECT : 1;
+        v.handle = made;
+        script->Return(call, &v, 1);
+        if (made) script->ObjectRelease(made);
+    }
+
     // ---- tables, and the text of a global
 
     /// {name = "a\0b", ["in"] = {4, 8, deep = {x = true}}}
@@ -311,6 +335,7 @@ class Scripts : public Extension
         if (detail::ScriptApi()->AddFunction("TS_Outer", &Outer) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_Inner", &Inner) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_Raise", &Raise) == WXL_OK) ++added;
+        if (detail::ScriptApi()->AddFunction("TS_Type", &TypeNamed) == WXL_OK) ++added;
         if (detail::ScriptApi()->AddFunction("TS_CallBad", &CallBad) == WXL_OK) ++added;
         Log::Info("loaded: {} functions added", added);
     }

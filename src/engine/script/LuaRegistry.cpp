@@ -32,6 +32,7 @@
 #include "engine/script/Taint.hpp"
 #include "runtime/HookPoints.hpp"
 #include "runtime/script/Interface.hpp"
+#include "wxl/abi/Script.h"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/free/F.hpp"
 #include "wxl/offsets/free/O.hpp"
@@ -49,15 +50,19 @@ namespace
     constexpr int kMaxChunks    = 16;
     constexpr int kMaxCallbacks = 16;
 
+    /// The longest name of AddFunction: what wxl.lua says it takes. AddClosure's is wxl.script's.
+    constexpr size_t kLongestLuaName = 63;
+
     struct Entry
     {
-        char            name[64];
+        char            name[WXL_SCRIPT_MAX_NAME + 1];
         WXL_LuaFunction fn;
         void*           value;   ///< the upvalue of a function added with AddClosure
         bool            closure; ///< added with AddClosure: its function is one of the callbacks
         uint32_t        written; ///< added with AddClosure: the script state it was written in, 0 for none
         bool            told;    ///< its table is a global that is no table: said once
     };
+    static_assert(sizeof Entry::name > WXL_SCRIPT_MAX_NAME && sizeof Entry::name > kLongestLuaName, "an entry holds the longest name");
     /// No limit of number. An entry never moves.
     std::deque<Entry> g_entries;
     /// The functions of wxl.lua, for the client's check of script functions.
@@ -235,10 +240,10 @@ namespace wxl::script
 
     namespace
     {
-        /// The entry of `name`, made when the name is new; null for a name that does not fit.
-        Entry* EntryOf(const char* name)
+        /// The entry of `name`, made when the name is new; null for a name of more than `longest` characters.
+        Entry* EntryOf(const char* name, size_t longest)
         {
-            if (!g_hooked || !name || !*name || std::strlen(name) >= sizeof Entry{}.name) return nullptr;
+            if (!g_hooked || !name || !*name || std::strlen(name) > longest) return nullptr;
             for (Entry& held : g_entries)
                 if (std::strcmp(held.name, name) == 0) return &held;
             Entry& made = g_entries.emplace_back();
@@ -249,7 +254,7 @@ namespace wxl::script
 
     bool AddFunction(const char* name, WXL_LuaFunction fn)
     {
-        Entry* e = fn ? EntryOf(name) : nullptr;
+        Entry* e = fn ? EntryOf(name, kLongestLuaName) : nullptr;
         if (!e) return false;
         e->fn      = fn;
         e->value   = nullptr;
@@ -265,7 +270,7 @@ namespace wxl::script
     bool AddClosure(const char* name, WXL_LuaFunction fn, void* value)
     {
         if (!fn || !AllowCallback(fn)) return false;
-        Entry* e = EntryOf(name);
+        Entry* e = EntryOf(name, WXL_SCRIPT_MAX_NAME);
         if (!e) return false;
         e->fn      = fn;
         e->value   = value;

@@ -697,6 +697,17 @@ namespace
         const WXL_ScriptValue v = Str("after");
         api->Return(call, &v, 1);
     }
+    // The longest names: a function's with its table and the dot, and a type's.
+    const std::string g_longest     = "C_Test." + std::string(WXL_SCRIPT_MAX_NAME - 7, 'n');
+    const std::string g_longestType = std::string(WXL_SCRIPT_MAX_NAME, 't');
+    WXL_ObjectType    g_longType    = 0;
+    void __cdecl XNewLong(WXL_ScriptCall* call)
+    {
+        const WXL_Object      made = api->ObjectNew(g_longType, &g_ends);
+        const WXL_ScriptValue v    = Obj(made);
+        api->Return(call, &v, 1);
+        api->ObjectRelease(made);
+    }
     int __cdecl FromLua(void* state)
     {
         gs::PushString(state, "lua");
@@ -737,7 +748,12 @@ namespace
         add("NotTable.After", &XAfter);
         CHECK(api->AddFunction("A.B.C", &XAfter) == WXL_E_INVALID_ARGUMENT && api->AddFunction(".B", &XAfter) == WXL_E_INVALID_ARGUMENT &&
               api->AddFunction("A.", &XAfter) == WXL_E_INVALID_ARGUMENT);
-        CHECK(added == 618 && script::Added() == 617);
+        add(g_longest.c_str(), &XAfter);
+        add("X_NewLong", &XNewLong);
+        CHECK(g_longest.size() == 127 && api->AddFunction((g_longest + "n").c_str(), &XAfter) == WXL_E_INVALID_ARGUMENT);
+        g_longType = api->ObjectType(g_longestType.c_str(), methods, 1, &OEnd);
+        CHECK(g_longType && !api->ObjectType((g_longestType + "t").c_str(), methods, 1, &OEnd));
+        CHECK(added == 620 && script::Added() == 619);
     }
 
     // ---- scripts ------------------------------------------------------------------------------------------------
@@ -856,6 +872,10 @@ int main(int argc, char** argv)
     LoadInterface();
     // A function in a table that was absent, in one that was there, and a global that is no table, left alone.
     CHECK(Run("return C_Test.After(), Present.After(), NotTable") == "after,after,5");
+    CHECK(Run("return " + g_longest + "()") == "after");
+    // A name of wxl.lua keeps the limit of its header.
+    CHECK(wxl::script::AddFunction(std::string(63, 'L').c_str(), &FromLua) && Run("return " + std::string(63, 'L') + "()") == "lua");
+    CHECK(!wxl::script::AddFunction(std::string(64, 'L').c_str(), &FromLua) && Run("return " + std::string(64, 'L')) == "nil");
 
     // ---- functions: 600 of one C function, one replaced, a description raised, wrong types -----------------------
     CHECK(Run("return X_Many0(n4), X_Many599(n5), X_Many7(n4)") == "8,10,replaced");
@@ -1028,6 +1048,7 @@ int main(int argc, char** argv)
     openBase();
     // In a new state the two globals of before are absent: both tables are made.
     CHECK(Run("return C_Test.After(), Present.After(), type(NotTable)") == "after,after,table" && Same(g_left, taint::State{ nullptr, 1, 0 }));
+    CHECK(Run("return " + g_longest + "()") == "after");
     // What an addon put in place of a name, in a table or not, is still there after the load of the next addon.
     Run("C_Test.After = function() return 'hooked' end X_Nothing = function() return 'mine' end", "Addon");
     LoadInterface();
@@ -1059,6 +1080,9 @@ int main(int argc, char** argv)
     CHECK(Run("return pcall(O.Value, X_NewOther())") == "false,script: Usage: timer:Value()");
     CHECK(Run("return pcall(O.Value, {})") == "false,script: Usage: timer:Value()" && Run("return pcall(O.Value)") == "false,script: Usage: timer:Value()");
     CHECK(Run("return pcall(O.Value, U)") == "false,script: Usage: timer:Value()" && Run("return X_Is(U)") == "false,false,false,?");
+    // The longest type name, whole in the message.
+    CHECK(Run("return X_NewLong():Value()") == "1,false,clean");
+    CHECK(Run("return pcall(X_NewLong().Value, {})") == "false,script: Usage: " + g_longestType + ":Value()");
     CHECK(Run("return X_Is(O)") == "true,true,false,?" && Run("return X_Is(X_NewOther())") == "false,false,true,?");
     // A method is a C function: its environment cannot be changed.
     CHECK(Run("return pcall(setfenv, O.Value, {})") == "false,script: 'setfenv' cannot change environment of given object");
@@ -1076,7 +1100,7 @@ int main(int argc, char** argv)
     CHECK(api->ObjectAlive(dropped) == 0 && api->ObjectSelf(dropped, g_timer) == &g_ends && g_ends == ends && g_endsInScript == 0);
     script::Frame();
     script::Frame();
-    CHECK(g_ends == ends + 3 && g_endsInScript == 0 && g_endSelf == &g_ends && api->ObjectSelf(dropped, g_timer) == nullptr);
+    CHECK(g_ends == ends + 5 && g_endsInScript == 0 && g_endSelf == &g_ends && api->ObjectSelf(dropped, g_timer) == nullptr);
     // Held by the extension alone it survives; the address of one that ended, used again by other userdata, is no object.
     CHECK(Run("X_New()") == "" && g_object != dropped);
     collect();
@@ -1084,7 +1108,7 @@ int main(int argc, char** argv)
     Run("X_Let()");
     collect();
     script::Frame();
-    CHECK(api->ObjectAlive(g_object) == 0 && g_ends == ends + 4);
+    CHECK(api->ObjectAlive(g_object) == 0 && g_ends == ends + 6);
     Native<off::lua_createtableFn>(off::lua_createtable)(g_state, 0, 0);
     for (int i = 1; i <= 400; ++i)
     {

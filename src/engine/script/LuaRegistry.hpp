@@ -16,7 +16,8 @@ namespace wxl::script
     bool AddFunction(const char* name, WXL_LuaFunction fn);
 
     /// The same for a function that reads `value` as its first upvalue, a light userdata: one function for any
-    /// number of names. False as well when the function cannot be named to the client's check.
+    /// number of names, of WXL_SCRIPT_MAX_NAME characters at most (abi/Script.h). False as well when the function
+    /// cannot be named to the client's check.
     bool AddClosure(const char* name, WXL_LuaFunction fn, void* value);
 
     /// The script state closed: the next one gets the functions of AddClosure written once, at its first load.
