@@ -33,6 +33,8 @@
 //   script, script-older, script-short, script-globals  wxl.script: functions, widgets, kept functions, objects, tables,
 //            the text of a global and the taint it leaves; a client whose "lua" table ends before keep_function, before
 //            is_function, before get_global
+//   script-throws  a C++ exception out of a function, a method, a constructor, the end of an object, an event's push and
+//            a load handler: the extension is disabled, the rest goes on
 //   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
@@ -2902,6 +2904,67 @@ namespace
         CHECK(g_dropsOfUnknown == 0 && g_trapped == 0 && FreeLibrary(g_dll));
     }
 
+    /// A C++ exception nothing catches, out of each thing the C++ names of the SDK give the core: the extension it left
+    /// is disabled, the script gets an error, the process and the other extensions go on.
+    void ScriptsThrow()
+    {
+        for (const char* name : { "throws-a", "throws-b", "throws-c", "throws-d", "throws-e", "throws-f" })
+            Stage(name, g_built + "\\wxl-test-throwing\\wxl-test-throwing.dll", ManifestOf(g_built + "\\wxl-test-throwing\\wxl.json"));
+        StageScripts("wxl-test-scripts");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        const std::string place = "error Test.lua:7: ";
+        const auto        runs  = [](char letter) { return Call((std::string("T") + letter + "_One").c_str()).Printed(); };
+        // The one that threw is disabled, for that reason; the others answer; nothing is left behind.
+        const auto gone = [&](char letter, const std::string& where) {
+            const std::string name = std::string("T") + letter + "_One", dll = std::string("throws-") + char(letter - 'A' + 'a');
+            CHECK(runs(letter) == place + name + ": its extension is disabled");
+            CHECK(Count("'wxl-test-throwing' is disabled: a C++ exception nothing caught") == uint32_t(letter - 'A' + 1) &&
+                  Count(" in " + where + "; taken back") == 1);
+            const auto left = reinterpret_cast<int (*)()>(GetProcAddress(GetModuleHandleA((dll + ".dll").c_str()), "Test_Alive"));
+            CHECK(left && left() == 0);
+            for (char other = static_cast<char>(letter + 1); other <= 'F'; ++other) CHECK(runs(other) == "1.0");
+            CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0" && g.stack.empty() && g.base == 0 && !g_jump && g_taint == nullptr);
+        };
+        // Raised by hand, a script error leaves by a jump over the same frames, and nothing is disabled.
+        for (int i = 0; i < 100; ++i) CHECK(Call("TA_Raise").Printed() == place + "raised by hand" && !g_jump);
+        CHECK(runs('A') == "1.0" && !Logged("is disabled"));
+
+        CHECK(Call("TA_Throw").Printed() == place + "TA_Throw: its extension faulted and is disabled");
+        gone('A', "TA_Throw");
+        CHECK(Call("TA_Throw").Printed() == place + "TA_Throw: its extension is disabled");
+
+        const Outcome method = Call("TB_New", { N(1) });
+        CHECK(method.results.size() == 1 && Method("TB_bomb", "Throw", { method.results[0] }).Printed() ==
+                                                place + "TB_bomb:Throw: its extension faulted and is disabled");
+        gone('B', "TB_bomb:Throw");
+
+        CHECK(Call("TC_New", { N(-1) }).Printed() == place + "TC_New: its extension faulted and is disabled");
+        gone('C', "TC_New");
+
+        // The end of an object: from the frame, with a second one due after it.
+        CHECK(Call("TD_New", { N(1), fakelua::Boolean(true) }).results.size() == 1 && Call("TD_New", { N(1) }).results.size() == 1);
+        CollectObjects();
+        CHECK(runs('D') == "1.0");
+        g_frame();
+        gone('D', "TD_bomb");
+        g_frame();
+
+        // The push of an event from inside a function: the event is not raised, and the function goes on to its return.
+        CHECK(Call("TE_Event").Printed() == "false" && g_signals.empty());
+        gone('E', "WXL_PushArguments");
+
+        CHECK(Call("TF_AtLoad").Printed() == "");
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        gone('F', "WXL_InterfaceLoadFn");
+        g_frame();
+        g_stage(3);
+        g_stop();
+        CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
+    }
+
     /// A client whose "lua" table has the three functions of before and not the two that came after: nothing is kept,
     /// and the service says at start that nothing is compared or passed on.
     void ScriptsShort()
@@ -4056,7 +4119,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
                     "<WarcraftXL.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -4115,6 +4178,7 @@ int main(int argc, char** argv)
     else if (mode == "script-older") Scripts(true);
     else if (mode == "script-short") ScriptsShort();
     else if (mode == "script-globals") ScriptsWithoutGlobals();
+    else if (mode == "script-throws") ScriptsThrow();
     else if (mode == "entities") Entities(0);
     else if (mode == "entities-stop") Entities(1);
     else if (mode == "entities-left") Entities(2);

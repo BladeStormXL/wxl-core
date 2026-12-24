@@ -141,8 +141,11 @@ namespace wxl::runtime::script
             TellRefused(name);
         }
 
-        /// Pushes the value, nil for one that cannot be pushed: one value in every case. A table is built in a protected
-        /// call of its own, so an error raised while it is built leaves nil in its place and the values after it follow.
+        /// Pushes the value, nil for one that cannot be pushed: one value in every case it returns from. A table is built in a
+        /// protected call of its own, so an error raised while it is built leaves nil in its place and the values after it
+        /// follow. Entering that call is not covered in the 32-bit client: the function it runs is a closure made for it, that
+        /// push may run a collection step, and a finalizer that raises there raises a script error of the whole call, as in
+        /// any other push here.
         void PushHeld(void* state, const Held& held)
         {
             switch (held.type)

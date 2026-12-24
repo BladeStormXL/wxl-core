@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A 64-bit client's Lua behind the lua-values walk (runtime/script/LuaValues.hpp), over its "lua" table. Reading is
 // made of calls that do not raise for the values the walk gives them; pushing runs inside the client's protected
-// call. A push reads nothing of the script state, so no taint rises in it and the call leaves the taint as found, but for
-// an error an addon's finalizer raises: its taint may stay. The read runs in the call the extension's function runs in:
-// what an addon wrote in a table tells its taint there, and that call leaves it on the script it was called from.
+// call. A push reads nothing of the script state, so no taint rises in it and the call leaves the taint as found: a
+// finalizer that a collection step runs in it leaves none, whether it returns or raises. The read runs in the call the
+// extension's function runs in: what an addon wrote in a table tells its taint there, and that call leaves it on the
+// script it was called from.
 
 #include "host/Bridges.hpp"
 

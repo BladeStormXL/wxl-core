@@ -135,6 +135,9 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-test-scripts
             SOURCES extensions/host/Scripts.cpp
             OUTPUT_DIRECTORY "${client_built}/wxl-test-scripts")
+        wxl_add_extension(wxl-test-throwing
+            SOURCES extensions/host/Throwing.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-throwing")
         wxl_add_extension(wxl-script
             SOURCES "${wxl_sdk_examples}/script/src/Script.cpp"
             OUTPUT_DIRECTORY "${client_built}/wxl-script")
@@ -147,11 +150,11 @@ if(NOT WXL_ARCH STREQUAL "x86")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
-                         wxl-storage wxl-test-scripts wxl-script wxl-test-windowed wxl-test-current)
+                         wxl-storage wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
                      entities-client-fault refused missing older settings storage storage-end storage-older
-                     storage-none storage-idle script script-older script-short script-globals progress
+                     storage-none storage-idle script script-older script-short script-globals script-throws progress
                      progress-none unload-fault client-fault given)
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"

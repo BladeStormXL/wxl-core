@@ -26,7 +26,9 @@
 #include "runtime/Owners.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
+#include "wxl/Core.hpp"
 #include "wxl/LuaValues.hpp"
+#include "wxl/Script.hpp"
 #include "wxl/game/Script.hpp"
 #include "wxl/offsets/CScriptObject.hpp"
 #include "wxl/offsets/CScriptRegion.hpp"
@@ -44,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -814,6 +817,62 @@ namespace
         Native<off::FrameScript_DestroyFn>(reinterpret_cast<uintptr_t>(DetourOf("FrameScript_Destroy")))();
         OpenState();
         LoadInterface();
+    }
+
+    // ---- a C++ exception out of what the SDK's C++ names give the core ------------------------------------------
+    // A value of T: its constructor throws a negative number, its end throws when told to.
+    int g_inThrowing = 0; ///< objects alive in the functions that throw
+    struct Passing
+    {
+        Passing() { ++g_inThrowing; }
+        ~Passing() { --g_inThrowing; }
+    };
+    template <int N>
+    struct Bomb
+    {
+        bool ends = false;
+        explicit Bomb(int fuse)
+        {
+            if (fuse < 0) throw fuse;
+        }
+        ~Bomb() noexcept(false)
+        {
+            if (ends) throw std::runtime_error("the end");
+        }
+    };
+    template <int N>
+    wxl::ScriptType<Bomb<N>> g_bombs;
+
+    /// The functions of extension `N`, named after it: C1_Throw.
+    template <int N>
+    void AddThrowing()
+    {
+        namespace sdk            = wxl::detail;
+        const std::string prefix = "C" + std::to_string(N) + "_";
+        const auto        add    = [&prefix](const char* name, auto f) { CHECK(sdk::AddScriptFunction((prefix + name).c_str(), f).HasValue()); };
+        g_bombs<N> = sdk::AddScriptType<Bomb<N>>((prefix + "bomb").c_str(),
+                                                 wxl::ScriptMethod("Throw", [](Bomb<N>&, wxl::ScriptCall&) -> wxl::ScriptResult {
+                                                     const Passing passing;
+                                                     throw 7;
+                                                 }));
+        CHECK(bool(g_bombs<N>));
+        add("One", [](wxl::ScriptCall& call) { return call.Return(1); });
+        add("Nothing", [](wxl::ScriptCall& call) { return call.Return(); });
+        add("Throw", [](wxl::ScriptCall& call) -> wxl::ScriptResult {
+            const Passing passing;
+            (void)call.Return("described before");
+            throw std::runtime_error("nothing catches it");
+        });
+        add("New", [](wxl::ScriptCall& call) {
+            const Passing passing;
+            const auto    made = g_bombs<N>.New(static_cast<int>(call.Number(1)));
+            made->ends         = call.Bool(2);
+            return call.Return(made);
+        });
+        add("Raise", [](wxl::ScriptCall& call) -> wxl::ScriptResult {
+            gs::Error(call.State(), "%s", "raised by hand");
+            return call.Return();
+        });
     }
 
     double Nanoseconds(const std::string& body, int rounds)
@@ -1743,6 +1802,55 @@ int main(int argc, char** argv)
         std::printf("cost per call, ns: the text of a global %.0f; a table of three tables %.0f\n",
                     Nanoseconds("X_Text('Ours')", 200000), Nanoseconds("X_Tables()", 50000));
         Run("X_Hear(F)");
+    }
+
+    // ---- a C++ exception out of a function, a method, a constructor, the end of an object: the extension alone is
+    // disabled, the script gets an error, the others and the process go on ------------------------------------------
+    {
+        static WXL_Api link{};
+        link.structSize   = sizeof link;
+        link.apiVersion   = WXL_API_VERSION;
+        link.GetInterface = [](const char* name, uint32_t) -> void* {
+            return std::strcmp(name, WXL_SCRIPT_API_NAME) ? nullptr : const_cast<WXL_ScriptApi*>(api);
+        };
+        CHECK(wxl::Bind(&link, "throwing", "1.0.0"));
+        owners::Id throwing[4];
+        for (owners::Id& owner : throwing) owner = owners::Add(("throwing" + std::to_string(&owner - throwing)).c_str());
+        owners::Run(throwing[0], "start", [] { AddThrowing<0>(); });
+        owners::Run(throwing[1], "start", [] { AddThrowing<1>(); });
+        owners::Run(throwing[2], "start", [] { AddThrowing<2>(); });
+        owners::Run(throwing[3], "start", [] { AddThrowing<3>(); });
+        std::printf("cost of a call, ns: a function of the C table %.0f, one of the C++ names %.0f\n",
+                    Nanoseconds("X_Nothing()", 1000000), Nanoseconds("C0_Nothing()", 1000000));
+        // Raised by hand, a script error leaves by a jump over the same frames: no exception, and nothing is disabled.
+        int wrong = 0;
+        for (int i = 0; i < 1000; ++i) wrong += Run("return C0_Raise()") != "error script: raised by hand";
+        CHECK(wrong == 0 && owners::Running(throwing[0]) && Run("return C0_One()") == "1");
+
+        const std::string gone = ": its extension faulted and is disabled", off_ = ": its extension is disabled";
+        // The one that threw is not entered any more, those after it and the first extension answer, nothing is left.
+        const auto after = [&](int which) {
+            const std::string name = "C" + std::to_string(which) + "_One";
+            CHECK(!owners::Running(throwing[which]) && Run("return " + name + "()") == "error script: " + name + off_);
+            for (int i = which + 1; i < 4; ++i) CHECK(owners::Running(throwing[i]) && Run("return C" + std::to_string(i) + "_One()") == "1");
+            CHECK(Run("return X_Many0(n4)") == "8" && g_inThrowing == 0 && owners::Current() == owners::kCore && gs::ArgCount(g_state) == 0 &&
+                  Same(g_left, taint::State{ nullptr, 1, 0 }));
+        };
+        CHECK(Run("return C0_Throw()") == "error script: C0_Throw" + gone && Run("return C0_Throw()") == "error script: C0_Throw" + off_);
+        after(0);
+        CHECK(Run("return pcall(function() C1_New(n1):Throw() end)") == "false,script: C1_bomb:Throw" + gone);
+        after(1);
+        Global("Negative", -1);
+        CHECK(Run("return C2_New(n1), pcall(C2_New, Negative)") == "?,false,script: C2_New" + gone);
+        after(2);
+        // The end of an object, told in the frame: a second one due after it is the disabled extension's, and is dropped.
+        Run("local a, b = C3_New(n1, true), C3_New(n1)");
+        Native<int(__cdecl*)(void*, int, int)>(off::lua_gc)(g_state, 2, 0);
+        CHECK(Run("return C3_One()") == "1");
+        script::Frame();
+        after(3);
+        script::Frame();
+        CHECK(owners::Running(g_owner));
     }
 
     CHECK(Run("X_New()") == "" && api->ObjectAlive(g_object) == 1);
