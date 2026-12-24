@@ -43,6 +43,26 @@
 // carries its closure's taint besides, which luaV_execute (0x00857CA0) sets while a scope is open. The three taint
 // globals are put back exactly as found. Kept functions and handles end before the state closes.
 //
+// A value that can be called is kept as a function is: a table or a userdata whose metatable holds a function under
+// "__call". lua_getmetatable (0x0084E730) answers the metatable itself, whatever its __metatable field says, and
+// reads no taint; the read of the field (lua_rawget 0x0084E600) tells the taint of what it finds, so lua_tainted is
+// put back as found. lua_call finds __call again at each call, and raises as for any value that cannot be called.
+// Whether an argument is the value kept is lua_rawequal (0x0084DF90) with the reference, which reads no taint; the
+// read of the reference (lua_rawgeti) tells one, and lua_tainted is put back.
+//
+// The arguments of a call passed on. lua_checkstack (0x0084DAB0) refuses more than 2048 values in one frame, and a
+// call with 1900 arguments has no room for their copies in its own. So the copies are made from inside the protected
+// call, in the frame of the function lua_pcall runs, which is empty: lua_getstack (0x0084FE40) names the frame of
+// the call (the one below on the same state, the running one of a coroutine), and lua_getlocal (0x0084FF30) pushes
+// its n-th value (luaA_pushobject 0x0084DA50), for a C function any value between its base and its top. A call made
+// by a coroutine has its values pushed on the coroutine's own stack, one at a time, and moved to the state the
+// function runs on (lua_xmove 0x0084DB10). Each of these copies is the value with its own taint; one without taint
+// takes lua_tainted, and one with a taint sets lua_tainted when a scope is open and no closure is marked. So
+// lua_tainted is cleared before each copy: no copy takes the taint of another, and what a copy tells is noted. The
+// call then runs under the taint the function was kept with, else under what the last tainted argument told, else
+// under the taint in place; the error handler and the function lua_pcall runs are read with no scope open, and tell
+// nothing to the call.
+//
 // An object. A small userdata whose metatable the core made for its type: __index is the table of the methods,
 // each the function Dispatch over its entry, __metatable is false, __gc is Collected. Taint is kept in values, not in
 // the blocks: a value pushed takes lua_tainted (lua_newuserdata 0x0084F0F0, lua_rawgeti 0x0084E670), a value stored
@@ -123,6 +143,10 @@ namespace
     using RawEqualFn    = int(__cdecl*)(void* state, int a, int b);
     using CheckStackFn  = int(__cdecl*)(void* state, int extra);
     using HandlerRefFn  = int(__cdecl*)();
+    using MetatableFn   = int(__cdecl*)(void* state, int index);
+    using GetStackFn    = int(__cdecl*)(void* state, int level, void* debug);
+    using GetLocalFn    = const char*(__cdecl*)(void* state, const void* debug, int n);
+    using MoveFn        = void(__cdecl*)(void* from, void* to, int n);
     using NameFn        = const char*(__thiscall*)(void* object);
     using IsATypeFn     = char(__thiscall*)(void* object, int type);
     using IsANameFn     = char(__thiscall*)(void* object, const char* name);
@@ -250,6 +274,7 @@ namespace
 
     int __cdecl Trampoline(void* state);
     int __cdecl KeptTrampoline(void* state);
+    int __cdecl ForwardTrampoline(void* state);
     int __cdecl Dispatch(void* state);
     int __cdecl Collected(void* state);
     int __cdecl CreateTrampoline(void* state);
@@ -259,6 +284,7 @@ namespace
     uint32_t g_madeFor     = 0; ///< the g_state these were made in; 0: none yet
     int      g_trampoline  = 0;
     int      g_keptTramp   = 0;
+    int      g_forwardTramp = 0;
     int      g_weak        = 0;
     int      g_createTramp = 0;
 
@@ -307,6 +333,7 @@ namespace
         MakeClean(state, [state] {
             PushFunction(state, &Trampoline);
             PushFunction(state, &KeptTrampoline);
+            PushFunction(state, &ForwardTrampoline);
             PushFunction(state, &CreateTrampoline);
             Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 0);
             Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 1);
@@ -317,6 +344,7 @@ namespace
             // luaL_ref (0x0084F6C0) sets the taint globals aside itself: the values keep the taint they were pushed with.
             g_weak       = gs::Ref(state, gs::kRegistryIndex);
             g_createTramp = gs::Ref(state, gs::kRegistryIndex);
+            g_forwardTramp = gs::Ref(state, gs::kRegistryIndex);
             g_keptTramp  = gs::Ref(state, gs::kRegistryIndex);
             g_trampoline = gs::Ref(state, gs::kRegistryIndex);
             g_madeFor    = g_state;
@@ -547,8 +575,29 @@ namespace
         return found == g_kept.end() ? nullptr : &found->second;
     }
 
+    /// Whether the table or userdata at `index` can be called: its metatable, read raw, holds a function under
+    /// "__call". The key is a string Lua may have to make: no collection step runs in it, and lua_tainted is put back.
+    bool Callable(void* state, int index)
+    {
+        const int type = gs::Type(state, index);
+        if ((type != gs::kTypeTable && type != kTypeUserData) || !Native<CheckStackFn>(off::lua_checkstack)(state, 3)) return false;
+        const collector::NoStep quiet(state);
+        const char* const       tainted  = taint::Now().tainted;
+        bool                    callable = false;
+        if (Native<MetatableFn>(off::lua_getmetatable)(state, index))
+        {
+            gs::PushString(state, "__call");
+            gs::RawGet(state, -2);
+            callable = gs::Type(state, -1) == gs::kTypeFunction;
+            gs::SetTop(state, -3);
+        }
+        wxl::game::Write<const char*>(off::lua_tainted, tainted);
+        return callable;
+    }
+
     uint64_t Keep(void* state, int index)
     {
+        if (gs::Type(state, index) != gs::kTypeFunction && !Callable(state, index)) return 0;
         const taint::State found = taint::Now();
         // No taint, one scope open, no mark: the copy tells the value's own taint, and the reference keeps it.
         taint::Set(taint::State{ nullptr, found.expected + 1, 0 });
@@ -616,6 +665,99 @@ namespace
         return status == 0 ? 1 : 0;
     }
 
+    /// Whether the value at `index` is the one kept. The reference is read only to be compared.
+    int Is(uint64_t kept, void* state, int index)
+    {
+        const KeptFn* held = KeptOf(kept);
+        if (!held || !Native<CheckStackFn>(off::lua_checkstack)(state, 1)) return 0;
+        const char* const tainted = taint::Now().tainted;
+        gs::RawGetI(state, gs::kRegistryIndex, held->ref);
+        const int same = Native<RawEqualFn>(off::lua_rawequal)(state, index, -1) ? 1 : 0;
+        gs::SetTop(state, -2);
+        wxl::game::Write<const char*>(off::lua_tainted, tainted);
+        return same;
+    }
+
+    /// One call of a kept function with the arguments of another call; one made from inside another has its own.
+    struct ForwardCall
+    {
+        int ref;
+        int (*push)(void* state, void* user);
+        void*       user;
+        void*       from;   ///< the state of the call whose arguments are passed on
+        int         first, last;
+        const char* kept;   ///< the taint the function was kept with; null: none
+        bool        refused; ///< the arguments could not all be passed: the function was not called
+    };
+    ForwardCall* g_forward = nullptr;
+
+    /// What lua_pcall calls to pass a call's arguments on. Its frame is empty, so there is room for 2000 values. A
+    /// script error leaves it by a jump: no object with a destructor here.
+    int __cdecl ForwardTrampoline(void* state)
+    {
+        ForwardCall* const call = g_forward;
+        gs::RawGetI(state, gs::kRegistryIndex, call->ref);
+        const int pushed = call->push(state, call->user);
+        const int count  = call->last >= call->first ? call->last - call->first + 1 : 0;
+        // lua_Debug: only its i_ci is written and read, by the client; 100 bytes in Lua 5.1.
+        uint32_t debug[64];
+        // The frame of the call: the one below this function's on the same state, the running one of a coroutine.
+        if (!Native<CheckStackFn>(off::lua_checkstack)(state, count + 2) ||
+            (count && !Native<GetStackFn>(off::lua_getstack)(call->from, call->from == state ? 1 : 0, debug)))
+        {
+            call->refused = true;
+            return 0;
+        }
+        // What the values just pushed told stays, as in a plain call; each copy then tells its own.
+        const char* told = taint::Now().tainted;
+        for (int i = call->first; i <= call->last; ++i)
+        {
+            wxl::game::Write<const char*>(off::lua_tainted, nullptr);
+            if (!Native<GetLocalFn>(off::lua_getlocal)(call->from, debug, i))
+            {
+                call->refused = true;
+                return 0;
+            }
+            if (call->from != state) Native<MoveFn>(off::lua_xmove)(call->from, state, 1);
+            if (const char* const own = taint::Now().tainted) told = own;
+        }
+        wxl::game::Write<const char*>(off::lua_tainted, call->kept ? call->kept : told);
+        Native<CallFn>(off::lua_call)(state, pushed + count, 0);
+        return 0;
+    }
+
+    int Forward(uint64_t kept, int (*push)(void* state, void* user), void* user, void* from, int first)
+    {
+        collector::Settle();
+        const KeptFn* held  = KeptOf(kept);
+        void* const   state = gs::Context();
+        if (!held || !state || !from || first < 1) return 0;
+        // A coroutine of the same script context only, with room for the one value in transit.
+        if (from != state && (Read<uintptr_t>(reinterpret_cast<uintptr_t>(from) + collector::kGlobalState) !=
+                                  Read<uintptr_t>(reinterpret_cast<uintptr_t>(state) + collector::kGlobalState) ||
+                              !Native<CheckStackFn>(off::lua_checkstack)(from, 1)))
+            return 0;
+        if (!Native<CheckStackFn>(off::lua_checkstack)(state, 3) || !Prepare(state)) return 0;
+        const KeptFn       fn    = *held;
+        const taint::State found = taint::Now();
+        const int          base  = gs::ArgCount(state);
+        ForwardCall        call{ fn.ref, push, user, from, first, gs::ArgCount(from), fn.taint, false };
+        // The error handler and the function lua_pcall runs are only found: with no scope open their reads tell no taint.
+        taint::Set(taint::State{ nullptr, 0, 0 });
+        gs::RawGetI(state, gs::kRegistryIndex, Native<HandlerRefFn>(off::FrameScript_GetErrorHandlerReference)());
+        gs::RawGetI(state, gs::kRegistryIndex, g_forwardTramp);
+        // The values the core pushes are pushed under the taint a plain call of the function runs under.
+        taint::Set(taint::State{ fn.taint ? fn.taint : found.tainted, found.expected + 1, 0 });
+        ForwardCall* const outer = g_forward;
+        g_forward                = &call;
+        const int status         = gs::PCall(state, 0, 0, base + 1);
+        g_forward                = outer;
+        // The function may have closed the state: the stack is then another one's.
+        if (gs::Context() == state && static_cast<uint32_t>(kept >> 32) == g_state) gs::SetTop(state, base);
+        taint::Set(found);
+        return status == 0 && !call.refused ? 1 : 0;
+    }
+
     // ---- a call of an added function ------------------------------------------------------------------------------
 
     struct Calling
@@ -630,6 +772,8 @@ namespace
     {
         Calling* const c = g_calling;
         script::Run(c->call);
+        // The function closed the script state: nothing of it is touched again.
+        if (script::Ended(c->call)) return 0;
         if (script::OutcomeOf(c->call) != script::Outcome::Returned)
         {
             c->refused = true;
@@ -664,6 +808,12 @@ namespace
         const int status     = gs::PCall(state, args, kAllResults, 0);
         g_calling            = outer;
         taint::Set(taint::State{ taint::Now().tainted, found.expected, found.closure });
+        if (script::Ended(c.call))
+        {
+            // The function closed the script state this call was made on: its stack is not read, and nothing is raised.
+            script::End(c.call);
+            return 0;
+        }
         if (status != 0)
         {
             // Raised by hand in the function, or by a push of the results: the same error, raised again.
@@ -865,6 +1015,7 @@ namespace
         &PushNil,     &PushBoolean,  &PushNumber,   &PushText,    &PushWidget,  &WidgetAlive, &WidgetType, &WidgetIs,    &WidgetName,
         &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect, &WidgetScale, &WidgetAlpha, &CallKept,   &Drop,
         &TakesTables, &TypeAdd,     &ObjectCreate, &ObjectAt,    &ObjectPush,  &ObjectAlive, &ObjectHold, &ObjectRelease,
+        &Is,          &Forward,
     };
 
     template <class Detour, class Original>
@@ -885,6 +1036,7 @@ namespace wxl::script
         const bool allowed = AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Dispatch)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Trampoline)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&KeptTrampoline)) &&
+                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&ForwardTrampoline)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Collected)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&CreateTrampoline));
         const bool hooked =

@@ -11,14 +11,15 @@
 //
 // A kept function is the client's: it keeps it, calls it in a protected call under the taint it was kept with (the
 // taint in place when it was kept without one), puts the taint back and sends an error to its error handler. The
-// host only passes the arguments, pushed inside that protected call.
+// host only passes the arguments, pushed inside that protected call. A value that can be called is kept as a function
+// is, an argument is compared with the value kept, and the arguments of a call are passed on, all by the client.
 //
 // An object is the client's too: it makes the userdata, checks a method's argument 1 by type, and says the end of each
 // object, from a collection or while the old script state closes. The host notes that number and nothing else there;
 // the extensions hear it from the frame. The objects are not ended at an interface load: the client has said every
 // end by then, and an object made since belongs to the new state.
 //
-// A client without "widgets", or whose "lua" table ends before keep_function, still gets the functions: a widget
+// A client without "widgets", or whose "lua" table ends before forward_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
 #include "host/Bridges.hpp"
@@ -87,7 +88,7 @@ namespace
     {
         if (lua::HasKept()) return lua::Keep(state, index);
         if (!g_toldKept)
-            WLOG_WARN("script: this client keeps no script function (its \"lua\" table ends before keep_function): a "
+            WLOG_WARN("script: this client keeps no script function (its \"lua\" table ends before forward_function): a "
                       "function argument reads as none");
         g_toldKept = true;
         return 0;
@@ -111,6 +112,10 @@ namespace
     void        PushText(void* state, const char* bytes, size_t size) { lua::PushLString(state, bytes, size); }
     int         PushWidget(void* state, uint64_t widget) { return widgets::Push(state, widget) > 0 ? 1 : 0; }
     int         CallKept(uint64_t kept, int (*push)(void*, void*), void* user) { return lua::CallKept(kept, push, user); }
+    int         Forward(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
+    {
+        return lua::Forward(kept, push, user, from, first);
+    }
 
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
@@ -118,7 +123,7 @@ namespace
         &PushText,        &PushWidget,      &widgets::Alive,   &widgets::Type,     &widgets::IsType,  &widgets::Name,
         &widgets::Parent, &widgets::Shown,  &widgets::Visible, &widgets::Rect,     &widgets::Scale,   &widgets::Alpha,
         &CallKept,        &lua::Drop,       &TakesTables,     &TypeAdd,          &objects::Create, &objects::FromScript,
-        &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release,
+        &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release, &lua::IsKept,     &Forward,
     };
 }
 

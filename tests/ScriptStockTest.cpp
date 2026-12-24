@@ -383,6 +383,97 @@ namespace
                   std::to_string(api->Count(call)) + (api->Widget(call, 3) == g_widget && g_widget ? "/widget" : "");
     }
 
+    // ---- the value kept compared, and the arguments of a call passed on ------------------------------------------
+    WXL_KeptFunction g_heard = 0, g_second = 0;
+    bool             g_sameTaint = true; ///< lua_tainted was the same after Function and FunctionIs as before them
+    std::string      g_probed;           ///< what L_Probe saw: the taint of each argument, then the taint it ran under
+
+    void __cdecl XHear(WXL_ScriptCall* call)
+    {
+        const char* const before = taint::Now().tainted;
+        api->FunctionDrop(g_heard);
+        g_heard = api->Function(call, 1);
+        if (taint::Now().tainted != before) g_sameTaint = false;
+        const WXL_ScriptValue v = Bool(api->FunctionAlive(g_heard) != 0);
+        api->Return(call, &v, 1);
+    }
+    void __cdecl XHearSecond(WXL_ScriptCall* call) { g_second = api->Function(call, 1); }
+    void __cdecl XSame(WXL_ScriptCall* call)
+    {
+        const char* const     before = taint::Now().tainted;
+        const WXL_ScriptValue v[]    = { Bool(api->FunctionIs(g_heard, call, 1) != 0), Bool(api->FunctionIs(g_heard, call, 2) != 0),
+                                         Bool(api->FunctionIs(g_heard, call, 0) != 0 || api->FunctionIs(g_heard, call, 9) != 0),
+                                         Bool(api->Secure(call) != 0) };
+        if (taint::Now().tainted != before) g_sameTaint = false;
+        api->Return(call, v, 4);
+    }
+    /// X_Tell(word, ...): the function kept hears nil and what follows the word, then "again" and the same.
+    void __cdecl XTell(WXL_ScriptCall* call)
+    {
+        const Counted         counted;
+        const WXL_ScriptValue nil{}, again = Str("again");
+        const bool            once  = api->FunctionForward(g_heard, &nil, 1, call, 2) != 0;
+        const bool            twice = api->FunctionForward(g_heard, &again, 1, call, 2) != 0;
+        uint32_t              size  = 0;
+        const char*           text  = api->Text(call, 1, &size);
+        const WXL_ScriptValue v[]   = { Bool(once), Bool(twice), Num(api->Count(call)), Str(text ? text : "-"),
+                                        Bool(api->FunctionForward(g_heard, nullptr, 0, call, 0) != 0) };
+        api->Return(call, v, 5);
+    }
+    /// The same arguments to three functions in a row, the one in the middle being another.
+    void __cdecl XTellThree(WXL_ScriptCall* call)
+    {
+        const WXL_ScriptValue v[] = { Bool(api->FunctionForward(g_heard, nullptr, 0, call, 1) != 0),
+                                      Bool(api->FunctionForward(g_second, nullptr, 0, call, 1) != 0),
+                                      Bool(api->FunctionForward(g_heard, nullptr, 0, call, 1) != 0) };
+        api->Return(call, v, 3);
+    }
+    void __cdecl XPass(WXL_ScriptCall* call) { api->FunctionForward(g_heard, nullptr, 0, call, 1); }
+    /// As code of the client's own that holds values an addon made: lua_tainted is cleared before the arguments are
+    /// passed on, and must be clear again afterwards.
+    void __cdecl XTellClean(WXL_ScriptCall* call)
+    {
+        const taint::State found = taint::Now();
+        taint::Set(taint::State{ nullptr, found.expected, 0 });
+        const bool            passed = api->FunctionForward(g_heard, nullptr, 0, call, 2) != 0;
+        const WXL_ScriptValue v[]    = { Bool(passed), Bool(taint::Now().tainted == nullptr) };
+        taint::Set(found);
+        api->Return(call, v, 2);
+    }
+    /// The interface ends under the call, as the registry hears it; the script state itself is left open.
+    void __cdecl XEnd(WXL_ScriptCall* call)
+    {
+        const bool            passed = api->FunctionForward(g_heard, nullptr, 0, call, 1) != 0;
+        uint32_t              size   = 7;
+        const WXL_ScriptValue v      = Str("dropped");
+        g_noted = std::string(passed ? "passed" : "refused") + "/" + std::to_string(api->Count(call)) + "/" +
+                  std::to_string(api->Type(call, 1)) + "/" + (api->Text(call, 1, &size) ? "text" : "none") + "/" +
+                  std::to_string(api->FunctionForward(g_heard, nullptr, 0, call, 1)) + std::to_string(api->FunctionIs(g_heard, call, 1)) +
+                  std::to_string(api->Function(call, 1));
+        api->Return(call, &v, 1);
+        api->Fail(call, "not raised");
+    }
+    void __cdecl XEnded(WXL_ScriptCall*) { script::InterfaceEnded(); }
+    /// A plain C function of the script state: the taint each of its arguments carries, which a copy with a scope
+    /// open tells (lua_pushvalue 0x0084DE50), then the taint it was entered under.
+    int __cdecl Probe(void* state)
+    {
+        const taint::State found = taint::Now();
+        const int          top   = gs::ArgCount(state);
+        g_probed.clear();
+        for (int i = 1; i <= top; ++i)
+        {
+            taint::Set(taint::State{ nullptr, 1, 0 });
+            gs::PushValue(state, i);
+            const char* const own = taint::Now().tainted;
+            g_probed += std::string(own ? own : "clean") + ",";
+        }
+        gs::SetTop(state, top);
+        taint::Set(found);
+        g_probed += std::string("under ") + (found.tainted ? found.tainted : "clean");
+        return 0;
+    }
+
     // ---- objects: two types, an object held, its end counted ----------------------------------------------------
     WXL_ObjectType g_timer = 0, g_otherType = 0;
     WXL_Object     g_object = 0;
@@ -1106,10 +1197,179 @@ int main(int argc, char** argv)
         Register(texture);
         script::Frame();
     }
+    // ---- a value that can be called, the value kept compared, the arguments of a call passed on ------------------
+    {
+        const taint::State clean1{ nullptr, 1, 0 };
+        // Added here and not at the start: the checks of the finalizers above count on the names a new state holds.
+        owners::Run(g_owner, "passing on", [] {
+            const auto add = [](const char* name, WXL_ScriptFn fn) { CHECK(api->AddFunction(name, fn) == WXL_OK); };
+            add("X_Hear", &XHear);
+            add("X_HearSecond", &XHearSecond);
+            add("X_Same", &XSame);
+            add("X_Tell", &XTell);
+            add("X_TellThree", &XTellThree);
+            add("X_Pass", &XPass);
+            add("X_TellClean", &XTellClean);
+            add("X_End", &XEnd);
+            add("X_Ended", &XEnded);
+        });
+        const auto         gc = [](int what) { return Native<GcFn>(off::lua_gc)(g_state, what, 0); };
+        Run("T = {} F = function(...) Got = select('#', ...) G1, G2, G3, G4 = ... if Got > n0 then Last = select(Got, ...) end X_Note(...) end");
+        // The same function, another function, two closures of the same code, no argument there.
+        CHECK(Run("return X_Hear(F), X_Same(F, function() end)") == "true,true,false,false,true" && Same(g_left, clean1));
+        CHECK(Run("local function make() return function() end end local a, b = make(), make() X_Hear(a) return X_Same(a, b)") ==
+              "true,false,false,true");
+        // A table and a userdata that can be called, the same metatable on another, a table that cannot, a `__call`
+        // that is no function; the metatable is found behind __metatable.
+        CHECK(Run("local mt = {__call = function(self, ...) Got = select('#', ...) G1, G2 = ... Self = self end, __metatable = false} "
+                  "Box = setmetatable({}, mt) Twin = setmetatable({}, mt) "
+                  "return X_Hear({}), X_Hear(setmetatable({}, {__call = {}})), X_Hear(n1), X_Hear('text'), X_Hear(Box), X_Same(Box, Twin)") ==
+              "false,false,false,false,true,true,false,false,true");
+        CHECK(Run("local a, b, c = X_Tell('w', n3) return a, b, c, Got, G1, G2, Self == Box") == "true,true,2,2,again,3,true");
+        CHECK(Run("P = newproxy(true) getmetatable(P).__call = function(self, a, b) Got = b end "
+                  "X_Hear(P) local same, other = X_Same(P, newproxy(P)) local a, b, c, d, e = X_Tell('w', n4) return same, other, Got, a, b, c, d, e") ==
+              "true,false,4,true,true,2,w,false");
+        // Its `__call` gone at the call: a script error as any other, to the error handler.
+        {
+            const int handled = g_handled;
+            CHECK(Run("getmetatable(P).__call = nil return X_Tell('w')") == "false,false,1,w,false" && g_handled == handled + 2);
+        }
+
+        // An addon's value kept, compared by the client's own code with a value of its own: still secure afterwards.
+        g_sameTaint = true;
+        Run("X_Hear(function() end)", "Addon");
+        CHECK(Run("return X_Same(function() end, function() end)") == "false,false,false,true" && Same(g_left, clean1) && g_sameTaint);
+        // The reverse: a value of the client's own code compared by an addon's: the addon's taint as it was.
+        CHECK(Run("return X_Hear(F)") == "true");
+        CHECK(Run("return X_Same(F, T)", "Addon") == "true,false,false,false" && g_left.tainted &&
+              std::string(g_left.tainted) == "Addon" && g_sameTaint);
+        // A `__call` an addon wrote into a metatable of the client's own code: the search does not taint the caller.
+        Run("Mt = {}");
+        Run("Mt.__call = function() end", "Addon");
+        CHECK(Run("return X_Hear(setmetatable({}, Mt))") == "true" && Same(g_left, clean1) && g_sameTaint);
+
+        // 0, 1, 20 and 1900 arguments, nil in the middle and at the end, a table that arrives as the same table; the
+        // call's own arguments are as they were.
+        CHECK(Run("return X_Hear(F)") == "true");
+        CHECK(Run("local a, b, c, d, e = X_Tell('w') return a, b, c, d, e, Got, G1") == "true,true,1,w,false,1,again");
+        CHECK(Run("X_Tell('w', n1) return Got, G1, G2") == "2,again,1");
+        CHECK(Run("local a, b, c = X_Tell('w', n1, nil, T, nil) return a, b, c, Got, G1, G2, G3 == nil, G4 == T, Last == nil") ==
+              "true,true,5,5,again,1,true,true,true" && g_noted == "clean/secure/5");
+        {
+            std::string twenty = "X_Tell('w'";
+            for (int i = 0; i < 20; ++i) twenty += i == 19 ? ", n5" : ", n2";
+            CHECK(Run(twenty + ") return Got, G2, Last") == "21,2,5");
+        }
+        Global("rounds", 1900);
+        CHECK(Run("local t = {} for i = n1, rounds do t[i] = i end local a, b, c = X_Tell('w', unpack(t)) return a, b, c, Got, G2, Last") ==
+              "true,true,1901,1901,1,1900" && gs::ArgCount(g_state) == 0);
+        // Past the last argument: none is passed, and the function is called.
+        CHECK(Run("Got = nil X_Pass() return Got") == "0");
+
+        // Two in a row with one that raises between them: each has its answer, the error goes to the error handler,
+        // the taint and the stack are as before.
+        {
+            const int handled = g_handled;
+            Run("X_HearSecond(function() X_Fail() end)");
+            CHECK(Run("Got = nil local a, b, c = X_TellThree(n1, n2) return a, b, c, Got") == "true,false,true,2" && g_handled == handled + 1 && g_alive == 0 &&
+                  Same(g_left, clean1));
+            CHECK(Run("return X_TellThree(n1)", "Other") == "true,false,true" && g_left.tainted && std::string(g_left.tainted) == "Other" &&
+                  g_left.expected == 1 && g_left.closure == 0 && g_noted == "Other/tainted/1");
+        }
+
+        // Values an addon made in the hands of the client's own code: each copy tells its own taint to the function,
+        // the copy of a clean value beside it stays clean, and the caller is as it was. The arguments are pushed
+        // from here, as the client pushes those of an event: a script cannot hold both kinds.
+        CHECK(wxl::script::AddFunction("L_Probe", &Probe));
+        const auto mixed = [](const char* kept) {
+            Run(std::string("X_Hear(L_Probe)"), kept);
+            taint::Set(taint::State{ nullptr, 1, 0 });
+            gs::PushString(g_state, "X_TellClean");
+            gs::RawGet(g_state, gs::kGlobalsIndex);
+            gs::PushString(g_state, "w");
+            taint::Set(taint::State{ "Their", 0, 0 });
+            gs::PushString(g_state, "theirs");
+            taint::Set(taint::State{ nullptr, 1, 0 });
+            gs::PushNumber(g_state, 2);
+            gs::PushBoolean(g_state, true);
+            g_probed.clear();
+            const int         status = gs::PCall(g_state, 4, -1, 0);
+            const std::string out = status == 0 && gs::ArgCount(g_state) == 2
+                                        ? std::string(gs::ToBoolean(g_state, 1) ? "passed" : "refused") +
+                                              (gs::ToBoolean(g_state, 2) ? ", caller clean: " : ", caller tainted: ") + g_probed
+                                        : std::string("error");
+            gs::SetTop(g_state, 0);
+            taint::Set(kClean);
+            return out;
+        };
+        CHECK(mixed(nullptr) == "passed, caller clean: Their,clean,clean,under Their");
+        // A function kept with a taint of its own runs under it whatever the arguments tell.
+        CHECK(mixed("Keeper") == "passed, caller clean: Their,clean,clean,under Keeper");
+
+        // A call made by a coroutine: the function runs on the interface in place, with the coroutine's arguments.
+        Run("X_Hear(F)");
+        CHECK(Run("local co = coroutine.create(function(...) local a, b, c = X_Tell('w', n1, T, ...) return a, b, c, X_Same(F, T) end) "
+                  "local ok, a, b, c, same, other = coroutine.resume(co, n4) return ok, a, b, c, same, other, Got, G2, G3 == T, G4") ==
+              "true,true,true,4,true,false,4,1,true,4" && Same(g_left, clean1));
+        CHECK(Run("local t = {} for i = n1, rounds do t[i] = i end local co = coroutine.create(function() return X_Tell('w', unpack(t)) end) "
+                  "local ok, a, b = coroutine.resume(co) return ok, a, b, Got, Last") == "true,true,true,1901,1900");
+        // Kept inside a coroutine, called from outside it.
+        CHECK(Run("coroutine.resume(coroutine.create(function() X_Hear(function(...) Got = 'inner' end) end)) X_Pass() return Got") == "inner");
+
+        // The interface ends under a call: it reads as a call without arguments, nothing more is passed on, and what
+        // it describes, a result or an error, is dropped.
+        Run("X_Hear(function() X_Ended() end)");
+        g_noted.clear();
+        CHECK(Run("return pcall(X_End, 'text', n1)") == "true" && g_noted == "passed/0/-1/none/000" && g_alive == 0);
+        CHECK(api->FunctionAlive(g_heard) == 0 && Run("return X_Hear(F), X_Tell('w')") == "true,true,true,1,w,false");
+
+        // Kept by one extension, asked by another: refused.
+        {
+            const owners::Id third = owners::Add("third");
+            owners::Run(third, "start", [] {
+                api->AddFunction("Y_Tell", [](WXL_ScriptCall* call) {
+                    const WXL_ScriptValue v[] = { Bool(api->FunctionForward(g_heard, nullptr, 0, call, 1) != 0),
+                                                  Bool(api->FunctionIs(g_heard, call, 1) != 0) };
+                    api->Return(call, v, 2);
+                });
+            });
+            CHECK(Run("Got = nil local passed, same = Y_Tell(F) return passed, same, Got, X_Same(F)") == "false,false,nil,true,false,false,true");
+        }
+
+        // Lua memory: 100000 calls passed on with three arguments take none.
+        {
+            const auto bytes = [&gc] { return gc(3) * 1024 + gc(4); }; // COUNT, COUNTB
+            Run("X_Hear(function(a, b, c) end)");
+            Run("for i = n1, n5 do X_Pass(n1, n2, n3) end");
+            gc(0); // LUA_GCSTOP
+            int taken[2];
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                Global("rounds", pass ? 100010 : 10);
+                const int before = bytes();
+                Run("for i = n1, rounds do X_Pass(n1, n2, n3) end");
+                taken[pass] = bytes() - before;
+            }
+            gc(1); // LUA_GCRESTART
+            std::printf("Lua memory of 100000 calls passed on with three arguments: %d bytes\n", taken[1] - taken[0]);
+            CHECK(taken[1] == taken[0]);
+            const double passed = Nanoseconds("X_Pass(n1, n2, n3)", 200000), alone = Nanoseconds("X_Nothing(n1, n2, n3)", 200000);
+            Run("X_Keep(function(a, b, c) end)");
+            std::printf("cost per call, ns: three arguments passed on to an empty function %.0f; the added function alone %.0f; "
+                        "a kept function called with three values %.0f\n",
+                        passed, alone, Nanoseconds("X_Call()", 200000));
+            Run("X_Drop()");
+        }
+        Run("X_Hear(F)");
+        CHECK(g_refused == 0 && owners::Current() == owners::kCore);
+    }
+
     CHECK(Run("X_New()") == "" && api->ObjectAlive(g_object) == 1);
     owners::Run(g_owner, "fault", [] { api->AddFunction("X_Fault", &XFault); });
     CHECK(Run("return X_Fault()") == "error script: X_Fault: its extension faulted and is disabled");
     CHECK(Run("return X_Many0(n1)") == "error script: X_Many0: its extension is disabled" && Run("return X_Both()") == "lua");
+    // A disabled extension passes nothing on, and its kept functions are let go.
+    CHECK(Run("return X_Tell('w')") == "error script: X_Tell: its extension is disabled" && api->FunctionAlive(g_heard) == 0);
     CHECK(owners::Current() == owners::kCore && gs::ArgCount(g_state) == 0);
     // A disabled extension does not hear the end of its objects.
     {

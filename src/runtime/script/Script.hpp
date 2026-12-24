@@ -40,7 +40,8 @@ namespace wxl::runtime::script
         const char* (*Text)(void* state, int index, size_t* size);
         /// The widget at `index`, 0 for anything else.
         uint64_t (*WidgetAt)(void* state, int index);
-        /// Keeps the function at `index`: a number of the host's, 0 for none.
+        /// Keeps the value at `index`, a function or a table or userdata whose metatable has a `__call` that is a
+        /// function: a number of the host's, 0 for anything else. It leaves the security in place as it found it.
         uint64_t (*Keep)(void* state, int index);
         int (*Secure)(void* state);
 
@@ -87,6 +88,15 @@ namespace wxl::runtime::script
         /// Nonzero when held; 0 for an object that is over.
         int (*ObjectHold)(uint64_t object);
         void (*ObjectRelease)(uint64_t object);
+
+        // ---- the arguments of a call: null members for a client that has none -----------------------------------
+
+        /// Whether the value at `index` is the very one `kept` keeps. It raises nothing and leaves the security in
+        /// place as it found it.
+        int (*Is)(uint64_t kept, void* state, int index);
+        /// CallKept, with the values of `from` from `first` (1 or more) to its top passed after those `push` pushed, as
+        /// they are; `from` is left as it was. 0, with nothing called, when they cannot all be passed.
+        int (*Forward)(uint64_t kept, int (*push)(void* state, void* user), void* user, void* from, int first);
     };
 
     /// Names the host, null for none: the service then answers nothing. Registers what a disabled extension gives
@@ -120,11 +130,15 @@ namespace wxl::runtime::script
     const char* Message(const Call* call);
     /// Pushes the results on `state` with the host's pushes, which may raise; answers how many.
     int Results(Call* call, void* state);
+    /// Whether the interface the call was made on ended while its function ran. Nothing of its script state may be
+    /// touched then: Results answers 0, no error is raised, and the host leaves the stack alone.
+    bool Ended(const Call* call);
     /// Gives the record back, once the protected call has returned and before the host raises on a path that never
     /// comes back to it. For a function that was left by a jump, the current owner is put back as Open found it.
     void End(Call* call);
 
     /// The interface in place ends: no function kept from it can be called again, and none is dropped at the host.
+    /// A call in progress reads as one without arguments from here on, and what it describes is dropped.
     /// The objects are not touched: the host says the end of each with ObjectEnded.
     void InterfaceEnded();
 

@@ -50,6 +50,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -230,6 +231,7 @@ namespace
     {
         ScriptFn*   fn;
         const char* taint; ///< the taint it runs under; null: the one in place at the call
+        Value       value; ///< what was kept: a function, or a table that can be called
     };
     std::map<uint64_t, KeptFn> g_keptFns;
     uint64_t                   g_lastKeptFn = 0;
@@ -244,13 +246,23 @@ namespace
         return v;
     }
 
+    /// A table that can be called: here, one that carries a function as its metatable's `__call` would. `gone` says
+    /// the `__call` was taken away since.
+    Value CallableValue(std::function<bool(const std::vector<Value>&)> body, const char* taint = nullptr)
+    {
+        Value v    = fakelua::NewTable();
+        v.function = new ScriptFn{ std::move(body), taint }; // left to the process exit
+        return v;
+    }
+    std::set<void*> g_gone; ///< the functions whose table lost its `__call`
+
     uint64_t KeepFunction(void*, int index)
     {
         const Value* v = fakelua::Slot(index);
-        if (!v || v->type != 6 || !v->function) return 0;
+        if (!v || (v->type != 6 && v->type != 5) || !v->function) return 0;
         auto* fn = static_cast<ScriptFn*>(v->function);
         // What an addon wrote is the addon's, and so is what an addon's code hands over.
-        g_keptFns[++g_lastKeptFn] = KeptFn{ fn, fn->taint ? fn->taint : g_taint };
+        g_keptFns[++g_lastKeptFn] = KeptFn{ fn, fn->taint ? fn->taint : g_taint, *v };
         return g_lastKeptFn;
     }
 
@@ -259,13 +271,16 @@ namespace
         ScriptFn* fn;
         int (*push)(void*, void*);
         void* user;
+        std::vector<Value> forwarded; ///< passed after what `push` pushed
     };
     int KeptBody(void* s, void* user)
     {
         auto*     call   = static_cast<KeptCall*>(user);
         const int pushed = call->push ? call->push(s, call->user) : 0;
+        if (g_gone.count(call->fn)) Error(s, "attempt to call a table value");
         {
-            const std::vector<Value> args(g.stack.end() - pushed, g.stack.end());
+            std::vector<Value> args(g.stack.end() - pushed, g.stack.end());
+            args.insert(args.end(), call->forwarded.begin(), call->forwarded.end());
             if (call->fn->body(args))
             {
                 g.stack.resize(g.base);
@@ -275,20 +290,45 @@ namespace
         Error(s, "the kept function raised");
         return 0;
     }
-    int CallFunction(uint64_t kept, int (*push)(void*, void*), void* user)
+    int g_otherContext; ///< its address is a script state of another context
+
+    int RunFunction(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
     {
         const auto found = g_keptFns.find(kept);
         if (found == g_keptFns.end()) return 0;
         // Copies: the function may drop itself while it runs.
-        KeptCall          call{ found->second.fn, push, user };
+        KeptCall          call{ found->second.fn, push, user, {} };
         const char* const before = g_taint;
         const size_t      size   = g.stack.size();
+        if (from)
+        {
+            // The values of the running function from `first` to its top, each with its own taint: a copy takes
+            // none from another, and tells its own to a function kept without one.
+            for (size_t at = g.base + static_cast<size_t>(first) - 1; at < size; ++at)
+            {
+                call.forwarded.push_back(g.stack[at]);
+                if (g.stack[at].taint) g_taint = g.stack[at].taint;
+            }
+        }
         if (found->second.taint) g_taint = found->second.taint;
         const int answer = Protect(&g_state, 0, &KeptBody, &call);
         if (answer < 0) g_handled.push_back(g.stack.back().type == 4 ? *g.stack.back().text : "?");
         g.stack.resize(size);
         g_taint = before;
         return answer >= 0;
+    }
+    int CallFunction(uint64_t kept, int (*push)(void*, void*), void* user) { return RunFunction(kept, push, user, nullptr, 0); }
+    int ForwardFunction(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
+    {
+        if (first < 1 || from != &g_state) return 0;
+        return RunFunction(kept, push, user, from, first);
+    }
+    int IsFunction(uint64_t kept, void*, int index)
+    {
+        const auto   found = g_keptFns.find(kept);
+        const Value* v     = fakelua::Slot(index);
+        if (found == g_keptFns.end() || !v || v->type != found->second.value.type) return 0;
+        return v->type == 5 ? v->table == found->second.value.table : v->function == found->second.value.function;
     }
     void DropFunction(uint64_t kept)
     {
@@ -511,6 +551,7 @@ namespace
         &fakelua::ToBoolean, &fakelua::ToNumber, &fakelua::ToLString, &fakelua::Next, &fakelua::RawGetI, &fakelua::RawSet,
         &SetField, &fakelua::PushNil, &fakelua::PushBoolean, &fakelua::PushNumber, &fakelua::PushLString,
         &fakelua::CreateTable, &Error, &Protect, &IsSecure, &AsOwn, &KeepFunction, &CallFunction, &DropFunction,
+        &IsFunction, &ForwardFunction,
     };
 
     // ---- the interface ----
@@ -2159,7 +2200,7 @@ namespace
         g_stage(2);
         // A client without "objects" takes no function in a table: the four of TS are refused by the core, with one line.
         CHECK(!Logged("host: wxl.script is not published") &&
-              Logged(older ? "wxl-test-scripts: loaded: 615 functions added" : "wxl-test-scripts: loaded: 619 functions added"));
+              Logged(older ? "wxl-test-scripts: loaded: 618 functions added" : "wxl-test-scripts: loaded: 622 functions added"));
         CHECK(Count("script: this client takes no function in a table") == (older ? 1u : 0u) &&
               Count("script: this client has no script objects") == (older ? 1u : 0u));
         CHECK(Logged("wxl-script: #1 start: five functions and one type added"));
@@ -2269,6 +2310,109 @@ namespace
                                    }) }).Printed() == "true");
             CHECK(Call("TS_Call").Printed() == "true,false" && selfRuns == 1 && g_keptFns.empty() && g_dropsOfUnknown == 0);
             CHECK(Call("TS_Call").Printed() == "false,false" && selfRuns == 1);
+            // ---- a value that can be called, the value kept compared, the arguments of a call passed on ----
+            {
+                static std::vector<Value> got;
+                static int                heardRuns = 0;
+                static const char*        heardAs   = nullptr;
+                const auto hearing = [](const char* taint = nullptr, bool raises = false) {
+                    return FunctionValue(
+                        [raises](const std::vector<Value>& args) {
+                            ++heardRuns;
+                            heardAs = g_taint;
+                            got     = args;
+                            return !raises;
+                        },
+                        taint);
+                };
+                const Value one = hearing(), other = hearing();
+                const Value box = CallableValue([](const std::vector<Value>& args) {
+                    ++heardRuns;
+                    got = args;
+                    return true;
+                });
+                const Value twin = CallableValue([](const std::vector<Value>&) { return true; });
+                // The same function, another closure of the same code, a table that cannot be called.
+                CHECK(Call("TS_Hear", { one }).Printed() == "true,true,true");
+                CHECK(Call("TS_Is", { one, other }).Printed() == "true,false,true" && Call("TS_Is", { other, one }).Printed() == "false,true,true");
+                CHECK(Call("TS_Is", { fakelua::NewTable(), box }).Printed() == "false,false,true" && Call("TS_Is").Printed() == "false,false,true");
+                // Compared by an addon's code: the same answer, and the addon's taint is as it was, no more, no less.
+                g_taint = "Asking";
+                CHECK(Call("TS_Is", { one, other }).results.size() == 3 && g_taint && std::string(g_taint) == "Asking");
+                g_taint = nullptr;
+                // A table that can be called is kept, and is itself only.
+                CHECK(Call("TS_Hear", { fakelua::NewTable() }).Printed() == "false,false,true");
+                CHECK(Call("TS_Hear", { box }).Printed() == "true,true,true");
+                CHECK(Call("TS_Is", { box, twin }).Printed() == "true,false,true" && Call("TS_Is", { one, twin }).Printed() == "false,false,true");
+                heardRuns = 0;
+                CHECK(Call("TS_Tell", { S("word"), N(1) }).Printed() == "true,true,2.0" && heardRuns == 2 && got.size() == 2 &&
+                      got[1].number == 1);
+                // Its `__call` gone at the call: a script error as any other, to the error handler, and the answer is false.
+                {
+                    const size_t handled = g_handled.size();
+                    g_gone.insert(box.function);
+                    CHECK(Call("TS_Tell", { S("word") }).Printed() == "false,false,1.0" && g_handled.size() == handled + 2 &&
+                          g_handled.back() == "Test.lua:7: attempt to call a table value");
+                    g_gone.clear();
+                }
+
+                // 0, 1 and 20 arguments, nil in the middle and at the end, a table that arrives as the same table.
+                CHECK(Call("TS_Hear", { one }).Printed() == "true,true,true");
+                heardRuns = 0;
+                CHECK(Call("TS_Tell", { S("word") }).Printed() == "true,true,1.0" && heardRuns == 2 && got.size() == 1 &&
+                      *got[0].text == "again");
+                const Value table = fakelua::NewTable();
+                CHECK(Call("TS_Tell", { S("word"), N(1), fakelua::Nil(), table, fakelua::Nil() }).Printed() == "true,true,5.0");
+                CHECK(got.size() == 5 && got[1].number == 1 && got[2].type == 0 && got[3].type == 5 && got[3].table == table.table &&
+                      got[4].type == 0);
+                {
+                    std::vector<Value> many(21, N(4));
+                    many[0] = S("word");
+                    CHECK(Call("TS_Tell", many).Printed() == "true,true,21.0" && got.size() == 21 && got[20].number == 4);
+                }
+                CHECK(Logged("wxl-test-scripts: tell: true true, 21 then 21 argument(s), text 'word', is false, below one false"));
+
+                // A value an addon made, in a call of the client's own code: the function runs as that addon's, the
+                // caller is as before, and the copy of the clean value beside it stays clean.
+                {
+                    Value theirs = S("theirs");
+                    theirs.taint = "Their";
+                    CHECK(Call("TS_Tell", { S("word"), theirs, N(2) }).Printed() == "true,true,3.0");
+                    CHECK(heardAs && std::string(heardAs) == "Their" && g_taint == nullptr && got.size() == 3 &&
+                          got[1].taint && std::string(got[1].taint) == "Their" && got[2].taint == nullptr);
+                    // One kept with a taint of its own runs under it whatever the arguments tell.
+                    CHECK(Call("TS_Hear", { hearing("Addon") }).Printed() == "true,true,true");
+                    CHECK(Call("TS_Tell", { S("word"), theirs }).Printed() == "true,true,2.0" && heardAs &&
+                          std::string(heardAs) == "Addon" && g_taint == nullptr);
+                }
+                // One that raises: both calls answer false, each error goes to the error handler, the taint is back.
+                {
+                    const size_t handled = g_handled.size();
+                    CHECK(Call("TS_Hear", { hearing(nullptr, true) }).Printed() == "true,true,true");
+                    g_taint = "Other";
+                    const Outcome told = Call("TS_Tell", { S("word"), N(1) });
+                    CHECK(told.results.size() == 3 && !told.results[0].boolean && !told.results[1].boolean &&
+                          g_handled.size() == handled + 2 && g_taint && std::string(g_taint) == "Other");
+                    g_taint = nullptr;
+                    CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+                }
+                // A function that ends the interface while it is told: the call then reads as one without arguments,
+                // nothing more is passed on, and what the call answers is dropped.
+                {
+                    CHECK(Call("TS_Hear", { FunctionValue([](const std::vector<Value>&) {
+                                               g_keptFns.clear();
+                                               if (g_load) g_load(2, 0, "Interface\\FrameXML\\FrameXML.toc", nullptr);
+                                               if (g_load) g_load(2, 1, "Interface\\FrameXML\\FrameXML.toc", nullptr);
+                                               ++heardRuns;
+                                               return true;
+                                           }) }).Printed() == "true,true,true");
+                    heardRuns = 0;
+                    CHECK(Call("TS_Tell", { S("word"), N(1) }).Printed() == "" && heardRuns == 1);
+                    CHECK(Logged("wxl-test-scripts: tell: true false, 2 then 0 argument(s), text '', is false, below one false"));
+                    CHECK(Call("TS_Alive").Printed() == "0.0" && Call("TS_Tell", { S("word") }).Printed() == "false,false,1.0");
+                }
+            }
+
             // After a reload a kept function is empty, and nothing of the state before is dropped at the client.
             CHECK(Call("TS_Keep", { Noting() }).Printed() == "true");
             BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");

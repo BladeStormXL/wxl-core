@@ -15,6 +15,7 @@ namespace
     Service<Interface> ui;
     Widget             widget;
     ScriptFunction     kept;
+    ScriptFunction     heard; ///< what TS_Hear keeps, for Is and Forward
     int                alive   = 0; ///< objects of Counted that live now
     bool               atFrame = false;
 
@@ -118,6 +119,21 @@ class Scripts : public Extension
         add("TS_Call", [](ScriptCall& call) {
             const Counted counted;
             return call.Return(kept.Call(1, "two", widget), kept.Alive());
+        });
+        add("TS_Hear", [](ScriptCall& call) {
+            heard = call.Function(1);
+            return call.Return(heard.Alive(), heard.Is(call, 1), ScriptFunction::CanForward());
+        });
+        add("TS_Is", [](ScriptCall& call) { return call.Return(heard.Is(call, 1), heard.Is(call, 2), call.Secure()); });
+        // TS_Tell(word, ...): the function kept hears nil then what follows the word, then "again" and the same.
+        add("TS_Tell", [](ScriptCall& call) {
+            const Counted counted;
+            const int     before = call.Count();
+            const bool    once   = heard.Forward(call, 2, nullptr);
+            const bool    twice  = heard.Forward(call, 2, "again");
+            Log::Info("tell: {} {}, {} then {} argument(s), text '{}', is {}, below one {}", once, twice, before, call.Count(),
+                      call.Text(1), heard.Is(call, 1), heard.Forward(call, 0));
+            return call.Return(once, twice, call.Count());
         });
         add("TS_Drop", [](ScriptCall& call) {
             kept.Drop();

@@ -94,10 +94,16 @@ extern "C"
         int (*protect)(void* state, int args, ext_lua_fn fn, void* user);
         int (*is_secure)(void* state);
         void (*as_own)(void (*fn)(void* user), void* user);
-        // These three came after the others: a table of 176 bytes ends before them.
+        // These five came after the others: a table of 176 bytes ends before them. keep_function takes a function,
+        // and a table or a userdata whose metatable has a `__call` that is a function.
         uint64_t (*keep_function)(void* state, int index);
         int (*call_function)(uint64_t kept, int (*push)(void* state, void* user), void* user);
         void (*drop_function)(uint64_t kept);
+        /* 1 when the value at `index` is the very one `kept` keeps. Raises nothing, leaves the security as it was. */
+        int (*is_function)(uint64_t kept, void* state, int index);
+        /* call_function, with the values of `from` from `first` to its top passed after those `push` pushed, as they
+           are. `first` counts from 1; below 1, or a `from` of another script context: 0, nothing called. */
+        int (*forward_function)(uint64_t kept, int (*push)(void* state, void* user), void* user, void* from, int first);
     };
 
     /// The widgets of the interface as handles: a handle is never given again to another object.
@@ -218,8 +224,9 @@ static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
-static_assert(sizeof(ext_lua_api) == 200 && offsetof(ext_lua_api, as_own) == 168 &&
-              offsetof(ext_lua_api, keep_function) == 176);
+static_assert(sizeof(ext_lua_api) == 216 && offsetof(ext_lua_api, as_own) == 168 &&
+              offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
+              offsetof(ext_lua_api, forward_function) == 208);
 static_assert(sizeof(ext_widgets_api) == 104 && offsetof(ext_widgets_api, from_script) == 8);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 56);
@@ -306,7 +313,7 @@ namespace wxl::host::client
     inline void Bind(const ext_host_api* api)
     {
         g_host      = api;
-        // Taken without its last three functions too: lua::HasKept says which.
+        // Taken without its last five functions too: lua::HasKept says which.
         g_lua       = Get<ext_lua_api>("lua", kLuaVersion, offsetof(ext_lua_api, keep_function));
         g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion);
         g_objects   = Get<ext_objects_api>("objects", kObjectsVersion);
@@ -653,7 +660,7 @@ namespace wxl::host::client
             g_lua->as_own(fn ? &detail::OnOwn : nullptr, const_cast<detail::Own*>(&own));
         }
 
-        /// Whether this client's table has Keep, CallKept and Drop.
+        /// Whether this client's table has Keep, CallKept, Drop, IsKept and Forward: all five, or none is used.
         inline bool HasKept() { return g_lua && g_lua->struct_size >= sizeof(ext_lua_api); }
         /// Keeps the script function at `index` alive: a number, 0 for anything that is not one. It raises nothing.
         inline uint64_t Keep(void* s, int index)
@@ -679,6 +686,25 @@ namespace wxl::host::client
             if (!HasKept()) return;
             const Into into;
             g_lua->drop_function(kept);
+        }
+        /// Whether the value at `index` is the very one `kept` keeps. It raises nothing and leaves the taint as found.
+        inline int IsKept(uint64_t kept, void* s, int index)
+        {
+            if (!HasKept()) return 0;
+            const Into into;
+            return g_lua->is_function(kept, s, index);
+        }
+        /// CallKept, with the values of `from` from `first` (counted from 1) to its top passed after those `push`
+        /// pushed, as they are: each tells its own taint to the function, none to another copy or to the caller.
+        /// `push` sees the stack it sees in CallKept. 0 with nothing called for a `first` below 1 and a `from` of
+        /// another script context; 0 also when the function raised.
+        inline int Forward(uint64_t kept, Function push, void* user, void* from, int first)
+        {
+            if (!HasKept()) return 0;
+            const detail::Called called{ push, user };
+            const Into           into;
+            return g_lua->forward_function(kept, push ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called),
+                                           from, first);
         }
     }
 

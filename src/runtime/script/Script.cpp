@@ -53,6 +53,7 @@ namespace wxl::runtime::script
         const Entry*      entry = nullptr;
         bool              busy  = false;
         bool              open  = false; ///< the extension's function is running: the reads answer
+        bool              ended = false; ///< its interface ended while it ran: its script state is not touched again
         owners::Id        before = owners::kCore; ///< whose code ran when the call was opened
         Outcome           outcome = Outcome::Returned;
         std::vector<Held> results;
@@ -99,7 +100,7 @@ namespace wxl::runtime::script
         Call* Of(WXL_ScriptCall* call)
         {
             auto* c = reinterpret_cast<Call*>(call);
-            return c && c->busy && c->open && Serving() ? c : nullptr;
+            return c && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
         }
 
         void Hold(Held& held, const WXL_ScriptValue& value)
@@ -209,7 +210,10 @@ namespace wxl::runtime::script
         WXL_KeptFunction __cdecl ApiFunction(WXL_ScriptCall* call, int index)
         {
             const Call* c = Of(call);
-            if (!Has(c, index) || g_host->Type(c->head.state, index) != 6) return 0;
+            if (!Has(c, index)) return 0;
+            // A function, or a table or a userdata the host finds a `__call` in.
+            const int type = g_host->Type(c->head.state, index);
+            if (type != 6 && type != 5 && type != 7) return 0;
             const uint64_t kept = g_host->Keep(c->head.state, index);
             if (!kept) return 0;
             g_kept[++g_lastKept] = Kept{ kept, owners::Current(), 0, false };
@@ -323,7 +327,8 @@ namespace wxl::runtime::script
             return static_cast<int>(p->count);
         }
 
-        int __cdecl ApiFunctionCall(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count)
+        /// Calls a kept function with `values`, then the arguments of `from` from `first` on when there is a `from`.
+        int CallKept(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count, const Call* from, int first)
         {
             Kept* kept = FindKept(function);
             if (!kept || !kept->host || kept->dropped || !owners::Running(kept->owner)) return 0;
@@ -344,7 +349,8 @@ namespace wxl::runtime::script
             // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
             // table of kept functions is held over it; the records of arguments never move.
             ++g_kept[function].running;
-            const int returned = g_host->CallKept(host, &PushArguments, pushing);
+            const int returned = from ? g_host->Forward(host, &PushArguments, pushing, from->head.state, first)
+                                      : g_host->CallKept(host, &PushArguments, pushing);
             pushing->busy      = false;
             const auto found   = g_kept.find(function);
             if (found != g_kept.end() && --found->second.running == 0 && found->second.dropped)
@@ -354,6 +360,28 @@ namespace wxl::runtime::script
                 g_kept.erase(found);
             }
             return returned ? 1 : 0;
+        }
+
+        int __cdecl ApiFunctionCall(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count)
+        {
+            return CallKept(function, values, count, nullptr, 0);
+        }
+
+        int __cdecl ApiFunctionIs(WXL_KeptFunction function, WXL_ScriptCall* call, int index)
+        {
+            const Kept* kept = FindKept(function);
+            const Call* c    = Of(call);
+            if (!kept || !kept->host || kept->dropped || !g_host->Is || !Has(c, index)) return 0;
+            return g_host->Is(kept->host, c->head.state, index) ? 1 : 0;
+        }
+
+        int __cdecl ApiFunctionForward(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count,
+                                       WXL_ScriptCall* call, int first)
+        {
+            // A call whose interface ended has no script state to pass anything from.
+            const Call* c = Of(call);
+            if (!c || first < 1 || !g_host->Forward) return 0;
+            return CallKept(function, values, count, c, first);
         }
 
         void __cdecl ApiFunctionDrop(WXL_KeptFunction function)
@@ -487,7 +515,8 @@ namespace wxl::runtime::script
             &ApiWidgetType,        &ApiWidgetIs,           &ApiWidgetName,    &ApiWidgetParent, &ApiWidgetShown,
             &ApiWidgetVisible,     &ApiWidgetRect,         &ApiWidgetScale,   &ApiWidgetAlpha, &ApiFunctionAlive,
             &ApiFunctionCall,      &ApiFunctionDrop,       &ApiObjectType,    &ApiObjectNew,   &ApiObject,
-            &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease,
+            &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease, &ApiFunctionIs,
+            &ApiFunctionForward,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.
@@ -573,6 +602,7 @@ namespace wxl::runtime::script
         Call* c       = Acquire();
         c->busy       = true;
         c->open       = false;
+        c->ended      = false;
         c->entry      = static_cast<const Entry*>(entry);
         c->head.state = state;
         c->count      = 0;
@@ -608,6 +638,13 @@ namespace wxl::runtime::script
                 c->outcome = Outcome::Faulted;
                 why        = "its extension faulted and is disabled";
             }
+            if (c->ended)
+            {
+                // The script state the call was made on is gone: nothing is answered and nothing is raised on it.
+                c->outcome = Outcome::Returned;
+                c->count   = 0;
+                why        = nullptr;
+            }
         }
         if (why)
         {
@@ -621,8 +658,11 @@ namespace wxl::runtime::script
     Outcome     OutcomeOf(const Call* call) { return call->outcome; }
     const char* Message(const Call* call) { return call->message.c_str(); }
 
+    bool Ended(const Call* call) { return call->ended; }
+
     int Results(Call* call, void* state)
     {
+        if (call->ended) return 0;
         for (uint32_t i = 0; i < call->count; ++i) PushHeld(state, call->results[i]);
         return static_cast<int>(call->count);
     }
@@ -643,6 +683,9 @@ namespace wxl::runtime::script
     void InterfaceEnded()
     {
         for (auto& [id, kept] : g_kept) kept.host = 0;
+        // The calls in progress were made on the state that ends: they read as empty, and describe nothing, from here.
+        for (Call& call : g_calls)
+            if (call.busy) call.ended = true;
     }
 
     void ObjectEnded(uint64_t object) { g_ended.push_back(object); }
