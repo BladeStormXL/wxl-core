@@ -2,8 +2,8 @@
 // The wxl.files service over a 64-bit client's "files" table: the client reads the whole file, the copy it would open
 // itself, and hands its bytes over in one call, which goes to the caller's sink as the caller's code. A fault in the
 // sink is caught before any frame of the client is left. The client is in the middle of its read then: nothing here
-// calls a function of its tables or raises a script error, and what a fault takes back from the extension is the
-// core's own lists.
+// calls a function of its tables or raises a script error. What a fault takes back from the extension is the core's own
+// lists, and its table of entities, which the client closes from inside any of its calls.
 
 #include "host/Bridges.hpp"
 
