@@ -18,6 +18,7 @@
 #include "engine/script/ScriptSeams.hpp"
 #include "engine/script/Taint.hpp"
 #include "engine/script/XmlSeams.hpp"
+#include "host/XmlSteps.hpp"
 #include "common/Log.hpp"
 #include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
@@ -48,6 +49,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string>
@@ -463,6 +465,13 @@ namespace
         if (const char* code = Said(level, "onLoad")) widget->onLoad = code;
         const char*    key  = Said(level, "parentKey");
         const bool     keyed = key && g_state && widget->parent;
+        if (Said(level, "raises"))
+        {
+            // What the write of a `parentKey` does when the `__newindex` of the parent's table raises: lua_error jumps to the
+            // lua_pcall around the loader, over every function of it.
+            gs::PushString(g_state, Said(level, "raises"));
+            Native<int(__cdecl*)(void*)>(off::lua_error)(g_state);
+        }
         const uint64_t self = keyed ? wxl::script::WidgetOf(widget) : 0, parent = keyed ? wxl::script::WidgetOf(widget->parent) : 0;
         if (self && parent)
         {
@@ -746,6 +755,7 @@ namespace
     using wxl::XmlNode;
 
     wxl::Xml g_xml;
+    int      g_linked = 0; ///< levels at Whole or Done that said a parent or a next element
     int      g_radius = 0, g_tries = 0, g_last = 0, g_refused = 0, g_taken = 0, g_denied = 0;
     std::string g_radiusSaid, g_doneAs;
 
@@ -823,13 +833,14 @@ namespace
         }, wxl::When::Done, wxl::Early()).HasValue());
         CHECK(g_xml.Attribute("Frame", "radius", [](XmlCall& call, std::string_view value) {
             ++g_radius;
+            g_linked += call.Level().Parent() || call.Level().Next() ? 1 : 0;
             g_radiusSaid = std::string(value) + (call.Secure() ? "/secure" : "/tainted");
             g_order += "radius;";
         }, wxl::When::Whole).HasValue());
         CHECK(g_xml.Attribute("Frame", "settled", [](XmlCall& call, std::string_view) {
             const char* tainted = taint::Now().tainted;
             g_order += std::string("settled:") + (tainted ? tainted : "clean") + ";";
-            (void)call;
+            g_linked += call.Level().Parent() || call.Level().Next() ? 1 : 0;
         }, wxl::When::Done).HasValue());
 
         // The moments of one level: a region made in the level finds what the frame's words at Base wrote.
@@ -844,6 +855,12 @@ namespace
         // The method of the type, whatever the widget has under its name.
         CHECK(g_xml.Attribute("Region", "typed", [](XmlCall& call, std::string_view point) {
             call.CallOfType(call.Self(), "SetPoint", point, call.Self().Parent());
+        }, wxl::When::Done).HasValue());
+        // The same with the error in the log alone; what the word writes after it says whose code raised.
+        CHECK(g_xml.Attribute("Region", "logged", [](XmlCall& call, std::string_view point) {
+            const bool returned = point == "own" ? call.Call(wxl::Logged(), call.Self(), "Own")
+                                                 : call.CallOfType(wxl::Logged(), call.Self(), "SetPoint", point, call.Self().Parent());
+            call.Set(call.Self(), "afterCall", returned);
         }, wxl::When::Done).HasValue());
         // The names of an `inherits` after the first, which the client is not given.
         CHECK(g_xml.Attribute("AnimationGroup", "inherits", [](XmlCall& call, std::string_view list) {
@@ -885,6 +902,96 @@ namespace
         g_order += std::string(text ? text : "?") + ";";
     }
 
+    std::function<void()> g_inner; ///< what T_Inner does
+    void __cdecl TInner(WXL_ScriptCall*) { g_inner(); }
+
+    std::function<void()> g_protected;
+    int __cdecl           RunProtected(void*)
+    {
+        g_protected();
+        return 0;
+    }
+    /// Runs `body` in a lua_pcall of the client: a script error inside jumps out of it. Its text, "" when there was none.
+    std::string Protected(std::function<void()> body)
+    {
+        const int base = gs::ArgCount(g_state);
+        g_protected    = std::move(body);
+        Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(g_state, reinterpret_cast<void*>(&RunProtected), 0);
+        const int   status = gs::PCall(g_state, 0, 0, 0);
+        std::string text   = status == 0 ? "" : gs::ToString(g_state, -1);
+        gs::SetTop(g_state, base);
+        return text;
+    }
+    /// Runs `body` further down the stack, over a place written anew.
+    [[gnu::noinline]] void Deeper(const std::function<void()>& body)
+    {
+        volatile char room[0x8000];
+        for (size_t i = 0; i < sizeof room; ++i) room[i] = 0x5A;
+        body();
+        room[0] = room[1];
+    }
+
+    /// host/XmlSteps.hpp in this client's Lua, with its base library: what each function hands out, and as whose.
+    void CheckSteps()
+    {
+        Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(g_state, reinterpret_cast<void*>(off::luaopen_base), 0);
+        CHECK(gs::PCall(g_state, 0, 0, 0) == 0);
+        gs::PushString(g_state, "n8");
+        gs::PushNumber(g_state, 8);
+        gs::RawSet(g_state, gs::kGlobalsIndex);
+        // The client reads a number of a script with a part of its runtime this test does not start: each is a global here.
+        std::string text;
+        for (const char* at = wxl::host::kXmlSteps; *at; ++at)
+        {
+            const char before = at == wxl::host::kXmlSteps ? ' ' : at[-1];
+            if (*at >= '0' && *at <= '9' && !std::isalnum(static_cast<unsigned char>(before))) text += 'n';
+            text += *at;
+        }
+        CHECK(Run(text) == "ok");
+        Widget& out = New("Frame", nullptr); // its table is the one the answers are written in
+        gs::PushString(g_state, "Out");
+        wxl::script::PushWidgetTable(g_state, wxl::script::WidgetOf(&out));
+        gs::RawSet(g_state, gs::kGlobalsIndex);
+        const auto taken = [&](const char* step, int index) {
+            CHECK(Run("Out[n1] = nil Out[n2] = nil Out[n3] = nil") == "ok" && Run(step) == "ok");
+            const taint::State found = taint::Now();
+            taint::Set(kClean);
+            gs::RawGetI(g_state, gs::kRegistryIndex, out.ref);
+            taint::Set(taint::State{ nullptr, 1, 0 });
+            gs::RawGetI(g_state, -1, index);
+            const char* const told = taint::Now().tainted;
+            taint::Set(kClean);
+            const int   type = gs::Type(g_state, -1);
+            std::string said = type == 4 ? gs::ToString(g_state, -1) : type == 3 ? std::to_string(static_cast<int>(gs::ToNumber(g_state, -1))) :
+                               type == 1 ? (gs::ToBoolean(g_state, -1) ? "true" : "false") : type == 0 ? "nil" : "?";
+            gs::SetTop(g_state, -3);
+            taint::Set(found);
+            return said + (told ? std::string("/") + told : "/clean");
+        };
+        CHECK(Run("Looked = { own = 'mine', taken = 'x' } Behind = setmetatable({}, { __index = Looked }) "
+                  "Acting = setmetatable({}, { __index = { Good = function() end, Bad = function() error('broken') end, Use = function() local field = Theirs.Field error('used') end } }) "
+                  "Theirs = {}") == "ok");
+        CHECK(Run("Looked.wrote = 't' Looked.taken = nil Theirs.Field = nil", "AddonA") == "ok");
+        // The nil last: a table that grows leaves its nils behind, and what they tell with them.
+        // A nil an addon wrote is said to be the addon's, by a read and by a look through a scope.
+        CHECK(taken("WXL_XmlSteps[n1](Out, Looked, 'taken')", 1) == "nil/AddonA");
+        CHECK(taken("WXL_XmlSteps[n2](Out, Looked, 'taken')", 1) == "nil/AddonA");
+        CHECK(taken("WXL_XmlSteps[n2](Out, Behind, 'taken')", 1) == "nil/AddonA");
+        CHECK(taken("WXL_XmlSteps[n2](Out, Behind, 'absent')", 1) == "nil/clean");
+        CHECK(taken("WXL_XmlSteps[n2](Out, Behind, 'own')", 1) == "mine/clean" && taken("WXL_XmlSteps[n2](Out, Behind, 'wrote')", 1) == "t/AddonA");
+        // A method that returns, one that raises, one that raises on a value of an addon.
+        const std::string call = "WXL_XmlSteps[n5](Out, Acting, ", caught = ", true, true)";
+        CHECK(taken((call + "'Good'" + caught).c_str(), 1) == "1/clean" && taken((call + "'Good', true, false)").c_str(), 1) == "1/clean");
+        CHECK(taken((call + "'Bad'" + caught).c_str(), 1) == "0/clean" && taken((call + "'Bad'" + caught).c_str(), 2) == "true/clean" &&
+              taken((call + "'Bad'" + caught).c_str(), 3).find("broken/clean") != std::string::npos);
+        CHECK(Run(call + "'Bad', true, false)") == "error");
+        CHECK(taken((call + "'Use'" + caught).c_str(), 2) == "true/AddonA" &&
+              taken((call + "'Use'" + caught).c_str(), 3).find("/AddonA") != std::string::npos);
+    }
+
+    /// How many lines of the core's log hold the text.
+    int Times(const char* text);
+
     /// The table of the methods every type has here, and the globals of the tests: made by the client's own code.
     void Prepare()
     {
@@ -912,6 +1019,15 @@ namespace
         std::ifstream file(g_logPath, std::ios::binary);
         const std::string all((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         return all.find(text) != std::string::npos;
+    }
+
+    int Times(const char* text)
+    {
+        std::ifstream file(g_logPath, std::ios::binary);
+        const std::string all((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        int count = 0;
+        for (size_t at = all.find(text); at != std::string::npos; at = all.find(text, at + 1)) ++count;
+        return count;
     }
 
     double Seconds(std::chrono::steady_clock::time_point from)
@@ -954,6 +1070,7 @@ int main(int argc, char** argv)
     wxl::runtime::iface::MainThread();
     CHECK(wxl::script::InstallSeams() && wxl::script::InstallScriptSeams() && wxl::script::InstallXmlSeams());
     CHECK(wxl::script::AllowCallback(&ErrorHandler));
+    CHECK(wxl::script::AllowCallback(&RunProtected));
     stock::Stub(off::FrameXML_AcquireHashNode, reinterpret_cast<const void*>(&RenamingAcquire));
     stock::Stub(off::FrameXML_ReleaseHashNode, reinterpret_cast<const void*>(&RenamingRelease));
     OpenState();
@@ -975,6 +1092,7 @@ int main(int argc, char** argv)
         CHECK(wxl::runtime::script::Api()->AddFunction("T_Mark", &TMark) == WXL_OK);
         CHECK(wxl::runtime::script::Api()->AddFunction("T_Is", &TIs) == WXL_OK);
         CHECK(wxl::runtime::script::Api()->AddFunction("T_Fail", &TFail) == WXL_OK);
+        CHECK(wxl::runtime::script::Api()->AddFunction("T_Inner", &TInner) == WXL_OK);
     });
     Prepare();
 
@@ -1004,7 +1122,7 @@ int main(int argc, char** argv)
 
     owners::Run(owner, "start", [] { DeclareWords(); });
     const uint32_t declared = xml::Words();
-    CHECK(declared == 16 && !xml::Idle());
+    CHECK(declared == 17 && !xml::Idle());
 
     // ---- the cost with words that no node says, then with words on every object ------------------------------------
     const double unsaid = Cost(plain);
@@ -1022,6 +1140,14 @@ int main(int argc, char** argv)
         // The `after` of a word names one nobody declared: one line, when the words are first looked up.
         CHECK(Logged("runs after 'second', which nobody declared"));
         CHECK(Field(g_widgets.back().parent ? *g_widgets.back().parent : g_widgets.back(), "kind") == "mixed");
+        g_order.clear();
+        // A level that says a word at Done is copied once, with what is under it.
+        const auto keyed = [] {
+            return El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" }, { "relativeKey", "$parent" } }) }) });
+        };
+        const double copied = Cost(El("Frame", { { "inherits", "CostTemplate" } }, { El("Layers", {}, { El("Layer", {}, { keyed(), keyed(), keyed() }) }) }));
+        std::printf("the same with a relativeKey said on each of the three textures: %.0f (+%.0f)\n", copied, copied - idle);
+        CHECK(xml::Waiting() == 0 && Field(g_widgets.back(), "anchoredTo") == "widget");
         g_order.clear();
     }
 
@@ -1317,6 +1443,101 @@ int main(int argc, char** argv)
         CHECK(g_handled == handled + 1 && g_order == "anchor;" && owners::Running(owner) && gs::ArgCount(g_state) == 0);
     }
 
+    // ---- the same error asked for in the log alone: one line, no handler, and the taint it was raised under --------
+    {
+        const int handled = g_handled;
+        Node*     file = El("Frame", { { "name", "Panel" } },
+                            { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "logged", "TOP" } }), El("Texture", { { "logged", "TOP" } }) }) }) });
+        Create(file);
+        CHECK(g_handled == handled && Times("SetPoint of a Texture in 'Panel' raised a script error: script: refused") == 1);
+        CHECK(Field(g_widgets.back(), "afterCall") == "false" && TaintOf(g_widgets.back(), "afterCall") == "clean" && gs::ArgCount(g_state) == 0);
+        // The method an addon put on the widget raises: the word goes on as that addon.
+        CHECK(Run("Broken = {}") == "ok" &&
+              Run("Broken.Own = function() T_Fail() end", "AddonA") == "ok");
+        Create(El("Frame", { { "mixin", "Broken" }, { "logged", "own" } }));
+        CHECK(g_handled == handled && Logged("Own of a Frame raised a script error: ") && TaintOf(g_widgets.back(), "afterCall") == "AddonA" &&
+              Field(g_widgets.back(), "afterCall") == "false" && taint::Now().tainted == nullptr);
+        CHECK(Run("Methods.SetPoint = function(self, point, target) self.anchoredTo = target self.anchorPoint = point T_Note() end") == "ok");
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "logged", "LEFT" } }) }) }) }));
+        CHECK(Field(g_widgets.back(), "afterCall") == "true" && Field(g_widgets.back(), "anchorPoint") == "LEFT");
+    }
+
+    // ---- a file loaded inside another load: its elements are gone before the words at Done ---------------------------
+    {
+        g_inner = [] {
+            Node* anchor = El("Anchor", { { "point", "TOP" }, { "relativeKey", "$parent.Late" } });
+            Node* file   = El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", {}, { El("Anchors", {}, { anchor }) }) }) }) });
+            Widget& made = *static_cast<Widget*>(Detour<CreateDetourFn>("FrameXML_CreateFrame")(file, nullptr, nullptr));
+            CHECK(xml::Waiting() == 1);
+            // The tree of the file is freed at its end (FrameXML_ProcessFile, 0x008142E6).
+            anchor->name  = "freed";
+            anchor->count = 0;
+            anchor->attributes = nullptr;
+            anchor->parent     = nullptr;
+            wxl::script::PushWidgetTable(g_state, wxl::script::WidgetOf(&made));
+            gs::PushString(g_state, "Late");
+            wxl::script::PushWidgetTable(g_state, wxl::script::WidgetOf(&made));
+            gs::RawSet(g_state, -3);
+            gs::SetTop(g_state, -2);
+        };
+        g_order.clear();
+        Create(El("Frame", { { "onLoad", "T_Inner()" } }));
+        CHECK(g_order == "anchor;" && Field(g_widgets.back(), "anchorPoint") == "TOP" && Field(g_widgets.back(), "anchoredTo") == "widget" &&
+              xml::Waiting() == 0);
+    }
+
+    // ---- a script error that jumps over the loader ----------------------------------------------------------------
+    {
+        g_templates["Settles"] = Template{ El("Frame", { { "settled", "yes" }, { "radius", "6" } }), nullptr, false };
+        const auto raising = [] {
+            return El("Frame", { { "inherits", "Settles" }, { "mixin", "M" } },
+                      { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "mixin", "M" }, { "raises", "no such key" } }) }) }) });
+        };
+        const auto ended = [] { return xml::Waiting() == 0 && xml::OpenLevels() == 0; };
+        // The outermost element: nothing of it runs, then or later, and the next one made is whole.
+        for (const bool deeper : { false, true })
+        {
+            g_order.clear();
+            CHECK(Protected([&] { Create(raising()); }) == "no such key" && xml::Waiting() == 1);
+            taint::Set(kClean);
+            g_order.clear();
+            g_radius = 0;
+            const auto next = [] { Create(El("Frame", { { "settled", "yes" }, { "radius", "1" } })); };
+            deeper ? Deeper(next) : next();
+            CHECK(g_order == "radius;settled:clean;" && g_radius == 1 && ended());
+        }
+        // A region a script makes, outside any frame being made: its open level goes with the error.
+        CHECK(Protected([] { MakeTexture(El("Texture", { { "mixin", "M" }, { "raises", "again" } }), nullptr); }) == "again" && xml::OpenLevels() == 1);
+        taint::Set(kClean);
+        g_order.clear();
+        Create(El("Frame", { { "settled", "yes" } }));
+        CHECK(g_order == "settled:clean;" && ended());
+        // An element made inside another one that goes on: the words at Done of the level it had read run with those of the
+        // outer one, its open levels and what waits for Whole do not.
+        for (const bool more : { false, true })
+        {
+            g_inner = [&] {
+                CHECK(Protected([&] { Detour<CreateDetourFn>("FrameXML_CreateFrame")(raising(), nullptr, nullptr); }) == "no such key");
+                taint::Set(kClean);
+                g_order.clear();
+                if (more) Detour<CreateDetourFn>("FrameXML_CreateFrame")(El("Frame", { { "late", "x" } }), nullptr, nullptr);
+            };
+            g_radius = 0;
+            Create(El("Frame", { { "settled", "yes" }, { "onLoad", "T_Inner()" } }));
+            CHECK(g_order == std::string(more ? "late;" : "") + "settled:clean;settled:clean;" && g_radius == 0 && ended());
+        }
+        for (auto& [name, one] : g_templates) one.busy = false; // the client keeps them locked
+        // An animation group in the texture a script makes does not end the texture's own level.
+        g_templates["Glowing"] = Template{ El("Texture", { { "typed", "TOP" }, { "parentArray", "Parts" } },
+                                              { El("Animations", {}, { El("AnimationGroup", {}, { El("Alpha", { { "mixin", "M" } }) }) }) }), nullptr, false };
+        Widget& holder = Create(El("Frame"));
+        MakeTexture(El("Texture", { { "inherits", "Glowing" } }), &holder);
+        CHECK(Field(g_widgets[g_widgets.size() - 3], "anchorPoint") == "TOP" && Field(holder, "Parts") == "table" && ended());
+    }
+
+    // ---- the script functions of a 64-bit client, the same text in the Lua of this one ------------------------------
+    CheckSteps();
+
     // ---- a fault in a word disables its extension alone, and its words go with it --------------------------------
     {
         owners::Run(faulty, "start", [] {
@@ -1351,6 +1572,42 @@ int main(int argc, char** argv)
         g_order.clear();
         Widget& again = Create(El("Frame", { { "mixin", "M" } }));
         CHECK(g_order == "mixin;" && Field(again, "kind") == "mixed");
+    }
+
+    // Whole and Done are given a level without a parent and without a next element, on a child frame too.
+    CHECK(g_linked == 0);
+
+    // ---- a word whose call ends the service: nothing of the client is asked after it ------------------------------
+    {
+        owners::Run(owner, "start", [] {
+            const auto ends = [](XmlCall&, std::string_view) {
+                g_order += "ends;";
+                xml::Bind(nullptr);
+            };
+            CHECK(g_xml.Attribute("Frame", "endsWhole", ends, wxl::When::Whole).HasValue());
+            CHECK(g_xml.Attribute("Frame", "endsAfter", ends, wxl::When::After).HasValue());
+            CHECK(g_xml.Attribute("Frame", "endsEarly", ends, wxl::When::Done, wxl::Early()).HasValue());
+            // On its second try, before the OnLoad, with another one behind it.
+            CHECK(g_xml.Attribute("Frame", "endsLater", [](XmlCall&, std::string_view) {
+                static bool tried = false;
+                if (std::exchange(tried, true)) {
+                    g_order += "ends;";
+                    xml::Bind(nullptr);
+                }
+                return false;
+            }, wxl::When::Done, wxl::Early()).HasValue());
+            CHECK(g_xml.Attribute("Frame", "restEarly", [](XmlCall&, std::string_view) { return false; }, wxl::When::Done, wxl::Early()).HasValue());
+            CHECK(g_xml.Attribute("Frame", "restWhole", [](XmlCall&, std::string_view) { g_order += "rest;"; }, wxl::When::Whole).HasValue());
+        });
+        for (const char* word : { "endsWhole", "endsAfter", "endsEarly", "endsLater" })
+        {
+            g_order.clear();
+            const bool later = !std::strcmp(word, "endsLater");
+            Create(El("Frame", { { word, "x" }, { later ? "restEarly" : "restWhole", "x" }, { "settled", "x" } }));
+            CHECK(g_order == "ends;");
+            CHECK(wxl::script::InstallXmlSeams());
+            xml::InterfaceEnded();
+        }
     }
 
     std::printf("%s\n", stock::Result() ? "FAILED" : "ok");
