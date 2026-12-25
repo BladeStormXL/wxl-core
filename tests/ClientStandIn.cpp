@@ -4349,6 +4349,18 @@ namespace
         CHECK(a.heard.size() == 2 && a.heard[1].second == LookStateOf(api, kLookPlayer).revision && b.heard.size() == 2);
         LookFrame();
         CHECK(a.heard.size() == 2); // nothing new to tell
+        // A character that left just before its look is told: there is nothing of it to read any more.
+        {
+            const uint64_t gone  = 0x96;
+            uint32_t       shown = 77;
+            g_lookCharacters[gone] = { true, 1, 10, 0, 1 };
+            ShowLook(gone);
+            g_lookCharacters.erase(gone);
+            a.does = [&] { shown = api.GetShown(gone, nullptr, 0); };
+            LookFrame();
+            CHECK(a.heard.size() == 3 && a.heard[2].first == gone && a.heard[2].second == 0 && shown == 0);
+            a.heard.pop_back(), b.heard.pop_back(), c.heard.pop_back();
+        }
 
         // From inside a call: one takes off itself and the next, and adds another. The one taken off is not called,
         // the new one hears from the next look on.
