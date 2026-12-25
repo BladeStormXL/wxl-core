@@ -42,7 +42,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_DETACH) wxl::log::Close("wxl-core detaching");
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     DisableThreadLibraryCalls(module);
-    wxl::log::Open("Logs\\wxl-core.log");
+    wxl::log::OpenBesideExe("Logs\\wxl-core.log");
     WLOG_INFO("wxl-core starting (build %s %s)", __DATE__, __TIME__);
 
     wxl::hook::Init();

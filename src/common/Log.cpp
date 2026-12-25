@@ -147,6 +147,27 @@ namespace wxl::log
         if (g_file) setvbuf(g_file, nullptr, _IOFBF, kFileBuffer);
     }
 
+    void OpenBesideExe(const char* relative)
+    {
+        if (!relative) return;
+        // The exe's own name, read from the process: no module is loaded and no other thread is waited for.
+        char         path[MAX_PATH];
+        const DWORD  size = GetModuleFileNameA(nullptr, path, MAX_PATH);
+        const size_t room = sizeof path;
+        if (size > 0 && size < MAX_PATH)
+        {
+            size_t cut = size;
+            while (cut > 0 && path[cut - 1] != '\\' && path[cut - 1] != '/') --cut;
+            if (cut > 0 && cut + strlen(relative) < room)
+            {
+                strcpy_s(path + cut, room - cut, relative);
+                Open(path);
+            }
+        }
+        // Nothing opened (a folder that cannot be named in this code page, or written): as before.
+        Open(relative);
+    }
+
     void EnableConsole(const char* prefix)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
