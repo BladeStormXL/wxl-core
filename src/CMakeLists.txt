@@ -29,6 +29,7 @@ set(WXL_CORE_COMMON_SRC
     runtime/script/LuaValues.cpp
     runtime/script/Script.cpp
     runtime/script/SettingsFunctions.cpp
+    runtime/xml/Xml.cpp
     runtime/settings/Command.cpp
     runtime/settings/Ini.cpp
     runtime/settings/SettingsService.cpp

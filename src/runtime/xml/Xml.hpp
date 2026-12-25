@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The wxl.xml service's registry: the words extensions declared, the words of each type of widget, the levels being
+// read, and what waits for the end of a widget or of the outermost element. It holds no client address and no script
+// state: what touches the client is the host's (Host), which also says when a level begins and ends.
+//
+// A level is told when the client starts to read it (LevelBegan) and is over at the first of two moments: its
+// template is given back (TemplateReleased), or its widget has read all its levels (ObjectLoaded). The words at
+// After run there; the ones at Whole wait for ObjectLoaded, the ones at Done for the end of the outermost scope
+// (ScopeEnded). A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
+
+#pragma once
+
+#include "runtime/Owners.hpp"
+#include "wxl/abi/Xml.h"
+
+#include <cstdint>
+
+namespace wxl::runtime::xml
+{
+    /// What the host does on the client's side. Every member is called on the main thread.
+    struct Host
+    {
+        const char* (*NodeName)(void* node);
+        const char* (*NodeText)(void* node);
+        const char* (*NodeAttribute)(void* node, const char* name);
+        int (*NodeAttributeAt)(void* node, uint32_t index, const char** name, const char** value);
+        void* (*NodeParent)(void* node);
+        void* (*NodeFirstChild)(void* node);
+        void* (*NodeNext)(void* node);
+
+        /// Whether the type `type` is `base` or made from it: 1 yes, 0 no, -1 when one of the two is no type the
+        /// client names. Asked when a word is declared.
+        int (*TypeIs)(const char* type, const char* base);
+        /// Whether the object answers to the type, as IsObjectType.
+        int (*ObjectIs)(void* object, const char* type);
+        /// Whether the client reads an attribute (kind 0) or an element (kind 1) of this name itself.
+        int (*ClientReads)(uint32_t kind, const char* name);
+
+        /// The handle of the object, as wxl.script names widgets; 0 when it can have none.
+        uint64_t (*WidgetOf)(void* object);
+        int (*WidgetAlive)(uint64_t widget);
+
+        /// The security of the level that begins on `node` now, as a number Run takes: the template's when the node
+        /// is a template being inherited (`ofTemplate` then true), else the one in place.
+        uint64_t (*LevelTaint)(void* node, bool* ofTemplate);
+        /// Runs fn(context) with that security in place, one scope open, and puts back what it found. With `leaks`,
+        /// the security is left alone going in, and what a read told is left in place going out when the client's own
+        /// read would have left it.
+        void (*Run)(uint64_t taint, bool leaks, void (*fn)(void* context), void* context);
+
+        // ---- what a word does on a widget: inside Run, raising no script error ----------------------------------
+        int (*Secure)();
+        int (*SetField)(uint64_t widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value);
+        int (*SetFieldGlobal)(uint64_t widget, const WXL_ScriptValue* key, const char* path, const char* scope);
+        int (*Mixin)(uint64_t widget, const char* path, const char* scope, uint32_t flags);
+        int (*Append)(uint64_t widget, const char* field, const WXL_ScriptValue* value, uint32_t flags);
+        uint64_t (*FieldWidget)(uint64_t widget, const char* key);
+        int (*CallMethod)(uint64_t widget, const char* method, const WXL_ScriptValue* values, uint32_t count);
+    };
+
+    /// Names the host, null for none: Declare then answers WXL_E_UNSUPPORTED. Registers what a disabled extension
+    /// gives back, once.
+    void Bind(const Host* host);
+
+    /// The service's table.
+    const WXL_XmlApi* Api();
+
+    /// True while no word is declared: the host may then tell nothing.
+    bool Idle();
+
+    /// The client starts to read the level `node` of `object`. `type` is a number that is the same for every object
+    /// of one class and differs between classes.
+    void LevelBegan(void* object, uintptr_t type, void* node);
+    /// The template `node` is given back: its level, when one is being read, is over.
+    void TemplateReleased(void* node);
+    /// Every level of `object` is read, and its OnLoad has not run: the levels still open are over, then the words
+    /// at Whole run.
+    void ObjectLoaded(void* object);
+    /// The OnLoad of a frame is about to run: the early words that wait are tried again.
+    void BeforeOnLoad();
+    /// Around the making of an element, and around what runs the OnLoad of a widget: scopes nest, and the words at
+    /// Done run when the outermost one ends.
+    void ScopeBegan();
+    void ScopeEnded();
+    /// The object is destroyed: nothing waits for it any more.
+    void ObjectGone(void* object);
+    /// The interface in place ends: what waited is dropped, the declarations stay.
+    void InterfaceEnded();
+
+    /// How many words are declared and alive.
+    uint32_t Words();
+    /// How many levels are being read, and how many calls wait for Done.
+    uint32_t OpenLevels();
+    uint32_t Waiting();
+
+    /// Forgets everything, the host included: for a test.
+    void Forget();
+}
