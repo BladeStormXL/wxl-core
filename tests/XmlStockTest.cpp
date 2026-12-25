@@ -1317,8 +1317,8 @@ int main(int argc, char** argv)
     // ---- a reload keeps the declarations and drops what waited ----------------------------------------------------
     {
         const uint32_t words = xml::Words();
-        xml::ScopeBegan();
-        Widget& frame = New("Frame", nullptr);
+        const xml::Mark scope(xml::Mark::kScope);
+        Widget&         frame = New("Frame", nullptr);
         MakeTexture(El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" }, { "relativeKey", "Nowhere" } }) }) }), &frame);
         CHECK(xml::Waiting() == 1);
         Native<off::FrameScript_DestroyFn>(reinterpret_cast<uintptr_t>(g_hooks["FrameScript_Destroy"].detour))();

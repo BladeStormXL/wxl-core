@@ -57,6 +57,7 @@ namespace wxl::runtime::xml
             bool         closing = false; ///< its words at After run now
             bool         mute  = false; ///< the client gave no security for it: none of its words runs
             bool         extra = false; ///< a template a word asked for
+            uint64_t     mark  = 0; ///< the number of the last Mark made when it began
         };
 
         /// One thing a level said for a word.
@@ -93,7 +94,8 @@ namespace wxl::runtime::xml
             bool        hasValue = false;
             std::string value;
             uint64_t    taint = 0;
-            std::shared_ptr<const Tree> tree; ///< what `level` and `node` name, when the client lends its elements
+            std::shared_ptr<const Tree> tree; ///< what `level` and `node` name
+            uint64_t    mark  = 0; ///< that of the level
         };
 
         /// The head is what the extension is given.
@@ -118,7 +120,13 @@ namespace wxl::runtime::xml
         std::vector<Level>                              g_open;
         std::unordered_map<void*, std::vector<Kept>>    g_whole;
         std::vector<Kept>                               g_done;
-        int                                             g_depth   = 0;
+        struct Standing
+        {
+            const Mark* at;
+            uint64_t    number;
+        };
+        std::vector<Standing>                           g_marks;       ///< those on the stack, the innermost last
+        uint64_t                                        g_number = 0; ///< the last one given to a Mark
         Call*                                           g_running = nullptr;
         void*                                           g_extra   = nullptr; ///< the object the client reads one more template into, for a word
         std::unordered_set<std::string>                 g_told;
@@ -387,7 +395,7 @@ namespace wxl::runtime::xml
                        false, flags);
         }
 
-        Kept Keep(const Said& said, uint64_t widget, uint64_t taint)
+        Kept Keep(const Said& said, uint64_t widget, const Level& level)
         {
             Kept kept;
             kept.word     = said.word;
@@ -396,11 +404,24 @@ namespace wxl::runtime::xml
             kept.node     = said.node;
             kept.hasValue = said.value != nullptr;
             if (said.value) kept.value = said.value;
-            kept.taint = taint;
+            kept.taint = level.taint;
+            kept.mark  = level.mark;
             return kept;
         }
 
         void RunDone();
+
+        /// The calls of the host from the Mark number `mark` on were jumped over by a script error: the levels read under
+        /// them are not told to the end, and their objects are not made. When none of the host stands any more, the load is over
+        /// and nothing of it is kept. Inside a load that goes on, a word at Done of a level that was read still waits
+        /// with those of that load, as long as its widget lives.
+        void Jumped(uint64_t mark)
+        {
+            std::erase_if(g_open, [mark](const Level& level) { return level.mark >= mark; });
+            for (auto& [object, kept] : g_whole) std::erase_if(kept, [mark](const Kept& one) { return one.mark >= mark; });
+            std::erase_if(g_whole, [](const auto& one) { return one.second.empty(); });
+            if (g_marks.empty()) g_done.clear();
+        }
 
         /// What every region reads of the level is read: its words at Base run.
         void Base(const Level& level)
@@ -443,13 +464,13 @@ namespace wxl::runtime::xml
                         whole.push_back(one.word);
                         std::erase_if(kept, [&](const Kept& old) { return old.word == one.word; });
                     }
-                    kept.push_back(Keep(one, widget, level.taint));
+                    kept.push_back(Keep(one, widget, level));
                     Hold(kept.back(), tree);
                 }
-                else if (one.word->flags & WXL_XML_EARLY) early.push_back(Keep(one, widget, level.taint));
+                else if (one.word->flags & WXL_XML_EARLY) early.push_back(Keep(one, widget, level));
                 else
                 {
-                    g_done.push_back(Keep(one, widget, level.taint));
+                    g_done.push_back(Keep(one, widget, level));
                     Hold(g_done.back(), tree);
                 }
             }
@@ -715,6 +736,7 @@ namespace wxl::runtime::xml
                 level.taint      = taint;
                 level.ofTemplate = true;
                 level.extra      = true;
+                level.mark       = g_number;
                 if (level.words->any) Close(level);
             }
             if (g_host) g_host->TemplateGive(name);
@@ -795,6 +817,7 @@ namespace wxl::runtime::xml
         level.node   = node;
         level.words  = words;
         level.extra  = object == g_extra;
+        level.mark   = g_number;
         level.mute   = !g_host->LevelTaint(node, &level.taint, &level.ofTemplate);
         if (level.mute) TellOnce("the client gives no security for the level of a widget: its words do not run");
         g_open.push_back(level);
@@ -885,12 +908,33 @@ namespace wxl::runtime::xml
         g_done = std::move(still);
     }
 
-    void ScopeBegan() { ++g_depth; }
-
-    void ScopeEnded()
+    Mark::Mark(Kind kind) : m_kind(kind)
     {
-        if (g_depth > 0) --g_depth;
-        if (g_depth == 0 && (!g_done.empty() || !g_open.empty())) RunDone();
+        // Written first: the place may still hold the number of a call that was jumped over and stood here.
+        m_number        = ++g_number;
+        uint64_t jumped = 0;
+        // The stack grows down: what stands lies above this one, and holds the number it wrote.
+        while (!g_marks.empty() && !(g_marks.back().at > this && g_marks.back().at->m_number == g_marks.back().number))
+        {
+            jumped = g_marks.back().number;
+            g_marks.pop_back();
+        }
+        if (jumped) Jumped(jumped);
+        g_marks.push_back(Standing{ this, m_number });
+    }
+
+    Mark::~Mark()
+    {
+        size_t at = g_marks.size();
+        while (at > 0 && g_marks[at - 1].number != m_number) --at;
+        m_number = 0;
+        // The interface ended meanwhile: nothing here is its business any more.
+        if (at == 0) return;
+        const uint64_t jumped = at < g_marks.size() ? g_marks[at].number : 0;
+        g_marks.resize(at);
+        if (jumped) Jumped(jumped);
+        g_marks.pop_back();
+        if (m_kind == kScope && g_marks.empty() && (!g_done.empty() || !g_open.empty())) RunDone();
     }
 
     void LoadEnded(bool whole)
@@ -912,7 +956,7 @@ namespace wxl::runtime::xml
         g_open.clear();
         g_whole.clear();
         g_done.clear();
-        g_depth = 0;
+        g_marks.clear();
     }
 
     uint32_t Words() { return g_alive; }
@@ -929,7 +973,7 @@ namespace wxl::runtime::xml
         g_open.clear();
         g_whole.clear();
         g_done.clear();
-        g_depth   = 0;
+        g_marks.clear();
         g_running = nullptr;
         g_extra   = nullptr;
         g_told.clear();

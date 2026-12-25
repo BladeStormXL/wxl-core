@@ -29,6 +29,10 @@
 // and the animations of the level. The three callers go on with the part of their class after it: a frame with
 // hidden, its strata, its layers and scripts. A title region is read by another function and has no base here.
 //
+// A script error that leaves the loader by a jump (lua_error to the lua_pcall around it: a `parentKey` written on a table whose
+// `__newindex` raises, a frame made under a script's pcall) returns to none of these functions. Each detour has a Mark on the
+// stack while the client's function runs: the registry finds the ones jumped over by it.
+//
 // Security. CSimpleFrame::LoadXML sets lua_tainted to the template's taint around its level (0x00493377) and puts
 // the one it found back before the release (0x004933B0); textures, font strings and animations read a template with
 // the taint in place. A word runs with the taint the template was stored with in every case, kept from the acquire;
@@ -488,24 +492,31 @@ namespace
 
     void __fastcall RegionLoadDetour(void* region, void*, void* node, void* status)
     {
-        if (!xml::Idle())
+        if (xml::Idle())
         {
-            void* const object = static_cast<uint8_t*>(region) + kRegionToObject;
-            xml::LevelBegan(object, ClassOf(object), node);
+            g_origRegionLoad(region, node, status);
+            return;
         }
+        const xml::Mark reading(xml::Mark::kReading);
+        void* const     object = static_cast<uint8_t*>(region) + kRegionToObject;
+        xml::LevelBegan(object, ClassOf(object), node);
         g_origRegionLoad(region, node, status);
-        if (!xml::Idle()) xml::LevelBase(static_cast<uint8_t*>(region) + kRegionToObject, node);
+        xml::LevelBase(object, node);
     }
-    void __fastcall GroupLoadDetour(void* object, void*, void* node, void* status)
+    /// The level of a group or of an animation; the client reads the template inside the call.
+    void ObjectLoad(LoadFn original, void* object, void* node, void* status)
     {
-        if (!xml::Idle()) xml::LevelBegan(object, ClassOf(object), node);
-        g_origGroupLoad(object, node, status);
+        if (xml::Idle())
+        {
+            original(object, node, status);
+            return;
+        }
+        const xml::Mark reading(xml::Mark::kReading);
+        xml::LevelBegan(object, ClassOf(object), node);
+        original(object, node, status);
     }
-    void __fastcall AnimLoadDetour(void* object, void*, void* node, void* status)
-    {
-        if (!xml::Idle()) xml::LevelBegan(object, ClassOf(object), node);
-        g_origAnimLoad(object, node, status);
-    }
+    void __fastcall GroupLoadDetour(void* o, void*, void* n, void* s) { ObjectLoad(g_origGroupLoad, o, n, s); }
+    void __fastcall AnimLoadDetour(void* o, void*, void* n, void* s) { ObjectLoad(g_origAnimLoad, o, n, s); }
 
     /// A take or a give the core makes for a word, through the client's function and so through every handler of it:
     /// an extension may keep a template under another name and turn the name asked into it there. This detour is the
@@ -608,11 +619,10 @@ namespace
     void* __cdecl CreateDetour(void* node, void* parent, void* status)
     {
         if (xml::Idle()) return g_origCreate(node, parent, status);
-        xml::ScopeBegan();
-        void* const frame = g_origCreate(node, parent, status);
+        const xml::Mark scope(xml::Mark::kScope);
+        void* const     frame = g_origCreate(node, parent, status);
         // A class whose PostLoadXML does not pass through CSimpleFrame's would leave its levels open: ended here.
         if (frame) xml::ObjectLoaded(frame);
-        xml::ScopeEnded();
         return frame;
     }
 
@@ -624,11 +634,10 @@ namespace
             original(object, node, status);
             return;
         }
-        xml::ScopeBegan();
+        const xml::Mark scope(xml::Mark::kScope);
         xml::ObjectLoaded(object);
         if (frame) xml::BeforeOnLoad();
         original(object, node, status);
-        xml::ScopeEnded();
     }
     void __fastcall FramePostDetour(void* o, void*, void* n, void* s) { PostLoad(g_origFramePost, o, n, s, true); }
     void __fastcall TexturePostDetour(void* o, void*, void* n, void* s) { PostLoad(g_origTexturePost, o, n, s, false); }

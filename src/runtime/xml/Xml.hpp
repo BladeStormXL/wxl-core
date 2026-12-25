@@ -8,10 +8,14 @@
 // at the end of the level. The ones at Whole wait until every level of the widget is read, the ones at Done until the
 // outermost element is made. A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
 //
-// The two clients tell the ends in two ways, and a host uses one. The 32-bit one: a level is over when its template is
-// given back (TemplateReleased) or when its widget has read them all (ObjectLoaded), and the outermost element is made
-// when the scopes that nest are closed (ScopeEnded). The 64-bit one says the end of each level (LevelEnded) and of each
-// outermost load (LoadEnded), and lends an element for one call only (`lends`).
+// The two clients tell the ends in two ways, and a host uses one (`tellsEnds`). The 32-bit one: a level is over when its
+// template is given back (TemplateReleased) or when its widget has read them all (ObjectLoaded), and the outermost element
+// is made when the last Mark on the stack ends. The 64-bit one says the end of each level (LevelEnded) and of each outermost
+// load (LoadEnded).
+//
+// An element is read during the call that told it and never after: the client frees the elements of a file at its end, which
+// comes before Done when the file is loaded inside another load. What a word at Whole or at Done is given is a copy of the
+// level, made once for each level that says such a word.
 
 #pragma once
 
@@ -107,10 +111,24 @@ namespace wxl::runtime::xml
     void ObjectLoaded(void* object);
     /// The OnLoad of a frame is about to run: the early words that wait are tried again.
     void BeforeOnLoad();
-    /// Around the making of an element, and around what runs the OnLoad of a widget: scopes nest, and the words at
-    /// Done run when the outermost one ends.
-    void ScopeBegan();
-    void ScopeEnded();
+    /// Stands on the stack of a function of the host around a call of the client's loader: kScope around the making of an
+    /// element and around what runs the OnLoad of a widget, kReading around the reading of one level. They nest, and the words
+    /// at Done run when a scope ends and nothing stands any more. A script error that jumps over the loader ends none of them:
+    /// the next one made, or the end of one further out, finds those that stand no more by their place on the stack and the
+    /// number written there, and drops what they had begun: all that waits when none is left, as LoadEnded(false).
+    class Mark
+    {
+    public:
+        enum Kind { kScope, kReading };
+        explicit Mark(Kind kind);
+        ~Mark();
+        Mark(const Mark&)            = delete;
+        Mark& operator=(const Mark&) = delete;
+
+    private:
+        volatile uint64_t m_number;
+        const Kind        m_kind;
+    };
     /// The outermost load is over. Whole: the words at Done run. Else nothing of it is kept: its widget was destroyed,
     /// or a script error stopped it. A level left open belongs to an object whose load an error stopped: it is dropped.
     void LoadEnded(bool whole);
