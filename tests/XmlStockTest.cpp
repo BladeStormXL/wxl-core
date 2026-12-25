@@ -18,6 +18,7 @@
 #include "engine/script/ScriptSeams.hpp"
 #include "engine/script/Taint.hpp"
 #include "engine/script/XmlSeams.hpp"
+#include "common/Log.hpp"
 #include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/script/Interface.hpp"
@@ -46,6 +47,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -152,6 +155,9 @@ namespace
     void __fastcall  OrigRegionLoad(void* region, void*, void* node, void* status);
     void __fastcall  OrigNothing(void*, void*, void*, void*) {}
     void __fastcall  OrigFramePost(void* frame, void*, void* node, void* status);
+    void __fastcall  OrigGroupLoad(void* group, void*, void* node, void* status);
+    void __fastcall  OrigAnimLoad(void* anim, void*, void* node, void* status);
+    void __fastcall  OrigGroupPost(void* group, void*, void* node, void* status);
     void* __cdecl    OrigAcquire(const char* name, const char** tainted, char* locked);
     void __cdecl     OrigRelease(const char* name);
     void* __cdecl    OrigCreate(void* node, void* parent, void* status);
@@ -174,6 +180,9 @@ namespace wxl::hook
         else if (point == "FrameXML_AcquireHashNode") *original = reinterpret_cast<void*>(&OrigAcquire);
         else if (point == "FrameXML_ReleaseHashNode") *original = reinterpret_cast<void*>(&OrigRelease);
         else if (point == "FrameXML_CreateFrame") *original = reinterpret_cast<void*>(&OrigCreate);
+        else if (point == "CSimpleAnimGroup::LoadXML") *original = reinterpret_cast<void*>(&OrigGroupLoad);
+        else if (point == "CSimpleAnim::LoadXML") *original = reinterpret_cast<void*>(&OrigAnimLoad);
+        else if (point == "CSimpleAnimGroup::PostLoadXML") *original = reinterpret_cast<void*>(&OrigGroupPost);
         else if (point.find("LoadXML") != std::string::npos) *original = reinterpret_cast<void*>(&OrigNothing);
         else return false;
         if (point.find("egisterScriptObject") != std::string::npos) stock::Stub(address, detour);
@@ -276,6 +285,7 @@ namespace
         Widget*      parent = nullptr;
         int          metatable = 0;
         std::string  onLoad; ///< what its <Scripts> would run
+        std::vector<Widget*> parts; ///< a group: its animations
     };
     static_assert(offsetof(Widget, registered) == 4 && offsetof(Widget, ref) == 8);
 
@@ -289,6 +299,7 @@ namespace
     {
         if (_stricmp(name, self->type) == 0 || _stricmp(name, "Object") == 0) return 1;
         if (_stricmp(self->type, "AnimationGroup") == 0) return 0;
+        if (_stricmp(self->type, "Alpha") == 0 || _stricmp(self->type, "Translation") == 0) return _stricmp(name, "Animation") == 0;
         if (_stricmp(name, "Region") == 0) return 1;
         return _stricmp(self->type, "Button") == 0 && _stricmp(name, "Frame") == 0;
     }
@@ -306,7 +317,8 @@ namespace
         reinterpret_cast<void*>(&VNone), reinterpret_cast<void*>(&VIsAType), reinterpret_cast<void*>(&VParent),       \
         reinterpret_cast<void*>(&VIsAName), reinterpret_cast<void*>(&VTypeName) } }
     Class g_classes[] = { WXL_TEST_CLASS("Frame"), WXL_TEST_CLASS("Button"), WXL_TEST_CLASS("Texture"),
-                          WXL_TEST_CLASS("AnimationGroup") };
+                          WXL_TEST_CLASS("FontString"), WXL_TEST_CLASS("AnimationGroup"), WXL_TEST_CLASS("Alpha"),
+                          WXL_TEST_CLASS("Translation") };
 
     std::deque<Widget> g_widgets;
     int                g_methods = 0; ///< the table of the methods of every type here, in the registry
@@ -427,21 +439,28 @@ namespace
         Detour<LoadDetourFn>("CScriptRegion::LoadXML")(reinterpret_cast<uint8_t*>(&widget) + 0x20, nullptr, node, nullptr);
     }
 
-    /// CScriptRegion::LoadXML (0x00488670): parentKey, written as the client writes it.
+    void MakeGroup(Node* node, Widget* region);
+
+    /// CScriptRegion::LoadXML (0x00488670): parentKey, written as the client writes it, then the animations.
     void __fastcall OrigRegionLoad(void* region, void*, void* node, void*)
     {
         auto* const widget = reinterpret_cast<Widget*>(static_cast<uint8_t*>(region) - 0x20);
         auto* const level  = static_cast<Node*>(node);
         if (const char* code = Said(level, "onLoad")) widget->onLoad = code;
-        const char* key = Said(level, "parentKey");
-        if (!key || !widget->parent || !g_state) return;
-        const uint64_t self = wxl::script::WidgetOf(widget), parent = wxl::script::WidgetOf(widget->parent);
-        if (!self || !parent) return;
-        wxl::script::PushWidgetTable(g_state, parent);
-        gs::PushString(g_state, key);
-        wxl::script::PushWidgetTable(g_state, self);
-        gs::RawSet(g_state, -3);
-        gs::SetTop(g_state, -2);
+        const char*    key  = Said(level, "parentKey");
+        const bool     keyed = key && g_state && widget->parent;
+        const uint64_t self = keyed ? wxl::script::WidgetOf(widget) : 0, parent = keyed ? wxl::script::WidgetOf(widget->parent) : 0;
+        if (self && parent)
+        {
+            wxl::script::PushWidgetTable(g_state, parent);
+            gs::PushString(g_state, key);
+            wxl::script::PushWidgetTable(g_state, self);
+            gs::RawSet(g_state, -3);
+            gs::SetTop(g_state, -2);
+        }
+        for (Node* child = level->child; child; child = child->next)
+            if (_stricmp(child->name, "Animations") == 0)
+                for (Node* group = child->child; group; group = group->next) MakeGroup(group, widget);
     }
 
     /// The names of an `inherits`, as CSimpleFrame::LoadXML cuts them (SStrTokenize with " ,").
@@ -496,13 +515,73 @@ namespace
         }
         RegionLoad(texture, node);
     }
-    /// LoadXML_Texture (0x00815F40).
+    /// LoadXML_Texture (0x00815F40) and LoadXML_String: the two read a level the same way.
     Widget* MakeTexture(Node* node, Widget* frame)
     {
-        Widget& texture = New("Texture", frame);
+        const bool string  = _stricmp(node->name, "FontString") == 0;
+        Widget&    texture = New(string ? "FontString" : "Texture", frame);
         TextureLoad(texture, node);
-        Detour<LoadDetourFn>("CSimpleTexture::PostLoadXML")(&texture, nullptr, node, nullptr);
+        Detour<LoadDetourFn>(string ? "CSimpleFontString::PostLoadXML" : "CSimpleTexture::PostLoadXML")(&texture, nullptr, node, nullptr);
         return &texture;
+    }
+
+    /// CSimpleAnimGroup::LoadXML (0x0049A060): its template by calling itself, with the taint in place, then the
+    /// animations of the level. The client takes `inherits` as one name: the first one is given here, as an extension
+    /// that reads a list gives it.
+    void __fastcall OrigGroupLoad(void* object, void*, void* node, void*)
+    {
+        auto* const group = static_cast<Widget*>(object);
+        auto* const level = static_cast<Node*>(node);
+        const std::vector<std::string> names = Names(Said(level, "inherits"));
+        if (!names.empty())
+        {
+            const char* tainted = nullptr;
+            char        locked  = 0;
+            Node*       base    = Acquire(names[0].c_str(), &tainted, &locked);
+            if (base && !locked)
+            {
+                Detour<LoadDetourFn>("CSimpleAnimGroup::LoadXML")(group, nullptr, base, nullptr);
+                Release(names[0].c_str());
+            }
+        }
+        if (const char* code = Said(level, "onLoad")) group->onLoad = code;
+        for (Node* child = level->child; child; child = child->next)
+        {
+            if (_stricmp(child->name, "Alpha") != 0 && _stricmp(child->name, "Translation") != 0) continue;
+            Widget& anim = New(child->name, group);
+            group->parts.push_back(&anim);
+            Detour<LoadDetourFn>("CSimpleAnim::LoadXML")(&anim, nullptr, child, nullptr);
+        }
+    }
+    /// CSimpleAnim::LoadXML (0x0049B810): its template through the object's own LoadXML, which calls this one first.
+    void __fastcall OrigAnimLoad(void* object, void*, void* node, void*)
+    {
+        auto* const level = static_cast<Node*>(node);
+        if (const char* inherits = Said(level, "inherits"))
+        {
+            const char* tainted = nullptr;
+            char        locked  = 0;
+            Node*       base    = Acquire(inherits, &tainted, &locked);
+            if (base && !locked)
+            {
+                Detour<LoadDetourFn>("CSimpleAnim::LoadXML")(object, nullptr, base, nullptr);
+                Release(inherits);
+            }
+        }
+    }
+    /// CSimpleAnimGroup::PostLoadXML (0x0049C2A0): the PostLoadXML of its animations, then its OnLoad.
+    void __fastcall OrigGroupPost(void* object, void*, void*, void*)
+    {
+        auto* const group = static_cast<Widget*>(object);
+        for (Widget* anim : group->parts) Detour<LoadDetourFn>("CSimpleAnim::PostLoadXML")(anim, nullptr, nullptr, nullptr);
+        if (!group->onLoad.empty()) Run(group->onLoad, nullptr, true);
+    }
+    /// LoadXML_AnimGroup (0x00816041, 0x0081604A): the object, LoadXML, PostLoadXML.
+    void MakeGroup(Node* node, Widget* region)
+    {
+        Widget& group = New("AnimationGroup", region);
+        Detour<LoadDetourFn>("CSimpleAnimGroup::LoadXML")(&group, nullptr, node, nullptr);
+        Detour<LoadDetourFn>("CSimpleAnimGroup::PostLoadXML")(&group, nullptr, node, nullptr);
     }
 
     /// CSimpleFrame::LoadXML (0x004932C0), with the part of the class: the layers.
@@ -631,6 +710,17 @@ namespace
         // PostLoadXML calls (0x00490493) before its two runs of a script, OnLoad then OnShow (0x0049055E, 0x0049058B).
         CHECK(Calls(off::CSimpleFrame::LoadXMLInheritance, { 0x0048F4BE, 0x00490493 }) && CallTarget(0x0049055E) != 0 &&
               CallTarget(0x0049055E) == CallTarget(0x0049058B));
+        // DressUpModel and TabardModel are made from PlayerModel: the three names are given to the table of frame
+        // types with the function that makes each (0x0052108B to 0x005210B5), which calls the constructor of its
+        // class (0x005142DC, 0x0051432C, 0x0051437C), and the two constructors call PlayerModel's first.
+        CHECK(std::strcmp(reinterpret_cast<const char*>(0x00A02A9C), "PlayerModel") == 0 &&
+              std::strcmp(reinterpret_cast<const char*>(0x00A02A8C), "DressUpModel") == 0 &&
+              std::strcmp(reinterpret_cast<const char*>(0x00A02A80), "TabardModel") == 0);
+        CHECK(Names(0x00521084, 0x00521095, 0x005142B0) && Names(0x00521084, 0x00521095, 0x00A02A9C) &&
+              Names(0x00521095, 0x005210A6, 0x00514300) && Names(0x00521095, 0x005210A6, 0x00A02A8C) &&
+              Names(0x005210A9, 0x005210BA, 0x00514350) && Names(0x005210A9, 0x005210BA, 0x00A02A80));
+        CHECK(CallTarget(0x005142DC) == 0x00597370 && CallTarget(0x0051432C) == 0x00597B50 && CallTarget(0x0051437C) == 0x00598F50);
+        CHECK(CallTarget(0x00597B5A) == 0x00597370 && CallTarget(0x00598F5A) == 0x00597370);
     }
 }
 
@@ -641,7 +731,7 @@ namespace
     using wxl::XmlNode;
 
     wxl::Xml g_xml;
-    int      g_radius = 0, g_tries = 0, g_last = 0;
+    int      g_radius = 0, g_tries = 0, g_last = 0, g_refused = 0, g_taken = 0, g_denied = 0;
     std::string g_radiusSaid, g_doneAs;
 
     std::vector<std::string> Split(std::string_view list, const char* cuts)
@@ -682,10 +772,18 @@ namespace
             {
                 const std::string_view key = pair.Attribute("key"), value = pair.Attribute("value"), type = pair.Attribute("type");
                 if (key.empty()) continue;
-                if (type == "global") call.SetGlobal(call.Self(), key, value, "Scope");
-                else if (type == "number") call.Set(call.Self(), key, std::atof(std::string(value).c_str()));
-                else if (type == "boolean") call.Set(call.Self(), key, value == "true");
-                else call.Set(call.Self(), key, value);
+                // The scope is the first name that is a table: none is called Missing, and Other is a text.
+                const char* const scope = "Missing, Other ,Scope";
+                const auto        set   = [&](const auto& name) {
+                    bool written = false;
+                    if (type == "global") written = call.Set(call.Self(), name, wxl::Global(value), scope);
+                    else if (type == "number") written = call.Set(call.Self(), name, std::atof(std::string(value).c_str()), scope);
+                    else if (type == "boolean") written = call.Set(call.Self(), name, value == "true", scope);
+                    else written = call.Set(call.Self(), name, value, scope);
+                    if (!written) ++g_refused;
+                };
+                if (pair.Attribute("keyType") == "global") set(wxl::Global(key));
+                else set(key);
             }
         }, wxl::After("mixin")).HasValue());
         CHECK(g_xml.Attribute("Object", "mixin", [](XmlCall& call, std::string_view value) {
@@ -718,6 +816,31 @@ namespace
             g_order += std::string("settled:") + (tainted ? tainted : "clean") + ";";
             (void)call;
         }, wxl::When::Done).HasValue());
+
+        // The moments of one level: a region made in the level finds what the frame's words at Base wrote.
+        CHECK(g_xml.Attribute("Texture", "probe", [](XmlCall& call, std::string_view) {
+            g_order += call.Field(call.Self().Parent(), "Marked") ? "probe:found;" : "probe:early;";
+        }).HasValue());
+        CHECK(g_xml.Attribute("Frame", "marks", [](XmlCall& call, std::string_view) {
+            g_order += "marks;";
+            call.Set(call.Self(), "Marked", call.Self());
+        }, wxl::When::Base).HasValue());
+        CHECK(g_xml.Attribute("Frame", "late", [](XmlCall&, std::string_view) { g_order += "late;"; }, wxl::When::After).HasValue());
+        // The method of the type, whatever the widget has under its name.
+        CHECK(g_xml.Attribute("Region", "typed", [](XmlCall& call, std::string_view point) {
+            call.CallOfType(call.Self(), "SetPoint", point, call.Self().Parent());
+        }, wxl::When::Done).HasValue());
+        // The names of an `inherits` after the first, which the client is not given.
+        CHECK(g_xml.Attribute("AnimationGroup", "inherits", [](XmlCall& call, std::string_view list) {
+            const std::vector<std::string> names = Split(list, ", ");
+            for (size_t i = 1; i < names.size(); ++i) (call.Template(names[i]) ? g_taken : g_denied) += 1;
+        }, wxl::TakesOver()).HasValue());
+        CHECK(g_xml.Attribute("Object", "lateTemplate", [](XmlCall& call, std::string_view name) {
+            if (!call.Template(name)) ++g_denied;
+        }, wxl::When::Done).HasValue());
+        CHECK(g_xml.Attribute("Object", "extraTemplate", [](XmlCall& call, std::string_view name) {
+            (call.Template(name) ? g_taken : g_denied) += 1;
+        }).HasValue());
 
         // Refused: the same word on a base and on a type made from it, a word of the client, a loop, Early elsewhere.
         const auto nothing = [](XmlCall&, std::string_view) {};
@@ -767,6 +890,15 @@ namespace
             "Interface\\FrameXML\\FrameXML.toc", nullptr, nullptr, nullptr);
     }
 
+    std::string g_logPath;
+    /// Whether the core's log holds the text.
+    bool Logged(const char* text)
+    {
+        std::ifstream file(g_logPath, std::ios::binary);
+        const std::string all((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        return all.find(text) != std::string::npos;
+    }
+
     double Seconds(std::chrono::steady_clock::time_point from)
     {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
@@ -800,6 +932,8 @@ int main(int argc, char** argv)
         return stock::Result();
     }
     CheckClient();
+    g_logPath = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\wxl-xml-stock.log";
+    wxl::log::Open(g_logPath.c_str());
     stock::Stub(off::FrameScript_GetErrorHandlerReference, reinterpret_cast<const void*>(&HandlerRef));
     stock::Stub(off::luaL_where, reinterpret_cast<const void*>(&Where));
     wxl::runtime::iface::MainThread();
@@ -852,7 +986,8 @@ int main(int argc, char** argv)
     const double idle = Cost(plain);
 
     owners::Run(owner, "start", [] { DeclareWords(); });
-    CHECK(xml::Words() == 9 && !xml::Idle());
+    const uint32_t declared = xml::Words();
+    CHECK(declared == 16 && !xml::Idle());
 
     // ---- the cost with words that no node says, then with words on every object ------------------------------------
     const double unsaid = Cost(plain);
@@ -864,9 +999,11 @@ int main(int argc, char** argv)
                                                                 El("Texture", { { "parentArray", "Parts" } }),
                                                                 El("Texture", { { "parentArray", "Parts" } }) }) }) });
         const double used = Cost(said);
-        std::printf("cost of 10,000 objects through the loader that stands in, ns per object: no word declared %.0f; nine words "
+        std::printf("cost of 10,000 objects through the loader that stands in, ns per object: no word declared %.0f; %u words "
                     "declared, none said %.0f (+%.0f); mixin, KeyValues and three parentArray said on each frame %.0f (+%.0f)\n",
-                    idle, unsaid, unsaid - idle, used, used - idle);
+                    idle, declared, unsaid, unsaid - idle, used, used - idle);
+        // The `after` of a word names one nobody declared: one line, when the words are first looked up.
+        CHECK(Logged("runs after 'second', which nobody declared"));
         CHECK(Field(g_widgets.back().parent ? *g_widgets.back().parent : g_widgets.back(), "kind") == "mixed");
         g_order.clear();
     }
@@ -922,6 +1059,72 @@ int main(int argc, char** argv)
         wxl::script::PushWidgetTable(g_state, wxl::script::WidgetOf(&list));
         gs::RawSet(g_state, gs::kGlobalsIndex);
         CHECK(Run("T_Is(#Checked.Rows == n1)") == "ok" && g_is);
+    }
+
+    // ---- Base and After of one level; a font string, an animation group and its animations ------------------------
+    {
+        // The frame's word at Base has run when the texture of its layer is made; its word at After has not.
+        g_order.clear();
+        Create(El("Frame", { { "late", "x" }, { "marks", "x" } },
+                  { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "probe", "x" } }) }) }) }));
+        CHECK(g_order == "marks;probe:found;late;");
+
+        // A font string: its template's level, then its own.
+        g_templates["FsT"] = Template{ El("FontString", { { "mixin", "M" } }), nullptr, false };
+        g_order.clear();
+        Widget& titled = Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {},
+                                    { El("FontString", { { "inherits", "FsT" }, { "parentArray", "Texts" } },
+                                         { El("KeyValues", {}, { El("KeyValue", { { "key", "text" }, { "value", "t" } }) }) }) }) }) }));
+        Widget& string = g_widgets.back();
+        CHECK(std::string(string.type) == "FontString" && g_order == "mixin;keys;" && Field(string, "kind") == "mixed" &&
+              Field(string, "text") == "t" && Field(titled, "Texts") == "table");
+
+        // An animation group and its animations: Base is After, the template's level first, each animation before the
+        // OnLoad of its group. A key that is a global, and one whose global is nil, which is refused.
+        g_templates["GT"]  = Template{ El("AnimationGroup", { { "mixin", "M" } }), nullptr, false };
+        g_templates["AT"]  = Template{ El("Alpha", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "step" }, { "value", "1" },
+                                                                                                { "type", "number" } }) }) }),
+                                       nullptr, false };
+        g_order.clear();
+        g_refused = 0;
+        Create(El("Frame", {}, { El("Animations", {}, { El("AnimationGroup", { { "inherits", "GT" }, { "onLoad", "T_Mark('group')" } },
+                                    { El("KeyValues", {}, { El("KeyValue", { { "key", "Other" }, { "keyType", "global" }, { "value", "byGlobal" } }),
+                                                            El("KeyValue", { { "key", "Nope" }, { "keyType", "global" }, { "value", "x" } }) }),
+                                      El("Alpha", { { "inherits", "AT" }, { "mixin", "M" } }),
+                                      El("Translation", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "own" }, { "value", "x" } }) }) }) }) }) }));
+        Widget &move = g_widgets.back(), &fade = g_widgets[g_widgets.size() - 2], &group = g_widgets[g_widgets.size() - 3];
+        CHECK(std::string(group.type) == "AnimationGroup" && std::string(fade.type) == "Alpha" && std::string(move.type) == "Translation");
+        CHECK(g_order == "mixin;keys;keys;mixin;keys;group;");
+        CHECK(Field(group, "kind") == "mixed" && Field(group, "other") == "byGlobal" && g_refused == 1 && Field(fade, "step") == "1" &&
+              Field(fade, "kind") == "mixed" && Field(move, "own") == "x");
+        CHECK(xml::OpenLevels() == 0 && xml::Waiting() == 0 && taint::Now().tainted == nullptr && gs::ArgCount(g_state) == 0);
+    }
+
+    // ---- a template the client is not given: its words, with its taint --------------------------------------------
+    {
+        g_templates["GT2"] = Template{ El("AnimationGroup", { { "inherits", "GT3" }, { "radius", "2" } },
+                                          { El("KeyValues", {}, { El("KeyValue", { { "key", "second" }, { "value", "yes" } }) }) }),
+                                       "AddonA", false };
+        g_templates["GT3"] = Template{ El("AnimationGroup", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "third" }, { "value", "yes" } }),
+                                                                                         El("KeyValue", { { "key", "second" }, { "value", "no" } }) }) }),
+                                       nullptr, false };
+        g_taken = g_denied = 0;
+        Create(El("Frame", {}, { El("Animations", {}, { El("AnimationGroup", { { "inherits", "GT, GT2, Missing" } },
+                                    { El("KeyValues", {}, { El("KeyValue", { { "key", "own" }, { "value", "x" } }) }) }) }) }));
+        Widget& group = g_widgets.back();
+        // GT by the client, GT2 and what it inherits by the word, each level with the taint of its template; a name
+        // that is no template is refused. Both templates are free again.
+        CHECK(g_taken == 1 && g_denied == 1 && Field(group, "kind") == "mixed" && Field(group, "second") == "yes" &&
+              Field(group, "third") == "yes" && Field(group, "own") == "x");
+        CHECK(TaintOf(group, "second") == "AddonA" && TaintOf(group, "third") == "clean" && TaintOf(group, "own") == "clean" &&
+              taint::Now().tainted == nullptr && taint::Now().expected == 0);
+        CHECK(!g_templates["GT2"].busy && !g_templates["GT3"].busy && xml::OpenLevels() == 0);
+        // Not for a frame, which reads every name itself, and not at Done.
+        g_taken = g_denied = 0;
+        Create(El("Frame", { { "extraTemplate", "GT3" } }));
+        CHECK(g_taken == 0 && g_denied == 1);
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "lateTemplate", "GT3" } }) }) }) }));
+        CHECK(g_denied == 2);
     }
 
     // ---- security ------------------------------------------------------------------------------------------------
@@ -999,6 +1202,20 @@ int main(int argc, char** argv)
         Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "Anchoring" } }) }) }) }));
         CHECK(g_doneAs == "AddonA" && g_ranAs == "AddonA" && Field(g_widgets.back(), "anchoredTo") == "widget" &&
               taint::Now().tainted == nullptr);
+
+        // The method of the type, past the field the addon's template put over it: the client's function, run clean.
+        g_ranAs.clear();
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "Hooking" }, { "typed", "TOP" } }) }) }) }));
+        CHECK(g_ranAs == "clean" && Field(g_widgets.back(), "anchoredTo") == "widget" && Field(g_widgets.back(), "hookedTo") == "nil" &&
+              Field(g_widgets.back(), "SetPoint") == "function");
+        // An addon put its own function in the table of the type: that one runs, as the addon's, and the taint in
+        // place is put back.
+        CHECK(Run("Methods.SetPoint = function(self, point, target) self.replacedTo = target T_Note() end", "AddonA") == "ok");
+        g_ranAs.clear();
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "typed", "TOP" } }) }) }) }));
+        CHECK(g_ranAs == "AddonA" && Field(g_widgets.back(), "replacedTo") == "widget" && TaintOf(g_widgets.back(), "replacedTo") == "AddonA");
+        const taint::State put = taint::Now();
+        CHECK(put.tainted == nullptr && put.expected == 0 && put.closure == 0);
     }
 
     // ---- a script error in a method goes to the client's handler; nothing crosses the word ---------------------

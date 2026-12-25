@@ -5,8 +5,9 @@
 //
 // A level is told when the client starts to read it (LevelBegan) and is over at the first of two moments: its
 // template is given back (TemplateReleased), or its widget has read all its levels (ObjectLoaded). The words at
-// After run there; the ones at Whole wait for ObjectLoaded, the ones at Done for the end of the outermost scope
-// (ScopeEnded). A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
+// Base run when the host says that the part every region reads is read (LevelBase), and with the ones at After
+// when it never says so; the ones at After run at the end of the level; the ones at Whole wait for ObjectLoaded,
+// the ones at Done for the end of the outermost scope (ScopeEnded). A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
 
 #pragma once
 
@@ -50,12 +51,19 @@ namespace wxl::runtime::xml
 
         // ---- what a word does on a widget: inside Run, raising no script error ----------------------------------
         int (*Secure)();
-        int (*SetField)(uint64_t widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value);
-        int (*SetFieldGlobal)(uint64_t widget, const WXL_ScriptValue* key, const char* path, const char* scope);
+        int (*SetField)(uint64_t widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value, const char* scope);
         int (*Mixin)(uint64_t widget, const char* path, const char* scope, uint32_t flags);
         int (*Append)(uint64_t widget, const char* field, const WXL_ScriptValue* value, uint32_t flags);
         uint64_t (*FieldWidget)(uint64_t widget, const char* key);
-        int (*CallMethod)(uint64_t widget, const char* method, const WXL_ScriptValue* values, uint32_t count);
+        int (*CallMethod)(uint64_t widget, const char* method, const WXL_ScriptValue* values, uint32_t count, uint32_t flags);
+
+        // ---- one more template for a widget ---------------------------------------------------------------------
+        /// The element of the template `name`, held until TemplateGive, with the security it was stored with as a
+        /// number Run takes; null when there is none or when it is being read.
+        void* (*TemplateTake)(const char* name, uint64_t* taint);
+        void (*TemplateGive)(const char* name);
+        /// The number LevelBegan takes for the class of the object.
+        uintptr_t (*ClassOf)(void* object);
     };
 
     /// Names the host, null for none: Declare then answers WXL_E_UNSUPPORTED. Registers what a disabled extension
@@ -71,6 +79,9 @@ namespace wxl::runtime::xml
     /// The client starts to read the level `node` of `object`. `type` is a number that is the same for every object
     /// of one class and differs between classes.
     void LevelBegan(void* object, uintptr_t type, void* node);
+    /// What every region reads of the level `node` of `object` is read: the words at Base run. A host that never
+    /// says it for a kind of object has them run with the words at After.
+    void LevelBase(void* object, void* node);
     /// The template `node` is given back: its level, when one is being read, is over.
     void TemplateReleased(void* node);
     /// Every level of `object` is read, and its OnLoad has not run: the levels still open are over, then the words

@@ -41,6 +41,7 @@ namespace wxl::runtime::xml
             std::unordered_multimap<uint32_t, const Word*>  blocks;
             std::vector<const Word*>                        pathed;
             bool                                            any = false;
+            bool                                            base = false; ///< one of them is at Base
         };
 
         struct Level
@@ -50,6 +51,8 @@ namespace wxl::runtime::xml
             const TypeWords* words  = nullptr;
             uint64_t     taint  = 0;
             bool         ofTemplate = false;
+            bool         based = false; ///< its words at Base have run
+            bool         extra = false; ///< a template a word asked for
         };
 
         /// One thing a level said for a word.
@@ -79,6 +82,7 @@ namespace wxl::runtime::xml
             WXL_XmlCall head{};
             const Word* word  = nullptr;
             Call*       outer = nullptr;
+            void*       object = nullptr; ///< at Base and After: the object of the level
             int         answer = WXL_XML_HANDLED;
         };
 
@@ -196,6 +200,7 @@ namespace wxl::runtime::xml
             words.attributes.clear();
             words.blocks.clear();
             words.pathed.clear();
+            words.base = false;
             std::vector<const Word*> taken;
             for (const Word& word : g_words)
             {
@@ -211,6 +216,7 @@ namespace wxl::runtime::xml
                     continue;
                 }
                 taken.push_back(&word);
+                words.base = words.base || word.when == WXL_XML_BASE;
                 if (!word.steps.empty()) words.pathed.push_back(&word);
                 else if (word.kind == WXL_XML_ATTRIBUTE) words.attributes.emplace(word.hash, &word);
                 else words.blocks.emplace(word.hash, &word);
@@ -292,7 +298,7 @@ namespace wxl::runtime::xml
 
         /// Runs a word once; what it answered.
         int Run(const Word* word, uint64_t widget, void* level, void* node, const char* value, uint64_t taint, bool leaks,
-                uint32_t flags)
+                uint32_t flags, void* object = nullptr)
         {
             if (!g_host || word->dead || !owners::Running(word->owner)) return WXL_XML_HANDLED;
             Call call;
@@ -304,6 +310,7 @@ namespace wxl::runtime::xml
             call.head.value      = value;
             call.head.user       = word->user;
             call.word            = word;
+            call.object          = object;
             g_host->Run(taint, leaks, &Enter, &call);
             return call.answer;
         }
@@ -329,11 +336,26 @@ namespace wxl::runtime::xml
 
         void RunDone();
 
-        /// The level is over: its words at After run, the others are kept for their moment.
+        /// What every region reads of the level is read: its words at Base run.
+        void Base(const Level& level)
+        {
+            std::vector<Said> said;
+            Read(level, said);
+            std::erase_if(said, [](const Said& one) { return one.word->when != WXL_XML_BASE; });
+            if (said.empty()) return;
+            const uint64_t widget = g_host->WidgetOf(level.object);
+            if (!widget) return;
+            for (const Said& one : said)
+                Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0, level.object);
+        }
+
+        /// The level is over: its words at After run, with the ones at Base that did not, and the others are kept for
+        /// their moment.
         void Close(const Level& level)
         {
             std::vector<Said> said;
             Read(level, said);
+            if (level.based) std::erase_if(said, [](const Said& one) { return one.word->when == WXL_XML_BASE; });
             if (said.empty()) return;
             const uint64_t widget = g_host->WidgetOf(level.object);
             if (!widget) return;
@@ -341,13 +363,16 @@ namespace wxl::runtime::xml
             std::vector<const Word*> whole;
             for (const Said& one : said)
             {
-                if (one.word->when == WXL_XML_AFTER) continue;
+                if (one.word->when <= WXL_XML_AFTER) continue;
                 if (one.word->when == WXL_XML_WHOLE)
                 {
-                    // What an earlier level said of this word is replaced, once, by all this level says.
+                    // What an earlier level said of this word is replaced, once, by all this level says. A template
+                    // a word asked for comes after the levels it stands before: it replaces nothing.
                     std::vector<Kept>& kept = g_whole[level.object];
                     if (std::find(whole.begin(), whole.end(), one.word) == whole.end())
                     {
+                        const bool held = std::any_of(kept.begin(), kept.end(), [&](const Kept& old) { return old.word == one.word; });
+                        if (level.extra && held) continue;
                         whole.push_back(one.word);
                         std::erase_if(kept, [&](const Kept& old) { return old.word == one.word; });
                     }
@@ -358,8 +383,8 @@ namespace wxl::runtime::xml
             }
             // A word may run scripts, which may make elements: nothing of the lists is held over a call.
             for (const Said& one : said)
-                if (one.word->when == WXL_XML_AFTER)
-                    Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0);
+                if (one.word->when <= WXL_XML_AFTER)
+                    Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0, level.object);
             for (Kept& kept : early)
                 if (Run(kept, 0) == WXL_XML_NOT_YET) g_done.push_back(std::move(kept));
         }
@@ -510,21 +535,17 @@ namespace wxl::runtime::xml
         /// A key or a value a word may give: not a table, not an object.
         bool Plain(const WXL_ScriptValue* value)
         {
-            return value && (value->type == 0 || value->type == 1 || value->type == 3 || value->type == 4 ||
-                             value->type == WXL_SCRIPT_WIDGET);
+            if (!value) return false;
+            if (value->type == WXL_XML_GLOBAL) return value->bytes && value->size && value->size <= 1024;
+            return value->type == 0 || value->type == 1 || value->type == 3 || value->type == 4 || value->type == WXL_SCRIPT_WIDGET;
         }
 
         int __cdecl ApiSecure(WXL_XmlCall* call) { return Running(call) && g_host->Secure() ? 1 : 0; }
-        int __cdecl ApiSetField(WXL_XmlCall* call, WXL_Widget widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value)
+        int __cdecl ApiSetField(WXL_XmlCall* call, WXL_Widget widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value,
+                                const char* scope)
         {
             if (!Running(call) || !widget || !Plain(key) || key->type == 0 || !Plain(value)) return 0;
-            return g_host->SetField(widget, key, value) ? 1 : 0;
-        }
-        int __cdecl ApiSetFieldGlobal(WXL_XmlCall* call, WXL_Widget widget, const WXL_ScriptValue* key, const char* path,
-                                      const char* scope)
-        {
-            if (!Running(call) || !widget || !Plain(key) || key->type == 0 || !path || !*path) return 0;
-            return g_host->SetFieldGlobal(widget, key, path, scope && *scope ? scope : nullptr) ? 1 : 0;
+            return g_host->SetField(widget, key, value, scope && *scope ? scope : nullptr) ? 1 : 0;
         }
         int __cdecl ApiMixin(WXL_XmlCall* call, WXL_Widget widget, const char* path, const char* scope, uint32_t flags)
         {
@@ -541,19 +562,71 @@ namespace wxl::runtime::xml
             return Running(call) && widget && key ? g_host->FieldWidget(widget, key) : 0;
         }
         int __cdecl ApiCallMethod(WXL_XmlCall* call, WXL_Widget widget, const char* method, const WXL_ScriptValue* values,
-                                  uint32_t count)
+                                  uint32_t count, uint32_t flags)
         {
             if (!Running(call) || !widget || !method || !*method || (count && !values) || count > 64) return 0;
             for (uint32_t i = 0; i < count; ++i)
                 if (!Plain(&values[i])) return 0;
-            return g_host->CallMethod(widget, method, values, count) ? 1 : 0;
+            return g_host->CallMethod(widget, method, values, count, flags) ? 1 : 0;
+        }
+
+        /// The words of the template `name` for the object, the templates it inherits first. False when it cannot be
+        /// taken.
+        bool ExtraLevel(void* object, uint64_t widget, const char* name, int depth)
+        {
+            uint64_t    taint = 0;
+            void* const node  = g_host->TemplateTake(name, &taint);
+            if (!node) return false;
+            if (depth < 16)
+                if (const char* inherits = g_host->NodeAttribute(node, "inherits"))
+                {
+                    // The text is the node's: the names are copied before a word runs.
+                    std::vector<std::string> names;
+                    std::string              one;
+                    for (const char* at = inherits;; ++at)
+                    {
+                        if (*at && *at != ' ' && *at != ',')
+                        {
+                            one += *at;
+                            continue;
+                        }
+                        if (!one.empty()) names.push_back(std::move(one));
+                        one.clear();
+                        if (!*at) break;
+                    }
+                    for (const std::string& base : names)
+                        if (g_host && g_host->WidgetAlive(widget)) ExtraLevel(object, widget, base.c_str(), depth + 1);
+                }
+            // A word of an inherited template may have ended the widget.
+            if (g_host && g_alive && g_host->WidgetAlive(widget))
+            {
+                Level level;
+                level.object     = object;
+                level.node       = node;
+                level.words      = WordsOf(object, g_host->ClassOf(object));
+                level.taint      = taint;
+                level.ofTemplate = true;
+                level.extra      = true;
+                if (level.words->any) Close(level);
+            }
+            if (g_host) g_host->TemplateGive(name);
+            return true;
+        }
+
+        int __cdecl ApiTemplate(WXL_XmlCall* call, const char* name)
+        {
+            if (!Running(call) || !name || !*name || std::strlen(name) > WXL_XML_MAX_NAME) return 0;
+            void* const object = g_running->object;
+            if (!object || g_running->word->when > WXL_XML_AFTER || !g_host->WidgetAlive(call->widget)) return 0;
+            if (g_host->ObjectIs(object, "Frame")) return 0;
+            return ExtraLevel(object, call->widget, name, 0) ? 1 : 0;
         }
 
         const WXL_XmlApi g_api = {
             sizeof(WXL_XmlApi), WXL_XML_API_VERSION, &ApiDeclare,        &ApiNodeName,   &ApiNodeText,
             &ApiNodeAttribute,  &ApiNodeAttributeAt, &ApiNodeParent,     &ApiNodeFirstChild, &ApiNodeNext,
-            &ApiSecure,         &ApiSetField,        &ApiSetFieldGlobal, &ApiMixin,      &ApiAppend,
-            &ApiFieldWidget,    &ApiCallMethod,
+            &ApiSecure,         &ApiSetField,        &ApiMixin,          &ApiAppend,     &ApiFieldWidget,
+            &ApiCallMethod,     &ApiTemplate,
         };
 
         /// A disabled extension's words are gone: they run no more, and their names are free again.
@@ -599,6 +672,20 @@ namespace wxl::runtime::xml
         level.words  = words;
         level.taint  = g_host->LevelTaint(node, &level.ofTemplate);
         g_open.push_back(level);
+    }
+
+    void LevelBase(void* object, void* node)
+    {
+        for (size_t i = g_open.size(); i-- > 0;)
+        {
+            if (g_open[i].object != object || g_open[i].node != node) continue;
+            if (g_open[i].based) return;
+            g_open[i].based = true;
+            // A word may make elements: the list is not held over its call.
+            const Level level = g_open[i];
+            if (level.words->base) Base(level);
+            return;
+        }
     }
 
     void TemplateReleased(void* node)

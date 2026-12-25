@@ -25,6 +25,10 @@
 // A template a script names is read as the object's only level (Script_CreateTexture: LoadXML, PostLoadXML, then the
 // release), so it ends at PostLoadXML and keeps the security of the template.
 //
+// The base of a level: the return of CScriptRegion::LoadXML, which reads the name, the size, the anchors, parentKey
+// and the animations of the level. The three callers go on with the part of their class after it: a frame with
+// hidden, its strata, its layers and scripts. A title region is read by another function and has no base here.
+//
 // Security. CSimpleFrame::LoadXML sets lua_tainted to the template's taint around its level (0x00493377) and puts
 // the one it found back before the release (0x004933B0); textures, font strings and animations read a template with
 // the taint in place. A word runs with the taint the template was stored with in every case, kept from the acquire;
@@ -280,11 +284,14 @@ namespace
         int   m_top;
     };
 
+    void Resolve(void* state, const char* path, const char* scope);
+
     /// Pushes one value in every case.
-    void Push(void* state, const WXL_ScriptValue& value)
+    void Push(void* state, const WXL_ScriptValue& value, const char* scope = nullptr)
     {
         switch (value.type)
         {
+            case WXL_XML_GLOBAL: Resolve(state, std::string(value.bytes, value.size).c_str(), scope); break;
             case 1: gs::PushBoolean(state, value.boolean != 0); break;
             case 3: gs::PushNumber(state, value.number); break;
             case 4: gs::PushLString(state, value.bytes ? value.bytes : "", value.bytes ? value.size : 0); break;
@@ -297,6 +304,28 @@ namespace
 
     void Remove(void* state, int index) { Native<IndexFn>(off::lua_remove)(state, index); }
 
+    /// Pushes the first of the scope's names, separated by ',', that is a global table; false, and nothing, when none.
+    bool PushScope(void* state, const char* scope)
+    {
+        for (const char* at = scope; at && *at;)
+        {
+            const char* end = std::strchr(at, ',');
+            if (!end) end = at + std::strlen(at);
+            const char *from = at, *to = end;
+            while (from < to && *from == ' ') ++from;
+            while (to > from && to[-1] == ' ') --to;
+            if (to > from)
+            {
+                gs::PushLString(state, from, static_cast<size_t>(to - from));
+                gs::RawGet(state, gs::kGlobalsIndex);
+                if (gs::Type(state, -1) == gs::kTypeTable) return true;
+                gs::SetTop(state, -2);
+            }
+            at = *end ? end + 1 : end;
+        }
+        return false;
+    }
+
     /// Pushes what the path leads to, nil when a step is no table: one value.
     void Resolve(void* state, const char* path, const char* scope)
     {
@@ -304,10 +333,8 @@ namespace
         const char* dot  = std::strchr(path, '.');
         const size_t head = dot ? static_cast<size_t>(dot - path) : std::strlen(path);
         bool         found = false;
-        if (scope)
+        if (scope && PushScope(state, scope))
         {
-            gs::PushString(state, scope);
-            gs::RawGet(state, gs::kGlobalsIndex);
             for (int hop = 0; hop < 8 && gs::Type(state, -1) == gs::kTypeTable; ++hop)
             {
                 const int table = Top(state);
@@ -350,21 +377,7 @@ namespace
         }
     }
 
-    int SetField(uint64_t widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value)
-    {
-        void* const state = Ready();
-        if (!state) return 0;
-        const collector::NoStep quiet(state);
-        const Kept              kept(state);
-        if (!wxl::script::PushWidgetTable(state, widget)) return 0;
-        Push(state, *key);
-        if (gs::Type(state, -1) == gs::kTypeNil) return 0;
-        Push(state, *value);
-        gs::RawSet(state, -3);
-        return 1;
-    }
-
-    int SetFieldGlobal(uint64_t widget, const WXL_ScriptValue* key, const char* path, const char* scope)
+    int SetField(uint64_t widget, const WXL_ScriptValue* key, const WXL_ScriptValue* value, const char* scope)
     {
         void* const state = Ready();
         if (!state) return 0;
@@ -372,9 +385,11 @@ namespace
         const Kept              kept(state);
         if (!wxl::script::PushWidgetTable(state, widget)) return 0;
         const int self = Top(state);
-        Push(state, *key);
-        if (gs::Type(state, -1) == gs::kTypeNil) return 0;
-        Resolve(state, path, scope);
+        Push(state, *key, scope);
+        // A key no table takes: nil, and the number that is no number.
+        if (gs::Type(state, -1) == gs::kTypeNil || (gs::Type(state, -1) == 3 && gs::ToNumber(state, -1) != gs::ToNumber(state, -1)))
+            return 0;
+        Push(state, *value, scope);
         gs::RawSet(state, self);
         return 1;
     }
@@ -462,7 +477,7 @@ namespace
         return wxl::script::WidgetAtIndex(state, Top(state));
     }
 
-    int CallMethod(uint64_t widget, const char* method, const WXL_ScriptValue* values, uint32_t count)
+    int CallMethod(uint64_t widget, const char* method, const WXL_ScriptValue* values, uint32_t count, uint32_t flags)
     {
         void* const state = gs::Context();
         if (!state || !Native<CheckStackFn>(off::lua_checkstack)(state, static_cast<int>(count) + 16)) return 0;
@@ -475,9 +490,14 @@ namespace
         if (found)
         {
             // The widget's own field first: what a script put there hides the method of the type.
-            gs::PushString(state, method);
-            gs::RawGet(state, self);
-            found = gs::Type(state, -1) == gs::kTypeFunction;
+            found = false;
+            if (!(flags & WXL_XML_CALL_OF_TYPE))
+            {
+                gs::PushString(state, method);
+                gs::RawGet(state, self);
+                found = gs::Type(state, -1) == gs::kTypeFunction;
+            }
+            else gs::PushNil(state);
             if (!found)
             {
                 gs::SetTop(state, -2);
@@ -509,13 +529,18 @@ namespace
         return status == 0 ? 1 : 0;
     }
 
+    void* TemplateTake(const char* name, uint64_t* taint);
+    void  TemplateGive(const char* name);
+    uintptr_t ClassNumber(void* object) { return Read<uintptr_t>(reinterpret_cast<uintptr_t>(object)); }
+
     uint64_t WidgetOf(void* object) { return wxl::script::WidgetOf(object); }
     int      WidgetAlive(uint64_t widget) { return wxl::script::ObjectOfWidget(widget) ? 1 : 0; }
 
     const xml::Host g_host = {
         &NodeName, &NodeText, &NodeAttribute, &NodeAttributeAt, &NodeParent, &NodeFirstChild, &NodeNext,
         &TypeIs,   &ObjectIs, &ClientReads,   &WidgetOf,        &WidgetAlive, &LevelTaint,    &Run,
-        &Secure,   &SetField, &SetFieldGlobal, &Mixin,          &Append,     &FieldWidget,    &CallMethod,
+        &Secure,   &SetField, &Mixin,         &Append,          &FieldWidget, &CallMethod,    &TemplateTake,
+        &TemplateGive, &ClassNumber,
     };
 
     // ---- the loader -----------------------------------------------------------------------------------------------
@@ -537,6 +562,7 @@ namespace
             xml::LevelBegan(object, ClassOf(object), node);
         }
         g_origRegionLoad(region, node, status);
+        if (!xml::Idle()) xml::LevelBase(static_cast<uint8_t*>(region) + kRegionToObject, node);
     }
     void __fastcall GroupLoadDetour(void* object, void*, void* node, void* status)
     {
@@ -560,6 +586,18 @@ namespace
         }
         return node;
     }
+
+    /// A template for a word: taken from the client as a level takes it, past the detours, so no level is tied to it.
+    void* TemplateTake(const char* name, uint64_t* taint)
+    {
+        const char* tainted = nullptr;
+        char        locked  = 0;
+        void* const node    = g_origAcquire(name, &tainted, &locked);
+        if (!node || locked) return nullptr;
+        *taint = reinterpret_cast<uintptr_t>(tainted);
+        return node;
+    }
+    void TemplateGive(const char* name) { g_origRelease(name); }
 
     void __cdecl ReleaseDetour(const char* name)
     {
