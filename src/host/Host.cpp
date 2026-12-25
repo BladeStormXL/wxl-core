@@ -66,6 +66,7 @@ namespace
         wxl::host::WithdrawNet();
         wxl::host::WithdrawInterface();
         wxl::host::WithdrawLuaValues();
+        wxl::host::WithdrawXml();
         wxl::host::WithdrawScript();
         wxl::host::ArchivesClosed();
         client::Release();
@@ -130,6 +131,8 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishInterface(), "wxl.interface", "the \"interface\" or the \"lua\" table");
     Missing(wxl::host::PublishLuaValues(), "wxl.lua-values", "the \"lua\" table");
     Missing(wxl::host::PublishScript(), "wxl.script", "the \"lua\" or the \"interface\" table");
+    Missing(wxl::host::PublishXml(), "wxl.xml",
+            "the \"xml\" table with the moments of a level, or a whole \"lua\", the \"interface\" or the \"widgets\" table");
     Missing(wxl::host::PublishSettingsFunctions(), "WXL_Settings_* and /wxl", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishNet(), "wxl.net", "the \"net\" table");
     Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");

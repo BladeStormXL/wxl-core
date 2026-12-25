@@ -37,6 +37,9 @@
 //            a load handler: the extension is disabled, the rest goes on
 //   settings the script functions of the settings sets and /wxl: arguments, limits, a set replaced, a script error
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
+//   xml      wxl.xml: the words of extensions through a loader in the order of the client: security, moments, templates,
+//            the end of a load, faults, a reload, the cost with and without words
+//   xml-short, xml-moments  a client whose "xml" table ends before `moments`, one that tells no Base: no service
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -60,6 +63,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+/// An element of an interface file.
+struct ext_xml_node
+{
+    std::string                                      name, text;
+    std::vector<std::pair<std::string, std::string>> attributes;
+    ext_xml_node *                                   parent = nullptr, *first = nullptr, *next = nullptr;
+};
 
 namespace
 {
@@ -264,9 +275,12 @@ namespace
         return found->second.type;
     }
 
+    int g_xmlUnder = 0; ///< inside run_with of "xml", and not in a function the client called since
+    int g_xmlAside = 0; ///< as_own, execute or signal_event used there: the taint would be put aside
     int  IsSecure(void*) { return g_taint == nullptr; }
     void AsOwn(void (*fn)(void*), void* user)
     {
+        if (g_xmlUnder) ++g_xmlAside;
         const char* found = g_taint;
         g_taint           = nullptr;
         ++g_untold;
@@ -282,6 +296,7 @@ namespace
     {
         std::function<bool(const std::vector<Value>&)> body;
         const char*                                    taint = nullptr;
+        bool                                           step  = false; ///< one of the core's own, for the words of the interface files
     };
     struct KeptFn
     {
@@ -293,6 +308,13 @@ namespace
     uint64_t                   g_lastKeptFn = 0;
     std::vector<std::string>   g_handled;   ///< the script errors that went to the error handler
     int                        g_dropsOfUnknown = 0;
+    /// The functions kept for an extension: without the five the core keeps for itself at each load.
+    size_t Kept()
+    {
+        size_t count = 0;
+        for (const auto& [kept, held] : g_keptFns) count += held.fn->step ? 0 : 1;
+        return count;
+    }
 
     Value FunctionValue(std::function<bool(const std::vector<Value>&)> body, const char* taint = nullptr)
     {
@@ -427,16 +449,23 @@ namespace
         if (object) g.stack.push_back(object->object);
         return object ? 1 : 0;
     }
-    int         WidgetAlive(uint64_t widget) { return WidgetOf(widget) != nullptr; }
+    int WidgetAlive(uint64_t widget) { return WidgetOf(widget) != nullptr; }
+    /// One text for each type, good for the whole session, as the client's.
     const char* WidgetType(uint64_t widget)
     {
+        static std::set<std::string> types;
         const WidgetObject* object = WidgetOf(widget);
-        return object ? object->type.c_str() : nullptr;
+        return object ? types.insert(object->type).first->c_str() : nullptr;
     }
     int WidgetIsType(uint64_t widget, const char* type)
     {
         const WidgetObject* object = WidgetOf(widget);
-        return object && (_stricmp(object->type.c_str(), type) == 0 || _stricmp("Frame", type) == 0);
+        if (!object) return 0;
+        const auto is     = [&](const char* name) { return !_stricmp(object->type.c_str(), name); };
+        const bool moves  = is("Alpha") || is("Translation"), group = is("AnimationGroup");
+        const bool region = !moves && !group, frame = region && !is("Texture") && !is("FontString");
+        const auto asked  = [&](const char* name) { return !_stricmp(type, name); };
+        return is(type) || asked("Object") || (region && asked("Region")) || (frame && asked("Frame")) || (moves && asked("Animation"));
     }
     const char* WidgetName(uint64_t widget)
     {
@@ -618,6 +647,279 @@ namespace
     };
     bool LeavesTaint() { return g_lua.struct_size >= sizeof(ext_lua_api); }
 
+    // ---- the interface files: the "xml" table, and a loader that tells the levels in the client's order ----
+
+    using XmlPairs = std::vector<std::pair<std::string, std::string>>;
+
+    ext_xml_node* El(const char* name, XmlPairs attributes = {}, const std::vector<ext_xml_node*>& children = {}, const char* text = "")
+    {
+        static std::deque<ext_xml_node> nodes;
+        ext_xml_node&                   node = nodes.emplace_back();
+        node.name = name, node.text = text, node.attributes = std::move(attributes);
+        ext_xml_node* last = nullptr;
+        for (ext_xml_node* child : children)
+        {
+            child->parent = &node;
+            (last ? last->next : node.first) = child;
+            last = child;
+        }
+        return &node;
+    }
+
+    struct XmlTemplate
+    {
+        ext_xml_node* node  = nullptr;
+        const char*   taint = nullptr; ///< the addon that defined it
+        bool          busy  = false;   ///< being loaded
+    };
+    std::map<std::string, XmlTemplate> g_xmlTemplates;
+    std::vector<const XmlTemplate*>    g_xmlHeld; ///< those being loaded, the innermost last
+
+    /// One call of the function of set_element.
+    struct XmlTold
+    {
+        uint32_t    moment;
+        uint64_t    widget;
+        const char* level;   ///< the taint of the level
+        const char* inPlace; ///< the one in place where the function was called
+    };
+    std::vector<XmlTold> g_xmlTold;
+    void (*g_onElement)(uint32_t, uint64_t, const ext_xml_node*) = nullptr;
+    void (*g_onDone)(uint64_t, int)                              = nullptr;
+    int                g_xmlInside  = 0; ///< functions of set_element and set_done that run
+
+    int                g_xmlCalls   = 0; ///< how many times one of the two was called
+    int                g_xmlRefused = 0; ///< numbers run_with was given and never told
+    int                g_xmlDones[2] = {};
+    bool               g_xmlSilent  = false; ///< level_taint answers 0
+    bool               g_xmlLies    = false; ///< level_taint answers a number run_with refuses
+    std::vector<std::string> g_xmlTaints; ///< the number of one is its place plus two
+
+    const char*   XmlName(const ext_xml_node* node) { return g_xmlInside && node ? node->name.c_str() : nullptr; }
+    const char*   XmlText(const ext_xml_node* node) { return g_xmlInside && node && !node->text.empty() ? node->text.c_str() : nullptr; }
+    const char*   XmlSaid(const ext_xml_node* node, const char* key)
+    {
+        for (const auto& [name, value] : node->attributes)
+            if (!_stricmp(name.c_str(), key)) return value.c_str();
+        return nullptr;
+    }
+    const char*   XmlAttribute(const ext_xml_node* node, const char* key) { return g_xmlInside && node ? XmlSaid(node, key) : nullptr; }
+    int           XmlAttributeAt(const ext_xml_node* node, uint32_t index, const char** key, const char** value)
+    {
+        if (!g_xmlInside || !node || index >= node->attributes.size()) return 0;
+        if (key) *key = node->attributes[index].first.c_str();
+        if (value) *value = node->attributes[index].second.c_str();
+        return 1;
+    }
+    ext_xml_node* XmlParent(const ext_xml_node* node) { return g_xmlInside && node ? node->parent : nullptr; }
+    ext_xml_node* XmlFirst(const ext_xml_node* node) { return g_xmlInside && node ? node->first : nullptr; }
+    ext_xml_node* XmlNext(const ext_xml_node* node) { return g_xmlInside && node ? node->next : nullptr; }
+
+    /// Runs a function given to the table as the code of the client: the taint aside, unable to rise. What it leaves
+    /// on the stack would be removed: the core leaves nothing.
+    template <class Fn>
+    void AsClient(Fn fn)
+    {
+        const char* const taint  = g_taint;
+        const int         untold = g_untold, under = g_xmlUnder;
+        const size_t      size   = g.stack.size();
+        g_taint    = nullptr;
+        g_untold   = 1;
+        g_xmlUnder = 0;
+        ++g_xmlInside;
+        ++g_xmlCalls;
+        fn();
+        --g_xmlInside;
+        CHECK(g.stack.size() == size);
+        g_xmlUnder = under;
+        g_untold   = untold;
+        g_taint    = taint;
+    }
+
+    /// A template an addon defined, or an element inside one, has the taint of that template; else the one in place.
+    const char* XmlLevelOf(const ext_xml_node* node)
+    {
+        for (const ext_xml_node* at = node; at; at = at->parent)
+            for (size_t i = g_xmlHeld.size(); i-- > 0;)
+                if (g_xmlHeld[i]->node == at) return g_xmlHeld[i]->taint ? g_xmlHeld[i]->taint : g_taint;
+        return g_taint;
+    }
+    void XmlTell(uint32_t moment, uint64_t widget, const ext_xml_node* node)
+    {
+        if (!g_onElement || !WidgetOf(widget)) return;
+        g_xmlTold.push_back(XmlTold{ moment, widget, node ? XmlLevelOf(node) : nullptr, g_taint });
+        AsClient([&] { g_onElement(moment, widget, node); });
+        g_xmlTold.pop_back();
+    }
+    uint64_t XmlLevelTaint(uint64_t widget)
+    {
+        if (g_xmlTold.empty() || g_xmlTold.back().widget != widget || g_xmlTold.back().moment == 3 || g_xmlSilent) return 0;
+        if (g_xmlLies) return 4242;
+        const char* const taint = g_xmlTold.back().level;
+        if (!taint) return 1;
+        for (size_t i = 0; i < g_xmlTaints.size(); ++i)
+            if (g_xmlTaints[i] == taint) return i + 2;
+        g_xmlTaints.push_back(taint);
+        return g_xmlTaints.size() + 1;
+    }
+    int XmlRunWith(uint64_t taint, void (*fn)(void*), void* data)
+    {
+        if (!g_xmlInside || !fn || !taint || taint > g_xmlTaints.size() + 1)
+        {
+            ++g_xmlRefused;
+            return 0;
+        }
+        static std::set<std::string> names; // what a value keeps is good for the whole run
+        const char* const found  = g_taint;
+        const int         untold = g_untold;
+        const size_t      size   = g.stack.size();
+        g_untold = 0;
+        if (taint > 1) g_taint = names.insert(g_xmlTaints[static_cast<size_t>(taint - 2)]).first->c_str();
+        ++g_xmlUnder;
+        fn(data);
+        --g_xmlUnder;
+        CHECK(g.stack.size() == size);
+        g_untold = untold;
+        g_taint  = found;
+        return 1;
+    }
+    void XmlSetElement(void (*fn)(uint32_t, uint64_t, const ext_xml_node*)) { g_onElement = fn; }
+    void XmlSetDone(void (*fn)(uint64_t, int)) { g_onDone = fn; }
+
+    void XmlLevel(uint64_t widget, const ext_xml_node* node);
+    /// One name of an `inherits`: the client locks the template while it loads it, and puts its taint in place for a
+    /// frame alone.
+    template <class Fn>
+    bool XmlInherit(uint64_t widget, const std::string& name, Fn load)
+    {
+        const auto found = g_xmlTemplates.find(name);
+        if (found == g_xmlTemplates.end() || found->second.busy) return false;
+        const char* const taint = g_taint;
+        found->second.busy      = true;
+        g_xmlHeld.push_back(&found->second);
+        if (WidgetIsType(widget, "Frame")) g_taint = found->second.taint;
+        load(found->second.node);
+        g_taint = taint;
+        g_xmlHeld.pop_back();
+        found->second.busy = false;
+        return true;
+    }
+    int XmlLoadTemplate(uint64_t widget, const char* name)
+    {
+        if (g_xmlTold.empty() || g_xmlTold.back().widget != widget || g_xmlTold.back().moment > 2 || !WidgetOf(widget) ||
+            WidgetIsType(widget, "Frame"))
+            return 0;
+        const char* const taint  = g_taint;
+        const int         untold = g_untold;
+        g_taint  = taint ? taint : g_xmlTold.back().inPlace;
+        g_untold = 0;
+        const auto found = g_xmlTemplates.find(name);
+        if (found != g_xmlTemplates.end() && found->second.taint) g_taint = found->second.taint;
+        const bool loaded = XmlInherit(widget, name, [&](const ext_xml_node* node) { XmlLevel(widget, node); });
+        g_untold = untold;
+        g_taint  = taint;
+        return loaded;
+    }
+
+    ext_xml_api g_xmlApi = { sizeof(ext_xml_api), 1, nullptr, &XmlSetElement, nullptr, &XmlName, &XmlText, &XmlAttribute,
+                             &XmlAttributeAt, &XmlParent, &XmlFirst, &XmlNext, {}, &XmlLoadTemplate, &XmlLevelTaint, &XmlRunWith,
+                             &XmlSetDone, 0x1E };
+
+    // ---- the script functions the core makes for the words: what the text it runs says, done here ----
+
+    Value                          g_typeMethods = fakelua::Nil(); ///< the table every type's `__index` is
+    std::map<const void*, Value>   g_indexOf;                      ///< the `__index` of another table's metatable
+
+    Value RawRead(const Value& table, const Value& key)
+    {
+        const Value* found = fakelua::Get(table, key);
+        if (!found) return fakelua::Nil();
+        Tell(*found);
+        return *found;
+    }
+    void RawWrite(const Value& table, const Value& key, Value value)
+    {
+        if (!value.taint) value.taint = g_taint;
+        fakelua::Set(table, key, value);
+    }
+    Value IndexOf(const Value& table)
+    {
+        const auto found = g_indexOf.find(table.table.get());
+        if (found != g_indexOf.end()) return found->second;
+        for (const WidgetObject& object : g_widgetObjects)
+            if (object.object.table == table.table) return g_typeMethods;
+        return fakelua::Nil();
+    }
+    using Args = std::vector<Value>;
+    void Answer(const Args& a, Value value) { RawWrite(a[0], fakelua::Number(1), std::move(value)); }
+    Value StepsTable()
+    {
+        const std::function<bool(const Args&)> steps[] = {
+            [](const Args& a) { return Answer(a, RawRead(a[1], a[2])), true; },
+            [](const Args& a) {
+                Value table = a[1];
+                for (int hop = 0; hop < 8 && table.type == 5; ++hop)
+                {
+                    const Value found = RawRead(table, a[2]);
+                    if (found.type) return Answer(a, found), true;
+                    table = IndexOf(table);
+                }
+                return true;
+            },
+            [](const Args& a) {
+                int count = 0;
+                const auto pairs = a[2].table->pairs;
+                for (const auto& [key, value] : pairs)
+                {
+                    if (!value.type) continue;
+                    Tell(value);
+                    if (a[3].boolean && RawRead(a[1], key).type) continue;
+                    RawWrite(a[1], key, value);
+                    ++count;
+                }
+                return Answer(a, fakelua::Number(count)), true;
+            },
+            [](const Args& a) {
+                Value array = RawRead(a[1], a[2]);
+                if (array.type != 5)
+                {
+                    array = fakelua::NewTable();
+                    RawWrite(a[1], a[2], array);
+                }
+                if (!a[3].type) return true;
+                int count = 0;
+                for (; fakelua::Get(array, fakelua::Number(count + 1)); ++count)
+                    if (a[4].boolean && fakelua::Same(RawRead(array, fakelua::Number(count + 1)), a[3]))
+                        return Answer(a, fakelua::Number(0)), true;
+                RawWrite(array, fakelua::Number(count + 1), a[3]);
+                return Answer(a, fakelua::Number(1)), true;
+            },
+            [](const Args& a) {
+                Value method = a[3].boolean ? fakelua::Nil() : RawRead(a[1], a[2]);
+                if (method.type != 6) method = IndexOf(a[1]).type == 5 ? RawRead(IndexOf(a[1]), a[2]) : fakelua::Nil();
+                Answer(a, fakelua::Boolean(false));
+                if (method.type != 6) return true;
+                const auto*       fn    = static_cast<const ScriptFn*>(method.function);
+                const char* const taint = g_taint;
+                if (fn->taint) g_taint = fn->taint;
+                Args passed{ a[1] };
+                passed.insert(passed.end(), a.begin() + 4, a.end());
+                const bool returned = fn->body(passed);
+                g_taint = taint;
+                if (returned) Answer(a, fakelua::Number(1));
+                return returned;
+            },
+        };
+        const Value table = fakelua::NewTable();
+        for (int i = 0; i < 5; ++i)
+        {
+            const Value step = FunctionValue(steps[i]);
+            static_cast<ScriptFn*>(step.function)->step = true;
+            fakelua::Set(table, fakelua::Number(i + 1), step);
+        }
+        return table;
+    }
+
     // ---- the interface ----
 
     void (*g_eventNames)(uint32_t, const char* const**, uint32_t*)    = nullptr;
@@ -650,6 +952,7 @@ namespace
     }
     void SignalEvent(void*, uint32_t index, int count)
     {
+        if (g_xmlUnder) ++g_xmlAside;
         std::string line = (index < g_events.size() ? g_events[index] : "?") + "(";
         for (int i = count - 1; i >= 1; --i) line += fakelua::Print(g.stack[g.stack.size() - static_cast<size_t>(i)]) + (i > 1 ? "," : "");
         g_signals.push_back(line + ")");
@@ -657,7 +960,14 @@ namespace
         CHECK(count >= 1 && fakelua::Print(g.stack[g.stack.size() - static_cast<size_t>(count)]) == "'" + g_events[index] + "'");
     }
     void SetLoad(void (*fn)(uint32_t, int, const char*, const char*)) { g_load = fn; }
-    void Execute(const char* source, const char* name) { g_executed.push_back(std::string(name) + "|" + source); }
+    void Execute(const char* source, const char* name)
+    {
+        if (g_xmlUnder) ++g_xmlAside;
+        // The text of the words' steps: no script runs here, so its table is made by hand.
+        if (std::strcmp(name, "WXL_XmlSteps")) g_executed.push_back(std::string(name) + "|" + source);
+        else if (std::strstr(source, "= nil")) g_globals.erase(name);
+        else g_globals[name] = StepsTable();
+    }
 
     ext_interface_api g_interface = { sizeof(ext_interface_api), 2, &RegisterFunction, &SetEventNames, &EventIndex,
                                       &SignalEvent, &SetLoad, &Execute };
@@ -1686,6 +1996,7 @@ namespace
         if (!std::strcmp(name, "progress")) table = &g_progressApi, has = g_progressApi.version;
         if (!std::strcmp(name, "widgets") && !g_noWidgets) table = &g_widgets, has = g_widgets.version;
         if (!std::strcmp(name, "objects") && !g_noObjects) table = &g_objectsApi, has = g_objectsApi.version;
+        if (!std::strcmp(name, "xml")) table = &g_xmlApi, has = g_xmlApi.version;
         return g_older || version == has ? table : nullptr;
     }
     ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
@@ -1705,6 +2016,8 @@ namespace
         Poison(g_net);
         Poison(g_files);
         Poison(g_progressApi);
+        Poison(g_xmlApi);
+        Poison(g_widgets);
     }
 
     HMODULE g_dll = nullptr;
@@ -2555,7 +2868,7 @@ namespace
             CHECK(Call("TS_Widget", { WidgetOf(button)->object }).Printed() == "error Test.lua:7: a widget is expected");
             CHECK(Call("TS_Widget", { WidgetOf(button)->object }).raised);
             CHECK(Call("TS_Keep", { Noting() }).Printed() == "false" && Call("TS_Keep", { Noting() }).Printed() == "false");
-            CHECK(Call("TS_Call").Printed() == "false,false" && g_keptFns.empty() && g_ranFns == 0);
+            CHECK(Call("TS_Call").Printed() == "false,false" && Kept() == 0 && g_ranFns == 0);
             CHECK(Count("script: this client has no \"widgets\" table") == 1 && Count("script: this client keeps no script function") == 1);
         }
         else
@@ -2575,13 +2888,13 @@ namespace
             CHECK(Call("TS_Kept").Printed() == "nil,false,'','',false,false");
 
             // An addon's function, called from clean code at a frame: it runs as the addon's, and the taint is back.
-            CHECK(Call("TS_Keep", { Noting("Addon") }).Printed() == "true" && g_keptFns.size() == 1);
+            CHECK(Call("TS_Keep", { Noting("Addon") }).Printed() == "true" && Kept() == 1);
             CHECK(Call("TS_AtFrame").Printed() == "");
             g_frame();
             CHECK(g_ranFns == 1 && g_ranAs && std::string(g_ranAs) == "Addon" && g_taint == nullptr && g_ranWith == "'frame'@Addon");
             CHECK(Logged("wxl-test-scripts: at a frame: the kept function returned, 0 object(s) alive"));
             // A clean function kept from clean code, called while an addon's taint is in place: that taint stays.
-            CHECK(Call("TS_Keep", { Noting() }).Printed() == "true" && g_keptFns.size() == 1 && g_dropsOfUnknown == 0);
+            CHECK(Call("TS_Keep", { Noting() }).Printed() == "true" && Kept() == 1 && g_dropsOfUnknown == 0);
             g_taint = "Other";
             CHECK(Call("TS_Call").results.size() == 2 && g_ranFns == 2 && g_ranAs && std::string(g_ranAs) == "Other");
             CHECK(g_taint && std::string(g_taint) == "Other" && g_ranWith == "1.0@Other,'two'@Other,nil@Other");
@@ -2615,17 +2928,17 @@ namespace
             }
             // Kept, dropped, called.
             const int ran = g_ranFns;
-            CHECK(Call("TS_Drop").Printed() == "" && g_keptFns.empty());
+            CHECK(Call("TS_Drop").Printed() == "" && Kept() == 0);
             CHECK(Call("TS_Call").Printed() == "false,false" && g_ranFns == ran);
             // One that drops itself while it runs: it runs to its end, and the client is told the drop once, after.
             int selfRuns = 0;
             CHECK(Call("TS_Keep", { FunctionValue([&selfRuns](const std::vector<Value>&) {
                                        CHECK(Call("TS_Drop").Printed() == "");
-                                       CHECK(g_keptFns.size() == 1); // still the client's while it runs
+                                       CHECK(Kept() == 1); // still the client's while it runs
                                        ++selfRuns;
                                        return true;
                                    }) }).Printed() == "true");
-            CHECK(Call("TS_Call").Printed() == "true,false" && selfRuns == 1 && g_keptFns.empty() && g_dropsOfUnknown == 0);
+            CHECK(Call("TS_Call").Printed() == "true,false" && selfRuns == 1 && Kept() == 0 && g_dropsOfUnknown == 0);
             CHECK(Call("TS_Call").Printed() == "false,false" && selfRuns == 1);
             // ---- a value that can be called, the value kept compared, the arguments of a call passed on ----
             {
@@ -2979,7 +3292,7 @@ namespace
         g_ranFns = 0;
         CHECK(Call("TS_Hear", { Noting() }).Printed() == "false,false,false" && Call("TS_Keep", { Noting() }).Printed() == "false");
         CHECK(Call("TS_Tell", { S("word"), N(1) }).Printed() == "false,false,2.0" && Call("TS_Call").Printed() == "false,false");
-        CHECK(g_keptFns.empty() && g_ranFns == 0 && Count("script: this client keeps no script function") == 1);
+        CHECK(Kept() == 0 && g_ranFns == 0 && Count("script: this client keeps no script function") == 1);
         CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0");
     }
 
@@ -4068,6 +4381,565 @@ namespace
         return code;
     }
 
+    // ---- wxl.xml: the loader, then the rules ----
+
+    std::map<std::string, std::function<void(uint64_t)>> g_onLoad; ///< what an OnLoad does; any other is a mark
+    int g_xmlDepth = 0; ///< loads inside one another
+
+    struct Stopped {}; ///< a script error that leaves the load, caught where it began
+
+    void (*g_mark)(const char*)          = nullptr;
+    void (*g_take)(char*, size_t)        = nullptr;
+    struct XmlCounts { int tries, last, refused, taken, denied, wrong; };
+    XmlCounts* g_counts = nullptr;
+
+    std::string Notes()
+    {
+        char text[4096];
+        g_take(text, sizeof text);
+        return text;
+    }
+
+    /// The names of an `inherits`: a list for a frame, the whole text as one name for any other object.
+    std::vector<std::string> Names(const char* list, bool frame)
+    {
+        std::vector<std::string> names;
+        const std::string        text = list ? list : "";
+        if (!frame) return text.empty() ? names : std::vector<std::string>{ text };
+        std::stringstream cut(text);
+        for (std::string one; std::getline(cut, one, ',');) names.push_back(one.erase(0, one.find_first_not_of(' ')));
+        return names;
+    }
+    ext_xml_node* ChildOf(const ext_xml_node* node, const char* name)
+    {
+        for (ext_xml_node* child = node->first; child; child = child->next)
+            if (!_stricmp(child->name.c_str(), name)) return child;
+        return nullptr;
+    }
+    std::map<uint64_t, std::vector<uint64_t>> g_parts; ///< the animations of a group
+
+    uint64_t XmlWidget(const ext_xml_node* node, uint64_t parent)
+    {
+        const char* const name   = XmlSaid(node, "name");
+        const uint64_t    widget = MakeWidget(name ? name : "", node->name.c_str(), parent);
+        WidgetOf(widget)->object.taint = nullptr;
+        return widget;
+    }
+    void XmlOnLoad(uint64_t widget, const ext_xml_node* node)
+    {
+        const char* const script = XmlSaid(node, "onLoad");
+        if (!script || !WidgetOf(widget)) return;
+        const auto found = g_onLoad.find(script);
+        if (found != g_onLoad.end()) found->second(widget);
+        else g_mark(script);
+    }
+    /// A texture, a font string or a group: its levels, its WHOLE, its OnLoad. The WHOLE of a group's animations comes
+    /// once the group has read its own, without a node.
+    uint64_t XmlPart(const ext_xml_node* node, uint64_t parent)
+    {
+        const uint64_t widget = XmlWidget(node, parent);
+        XmlLevel(widget, node);
+        for (const uint64_t part : g_parts[widget]) XmlTell(3, part, nullptr);
+        XmlTell(3, widget, node);
+        XmlOnLoad(widget, node);
+        return widget;
+    }
+    void XmlLevel(uint64_t widget, const ext_xml_node* node)
+    {
+        const bool frame = WidgetIsType(widget, "Frame"), group = WidgetIsType(widget, "AnimationGroup"),
+                   region = WidgetIsType(widget, "Region");
+        XmlTell(1, widget, node);
+        for (const std::string& name : Names(XmlSaid(node, "inherits"), frame))
+            XmlInherit(widget, name, [&](const ext_xml_node* level) { XmlLevel(widget, level); });
+        const WidgetObject* const object = WidgetOf(widget);
+        if (!object) return;
+        const char* const key = XmlSaid(node, "parentKey");
+        if (key && WidgetOf(object->parent)) RawWrite(WidgetOf(object->parent)->object, S(key), object->object);
+        for (const ext_xml_node* child = node->first; group && child; child = child->next)
+            if (!_stricmp(child->name.c_str(), "Alpha") || !_stricmp(child->name.c_str(), "Translation"))
+            {
+                g_parts[widget].push_back(XmlWidget(child, widget));
+                XmlLevel(g_parts[widget].back(), child);
+            }
+        if (const ext_xml_node* groups = ChildOf(node, "Animations"))
+            for (const ext_xml_node* child = groups->first; child; child = child->next) XmlPart(child, widget);
+        if (region) XmlTell(4, widget, node);
+        if (const ext_xml_node* layers = frame ? ChildOf(node, "Layers") : nullptr)
+            for (const ext_xml_node* layer = layers->first; layer; layer = layer->next)
+                for (const ext_xml_node* child = layer->first; child; child = child->next) XmlPart(child, widget);
+        if (XmlSaid(node, "stops")) throw Stopped{};
+        XmlTell(2, widget, node);
+    }
+    uint64_t XmlFrame(const ext_xml_node* node, uint64_t parent);
+    /// The child frames, read once the frame has read every level: those of its templates first.
+    void XmlFrames(uint64_t widget, const ext_xml_node* node)
+    {
+        for (const std::string& name : Names(XmlSaid(node, "inherits"), true))
+            XmlInherit(widget, name, [&](const ext_xml_node* level) { XmlFrames(widget, level); });
+        if (const ext_xml_node* frames = ChildOf(node, "Frames"))
+            for (const ext_xml_node* child = frames->first; child; child = child->next) XmlFrame(child, widget);
+    }
+    uint64_t XmlFrame(const ext_xml_node* node, uint64_t parent)
+    {
+        const uint64_t widget = XmlWidget(node, parent);
+        XmlLevel(widget, node);
+        XmlFrames(widget, node);
+        XmlTell(3, widget, node);
+        XmlOnLoad(widget, node);
+        return widget;
+    }
+    /// An element at the top of a file, the client's or an addon's, or an object a script of `taint` makes.
+    uint64_t Create(const ext_xml_node* node, const char* taint = nullptr)
+    {
+        const char* const found = g_taint;
+        const uint64_t    made  = g_widgetObjects.size() + 1;
+        g_taint = taint;
+        ++g_xmlDepth;
+        bool whole = true;
+        try
+        {
+            XmlFrame(node, 0);
+        }
+        catch (const Stopped&)
+        {
+            whole = false;
+            for (auto& [name, held] : g_xmlTemplates) held.busy = false;
+            g_xmlHeld.clear();
+            g_taint = taint;
+        }
+        if (--g_xmlDepth == 0 && g_onDone)
+        {
+            whole = whole && WidgetOf(made);
+            ++g_xmlDones[whole ? 1 : 0];
+            AsClient([&] { g_onDone(made, whole ? 1 : 0); });
+        }
+        // The taint in place is the one found, whatever a word read.
+        CHECK(g_taint == taint);
+        g_taint = found;
+        return made;
+    }
+
+    const Value* FieldOf(uint64_t widget, const char* key)
+    {
+        return WidgetOf(widget) ? fakelua::Get(WidgetOf(widget)->object, S(key)) : nullptr;
+    }
+    std::string Field(uint64_t widget, const char* key)
+    {
+        const Value* v = FieldOf(widget, key);
+        if (!v) return "nil";
+        if (v->type == 5) return "table";
+        if (v->type == 6) return "function";
+        Value plain = *v;
+        plain.taint = nullptr;
+        return fakelua::Print(plain);
+    }
+    std::string TaintOf(uint64_t widget, const char* key)
+    {
+        const Value* v = FieldOf(widget, key);
+        return !v ? "absent" : v->taint ? v->taint : "clean";
+    }
+    uint64_t Last(int back = 0) { return g_widgetObjects.size() - static_cast<uint64_t>(back); }
+    bool     IsLast(int back, const char* type) { return !std::strcmp(WidgetType(Last(back)), type); }
+
+    ext_xml_node* Pair(const char* key, const char* value, XmlPairs more = {})
+    {
+        more.insert(more.begin(), { { "key", key }, { "value", value } });
+        return El("KeyValue", more);
+    }
+    ext_xml_node* Keys(const char* key, const char* value = "x") { return El("KeyValues", {}, { Pair(key, value) }); }
+    /// A frame with these regions in one layer.
+    ext_xml_node* Holding(const std::vector<ext_xml_node*>& regions, XmlPairs attributes = {})
+    {
+        return El("Frame", std::move(attributes), { El("Layers", {}, { El("Layer", {}, regions) }) });
+    }
+    ext_xml_node* Moving(const std::vector<ext_xml_node*>& groups) { return El("Frame", {}, { El("Animations", {}, groups) }); }
+    ext_xml_node* Anchored(const char* point, const char* to, XmlPairs attributes = {})
+    {
+        return El("Texture", std::move(attributes), { El("Anchors", {}, { El("Anchor", { { "point", point }, { "relativeKey", to } }) }) });
+    }
+
+    std::string g_methodRanAs; ///< "clean" or the addon, as the method saw it from inside
+    Value       Method(const char* field, const char* taint = nullptr, bool raises = false)
+    {
+        return FunctionValue(
+            [field, raises](const Args& a) {
+                g_methodRanAs = g_taint ? g_taint : "clean";
+                if (raises) return false;
+                if (a.size() > 2) RawWrite(a[0], S(field), a[2]);
+                return true;
+            },
+            taint);
+    }
+    /// The globals the words read, as the client's own files would make them.
+    void XmlGlobals()
+    {
+        const auto table = [](std::vector<std::pair<const char*, Value>> fields) {
+            const Value made = fakelua::NewTable();
+            for (const auto& [key, value] : fields) fakelua::Set(made, S(key), value);
+            return made;
+        };
+        g_typeMethods       = table({ { "SetPoint", Method("anchoredTo") } });
+        g_globals["M"]      = table({ { "Hello", Method("hello") }, { "kind", S("mixed") } });
+        g_globals["Scope"]  = table({ { "Inner", table({ { "deep", S("scoped") } }) }, { "Kept", table({ { "kind", S("late") }, { "added", S("yes") } }) } });
+        g_globals["Plain"]  = table({ { "Inner", table({ { "deep", S("global") } }) } });
+        g_globals["Other"]  = S("other");
+        g_indexOf[g_globals["Scope"].table.get()] = table({ { "Behind", S("chained") } });
+    }
+    void LoadGame()
+    {
+        BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        XmlGlobals();
+    }
+
+    void StageWorded(const std::string& name)
+    {
+        std::string       manifest = ManifestOf(g_built + "\\wxl-test-worded\\wxl.json");
+        const std::string own = "wxl-test-worded";
+        for (size_t at = manifest.find(own); at != std::string::npos; at = manifest.find(own)) manifest.replace(at, own.size(), name);
+        Stage(name, g_built + "\\wxl-test-worded\\wxl-test-worded.dll", manifest);
+    }
+
+    /// 10,000 objects: 2,500 frames of one template, each with a layer of three textures. Nanoseconds for each.
+    double XmlCost(const ext_xml_node* frame)
+    {
+        LARGE_INTEGER from, to, frequency;
+        const size_t  before = g_widgetObjects.size();
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&from);
+        for (int i = 0; i < 2500; ++i) Create(frame);
+        QueryPerformanceCounter(&to);
+        CHECK(g_widgetObjects.size() - before == 10000);
+        return double(to.QuadPart - from.QuadPart) * 1e9 / double(frequency.QuadPart) / 10000;
+    }
+
+    void Words()
+    {
+        const auto keys = [] { return Keys("own"); };
+        for (const char* name : { "words-a", "words-b", "words-c" }) StageWorded(name);
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(g_asked["xml"] == 1 && !Logged("is not published") && !Logged("no wxl.xml"));
+        const HMODULE module = GetModuleHandleA("words-a.dll");
+        g_mark   = reinterpret_cast<void (*)(const char*)>(GetProcAddress(module, "Test_Mark"));
+        g_take   = reinterpret_cast<void (*)(char*, size_t)>(GetProcAddress(module, "Test_Take"));
+        g_counts = reinterpret_cast<XmlCounts* (*)()>(GetProcAddress(module, "Test_Counts"))();
+        LoadGame();
+        // The steps are the client's own code, kept at the load, and no global stays.
+        CHECK(g_keptFns.size() == 5 && !g_globals.count("WXL_XmlSteps") && !Logged("were not made"));
+        for (const auto& [kept, step] : g_keptFns) CHECK(step.taint == nullptr);
+
+        // ---- no word: the client has no function to call, before the first one and until it ----
+        g_xmlTemplates["CostTemplate"] = { El("Frame", { { "hidden", "false" } }) };
+        const ext_xml_node* const plain = Holding({ El("Texture"), El("Texture"), El("Texture") }, { { "inherits", "CostTemplate" } });
+        CHECK(!g_onElement && !g_onDone);
+        const double idle = XmlCost(plain);
+        CHECK(g_xmlCalls == 0);
+
+        CHECK(!Call("Test_Declare").raised && g_counts->wrong == 0);
+        CHECK(g_onElement && g_onDone);
+        const double unsaid = XmlCost(plain);
+        CHECK(Notes().empty() && g_xmlDones[1] == 2500 && g_xmlDones[0] == 0);
+        CHECK(Logged("runs after 'second', which nobody declared"));
+        {
+            const auto part = [] { return El("Texture", { { "parentArray", "Parts" } }); };
+            ext_xml_node* const said = Holding({ part(), part(), part() }, { { "inherits", "CostTemplate" }, { "mixin", "M" } });
+            ext_xml_node* const block = Keys("a", "b");
+            block->parent = said, block->next = said->first, said->first = block;
+            const double used = XmlCost(said);
+            CHECK(Field(Last(3), "kind") == "'mixed'" && Field(Last(3), "a") == "'b'" && Field(Last(3), "Parts") == "table");
+            std::printf("cost of 10,000 objects through the loader that stands in, ns per object: no word declared %.0f; words "
+                        "declared, none said %.0f (+%.0f); mixin, KeyValues and three parentArray said on each frame %.0f (+%.0f)\n",
+                        idle, unsaid, unsaid - idle, used, used - idle);
+            Notes();
+        }
+
+        // ---- security first: an addon's file, an addon's template, a client's template, a value an addon replaced ----
+        {
+            // An addon's file: what its words write is the addon's.
+            const uint64_t mine = Create(El("Frame", { { "mixin", "M" } }, { keys() }), "AddonA");
+            CHECK(TaintOf(mine, "own") == "AddonA" && TaintOf(mine, "kind") == "AddonA");
+
+            // An addon's template in a file of the client: its level is the addon's, the element's own is clean. The
+            // same for a texture's, which the client reads without a change of the taint in place.
+            g_xmlTemplates["Theirs"]   = { El("Frame", { { "radius", "7" }, { "settled", "yes" } }, { Keys("theirs") }), "AddonA" };
+            g_xmlTemplates["TheirArt"] = { El("Texture", { { "radius", "8" } }, { Keys("art") }), "AddonA" };
+            Notes();
+            const uint64_t ours = Create(El("Frame", { { "inherits", "Theirs" } },
+                                            { keys(), El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "TheirArt" } }, { keys() }) }) }) }));
+            CHECK(TaintOf(ours, "theirs") == "AddonA" && TaintOf(ours, "own") == "clean");
+            CHECK(TaintOf(Last(), "art") == "AddonA" && TaintOf(Last(), "own") == "clean");
+            // Whole and Done run later, with the taint of the level that said the word.
+            CHECK(Notes() == "keys;keys;keys;keys;radius:8:tainted;radius:7:tainted;settled:tainted;");
+
+            // A template of the client in a file of an addon, and in a frame a script of an addon makes: the client
+            // reads that level as its own for a frame, and so do the words. For a texture the client answers the addon.
+            g_xmlTemplates["Stock"]    = { El("Frame", {}, { Keys("stock") }) };
+            g_xmlTemplates["StockArt"] = { El("Texture", {}, { Keys("stock") }) };
+            const uint64_t theirs = Create(El("Frame", { { "inherits", "Stock" } }, { keys() }), "AddonA");
+            CHECK(TaintOf(theirs, "stock") == "clean" && TaintOf(theirs, "own") == "AddonA");
+            Create(Holding({ El("Texture", { { "inherits", "StockArt" } }, { keys() }) }), "AddonA");
+            CHECK(TaintOf(Last(), "stock") == "AddonA" && TaintOf(Last(), "own") == "AddonA");
+
+            // An element inside an addon's template is the addon's at any depth; the ones beside are clean.
+            g_xmlTemplates["TheirMoving"] = { El("Texture", {}, { El("Animations", {}, { El("AnimationGroup", { { "mixin", "M" } },
+                                                                      { Keys("inner"), El("Alpha", {}, { Keys("inner") }) }) }) }), "AddonA" };
+            Create(Holding({ El("Texture", { { "inherits", "TheirMoving" } }, { keys() }) }));
+            CHECK(IsLast(2, "Texture") && TaintOf(Last(2), "own") == "clean" && TaintOf(Last(1), "inner") == "AddonA" &&
+                  TaintOf(Last(1), "kind") == "AddonA" && TaintOf(Last(), "inner") == "AddonA");
+            g_xmlTemplates["TheirPanel"] = { El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", {}, { Keys("inner") }) }) }),
+                                                                El("Frames", {}, { El("Frame", {}, { Keys("inner") }) }) }), "AddonA" };
+            Create(El("Frame", { { "inherits", "TheirPanel" } }));
+            CHECK(TaintOf(Last(1), "inner") == "AddonA" && TaintOf(Last(), "inner") == "AddonA");
+
+            // A mixin an addon changed: its function is the addon's on the widget, what the word writes after reading it
+            // is the addon's, the next word starts from the level's taint again.
+            const Value mixed = fakelua::NewTable();
+            fakelua::Set(mixed, S("A"), Method("a"));
+            g_taint = "AddonA";
+            RawWrite(mixed, S("Extra"), Method("extra", "AddonA"));
+            g_taint = nullptr;
+            g_globals["Mixed"] = mixed;
+            const uint64_t changed = Create(El("Frame", { { "mixin", "Mixed" } }, { keys() }));
+            CHECK(TaintOf(changed, "A") == "clean" && TaintOf(changed, "Extra") == "AddonA" && TaintOf(changed, "afterMixin") == "AddonA" &&
+                  TaintOf(changed, "own") == "clean");
+            // A read of a global, of a field of a global and of a scope an addon wrote says it just as well.
+            g_taint = "AddonA";
+            RawWrite(g_globals["Plain"], S("Theirs"), S("t"));
+            g_taint = nullptr;
+            const uint64_t reads = Create(El("Frame", {}, { El("KeyValues", {}, { Pair("got", "Plain.Theirs", { { "type", "global" } }), Pair("after", "x") }) }));
+            CHECK(Field(reads, "got") == "'t'" && TaintOf(reads, "got") == "AddonA" && TaintOf(reads, "after") == "AddonA");
+
+            // An addon's template puts a field over a method, and a file of the client inherits it: the word starts
+            // clean, and the addon's function runs as the addon's.
+            g_taint = "AddonA";
+            g_globals["Hooked"] = Method("hookedTo", "AddonA");
+            g_taint = nullptr;
+            g_xmlTemplates["Hooking"] = { El("Texture", {}, { El("KeyValues", {}, { Pair("SetPoint", "Hooked", { { "type", "global" } }) }) }), "AddonA" };
+            Notes();
+            g_methodRanAs.clear();
+            Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "Hooking" } },
+                                         { El("Anchors", {}, { El("Anchor", { { "point", "LEFT" }, { "relativeKey", "$parent.Late" } }) }) }) }) }),
+                                     El("Frames", {}, { El("Frame", { { "parentKey", "Late" } }) }) }));
+            // At Done nothing is read back before the word says what it runs as: the call comes after.
+            CHECK(Notes() == "keys;anchor:clean;" && g_methodRanAs == "AddonA" && Field(Last(1), "hookedTo") == "table" &&
+                  Field(Last(1), "anchoredTo") == "nil");
+            // Said by the addon's template instead, the client's own method runs as the addon's.
+            g_xmlTemplates["Anchoring"] = { Anchored("TOP", "$parent"), "AddonA" };
+            g_methodRanAs.clear();
+            Create(Holding({ El("Texture", { { "inherits", "Anchoring" } }) }));
+            CHECK(Notes() == "anchor:tainted;" && g_methodRanAs == "AddonA" && Field(Last(), "anchoredTo") == "table");
+            // The method of the type, past the field the addon's template put over it: the client's function, clean.
+            g_methodRanAs.clear();
+            Create(Holding({ El("Texture", { { "inherits", "Hooking" }, { "typed", "TOP" } }) }));
+            CHECK(Notes() == "keys;typed:clean;" && g_methodRanAs == "clean" && Field(Last(), "anchoredTo") == "table" &&
+                  Field(Last(), "hookedTo") == "nil");
+            // An addon's function in the table of the type: that one runs, as the addon's, and the word knows it.
+            const Value stock = *fakelua::Get(g_typeMethods, S("SetPoint"));
+            g_taint = "AddonA";
+            RawWrite(g_typeMethods, S("SetPoint"), Method("replacedTo", "AddonA"));
+            g_taint = nullptr;
+            g_methodRanAs.clear();
+            Create(Holding({ El("Texture", { { "typed", "TOP" } }) }));
+            CHECK(Notes() == "typed:tainted;" && g_methodRanAs == "AddonA" && TaintOf(Last(), "replacedTo") == "AddonA");
+            fakelua::Set(g_typeMethods, S("SetPoint"), stock);
+            // Nothing a word used set the taint aside.
+            CHECK(g_xmlAside == 0 && g_xmlRefused == 0 && g_taint == nullptr && g_wrongUses == 0);
+        }
+
+        // ---- the moments, in order: templates first, After, Whole, an early try, OnLoad, Done ----
+        {
+            g_xmlTemplates["Base"] = { El("Frame", { { "mixin", "M" }, { "radius", "3" } }, { Keys("from", "base") }) };
+            const ext_xml_node* const file =
+                El("Frame", { { "inherits", "Base" }, { "radius", "5" }, { "settled", "yes" }, { "onLoad", "onload" } },
+                   { El("KeyValues", {}, { Pair("from", "element"), Pair("count", "4", { { "type", "number" } }),
+                                           Pair("yes", "true", { { "type", "boolean" } }), Pair("deep", "Inner.deep", { { "type", "global" } }),
+                                           Pair("other", "Other", { { "type", "global" } }) }),
+                     El("Layers", {}, { El("Layer", {}, { Anchored("LEFT", "$parent.Icon", { { "parentKey", "Glow" }, { "parentArray", "Parts" } }),
+                                                          El("Texture", { { "parentKey", "Icon" }, { "parentArray", "Parts" } }) }) }) });
+            *g_counts = {};
+            const uint64_t frame = Create(file);
+            CHECK(Notes() == "mixin;keys;keys;radius:5:clean;anchor:clean;onload;settled:clean;");
+            CHECK(g_counts->tries == 2 && g_counts->last == 0 && g_counts->refused == 0);
+            CHECK(Field(frame, "from") == "'element'" && Field(frame, "count") == "4.0" && Field(frame, "yes") == "true" &&
+                  Field(frame, "kind") == "'mixed'" && Field(frame, "Hello") == "function" && Field(frame, "deep") == "'scoped'" &&
+                  Field(frame, "other") == "'other'" && Field(Last(1), "anchoredTo") == "table" && Field(frame, "Parts") == "table");
+
+            // A key that never resolves: at its level, before the OnLoad of the frame, a last time at Done.
+            *g_counts = {};
+            Create(Holding({ Anchored("TOP", "$parent.Nowhere") }));
+            CHECK(g_counts->tries == 3 && g_counts->last == 1 && Notes().empty());
+
+            // Whole when only the template says it; a child frame is whole, its OnLoad run, before its parent's Done.
+            Create(El("Frame", { { "inherits", "Base" } }));
+            CHECK(Notes() == "mixin;keys;radius:3:clean;");
+            g_xmlTemplates["Row"] = { El("Frame", { { "parentArray", "Rows" } }) };
+            const uint64_t list = Create(El("Frame", { { "settled", "yes" }, { "radius", "1" }, { "onLoad", "list" } },
+                { El("Frames", {}, { El("Frame", { { "inherits", "Row" }, { "parentArray", "Rows" }, { "settled", "yes" }, { "radius", "2" }, { "onLoad", "row" } }) }) }));
+            // The words at Whole of a frame run before its child frames are made, as on 32 bits.
+            CHECK(Notes() == "radius:1:clean;radius:2:clean;row;list;settled:clean;settled:clean;");
+            CHECK(FieldOf(list, "Rows") && FieldOf(list, "Rows")->table->pairs.size() == 1);
+            CHECK(g_xmlAside == 0);
+
+            // What waits holds its own copy of the level, and is dropped with its widget.
+            Create(Holding({ El("Texture", {}, { El("Later", {}, { El("Inside", { { "value", "1" } }, {}, "text") }) }) }, { { "onLoad", "made" } }));
+            CHECK(Notes() == "made;later:1:text:clean;" && g_counts->wrong == 0);
+            g_onLoad["ends"] = [](uint64_t widget) { WidgetOf(widget)->alive = false; };
+            Create(El("Frame", { { "settled", "yes" } }, { El("Frames", {}, { El("Frame", { { "settled", "yes" }, { "onLoad", "ends" } }) }) }));
+            CHECK(Notes() == "settled:clean;");
+        }
+
+        // ---- Base and After of one level; a font string, a group and its animations ----
+        {
+            Create(Holding({ El("Texture", { { "probe", "x" } }) }, { { "late", "x" }, { "marks", "x" } }));
+            CHECK(Notes() == "marks;probe:found;late;");
+            g_xmlTemplates["FsT"] = { El("FontString", { { "mixin", "M" } }) };
+            const uint64_t titled = Create(Holding({ El("FontString", { { "inherits", "FsT" }, { "parentArray", "Texts" } }, { Keys("text", "t") }) }));
+            CHECK(Notes() == "mixin;keys;" && Field(Last(), "kind") == "'mixed'" && Field(Last(), "text") == "'t'" && Field(titled, "Texts") == "table");
+
+            // Base is After here. The client reads the animations inside the group's level: their words run before those
+            // of the group's own level, where a 32-bit core runs them after.
+            g_xmlTemplates["GT"] = { El("AnimationGroup", { { "mixin", "M" } }) };
+            g_xmlTemplates["AT"] = { El("Alpha", {}, { El("KeyValues", {}, { Pair("step", "1", { { "type", "number" } }) }) }) };
+            *g_counts = {};
+            Create(Moving({ El("AnimationGroup", { { "inherits", "GT" }, { "onLoad", "group" }, { "radius", "1" } },
+                               { El("KeyValues", {}, { Pair("Other", "byGlobal", { { "keyType", "global" } }), Pair("Nope", "x", { { "keyType", "global" } }) }),
+                                 El("Alpha", { { "inherits", "AT" }, { "mixin", "M" }, { "radius", "2" } }), El("Translation", {}, { keys() }) }) }));
+            CHECK(Notes() == "mixin;keys;mixin;keys;keys;radius:1:clean;radius:2:clean;group;");
+            CHECK(IsLast(2, "AnimationGroup") && Field(Last(2), "kind") == "'mixed'" && Field(Last(2), "other") == "'byGlobal'" &&
+                  g_counts->refused == 1 && Field(Last(1), "step") == "1.0" && Field(Last(1), "kind") == "'mixed'" && Field(Last(), "own") == "'x'");
+        }
+
+        // ---- the odd uses of the table, a kept field, a method that raises ----
+        {
+            const uint64_t odd = Create(El("Frame", { { "odd", "x" }, { "keepMixin", "Kept" } }, { Keys("kind", "mine") }));
+            CHECK(g_counts->wrong == 0 && FieldOf(odd, "List")->table->pairs.size() == 3 && Field(odd, "far") == "nil" &&
+                  Field(odd, "chained") == "'chained'");
+            CHECK(Notes() == "keys;kept:1;");
+            CHECK(Field(odd, "added") == "'yes'");
+            const Value stock = *fakelua::Get(g_typeMethods, S("SetPoint"));
+            fakelua::Set(g_typeMethods, S("SetPoint"), Method("x", nullptr, true));
+            Notes();
+            const size_t handled = g_handled.size();
+            Create(Holding({ Anchored("TOP", "$parent") }));
+            CHECK(g_handled.size() == handled + 1 && Notes() == "anchor:clean;failed;" && !Logged("words-a' is disabled"));
+            fakelua::Set(g_typeMethods, S("SetPoint"), stock);
+            // No memory for one push: the word is not done, one line says so, nothing jumps over the extension.
+            g.failAt = g.allocations + 1;
+            g.raise = &RaiseMemory;
+            const uint64_t poor = Create(El("Frame", {}, { keys() }));
+            g.failAt = 0;
+            CHECK(Field(poor, "own") == "nil" && Logged("xml: a word is not done, a script error was raised: Test.lua:7: not enough memory"));
+            Notes();
+        }
+
+        // ---- one more template: the client loads it, words and all ----
+        {
+            g_xmlTemplates["GT2"] = { El("AnimationGroup", { { "inherits", "GT3" }, { "radius", "2" } }, { Keys("second", "yes") }), "AddonA" };
+            g_xmlTemplates["GT3"] = { El("AnimationGroup", {}, { El("KeyValues", {}, { Pair("third", "yes"), Pair("second", "no") }), El("Alpha") }) };
+            *g_counts = {};
+            Create(Moving({ El("AnimationGroup", { { "inherits", "GT, GT2, Missing" } }, { keys() }) }));
+            const uint64_t group = Last(1); // the animation of GT3 is made as well: the client reads the level
+            CHECK(IsLast(1, "AnimationGroup") && IsLast(0, "Alpha") && g_counts->taken == 2 && g_counts->denied == 1);
+            CHECK(Field(group, "kind") == "'mixed'" && Field(group, "second") == "'yes'" && Field(group, "third") == "'yes'" && Field(group, "own") == "'x'");
+            CHECK(TaintOf(group, "second") == "AddonA" && TaintOf(group, "third") == "AddonA" && TaintOf(group, "own") == "clean");
+            CHECK(!g_xmlTemplates["GT2"].busy && !g_xmlTemplates["GT3"].busy);
+            CHECK(Notes().find("radius:2:tainted;") != std::string::npos);
+            // A template a word asked for replaces nothing the levels said for Whole.
+            Create(Moving({ El("AnimationGroup", { { "inherits", "GT, GT2" }, { "radius", "9" } }) }));
+            const std::string whole = Notes();
+            CHECK(whole.find("radius:9:clean;") != std::string::npos && whole.find("radius:2") == std::string::npos);
+            // One that is being read, a frame, a word at Done.
+            g_xmlTemplates["GT2"].busy = true;
+            *g_counts = {};
+            Create(Moving({ El("AnimationGroup", { { "inherits", "GT, GT2" } }) }));
+            CHECK(g_counts->taken == 1 && g_counts->denied == 1 && g_xmlTemplates["GT2"].busy);
+            g_xmlTemplates["GT2"].busy = false;
+            Create(El("Frame", { { "extraTemplate", "Stock" } }));
+            Create(Holding({ El("Texture", { { "lateTemplate", "StockArt" } }) }));
+            CHECK(g_counts->taken == 1 && g_counts->denied == 3);
+            // After takes one for a texture. At Base this client takes none, where a 32-bit core runs its words: said once.
+            Create(Holding({ El("Texture", { { "extraTemplate", "StockArt" } }) }));
+            CHECK(g_counts->taken == 2 && Field(Last(), "stock") == "'x'");
+            for (int i = 0; i < 2; ++i) Create(Holding({ El("Texture", { { "baseTemplate", "StockArt" } }) }));
+            CHECK(g_counts->taken == 2 && g_counts->denied == 5 && Field(Last(), "stock") == "nil" &&
+                  Count("the template 'StockArt' a word asks for is not loaded") == 1);
+            Notes();
+        }
+
+        // ---- the end of a load: stopped by a script error, destroyed, a load inside a load, a moment of a later client ----
+        {
+            const int stopped = g_xmlDones[0], whole = g_xmlDones[1];
+            Create(El("Frame", { { "settled", "yes" } }, { El("Frames", {}, { El("Frame", { { "radius", "4" }, { "stops", "x" } }) }) }));
+            CHECK(g_xmlDones[0] == stopped + 1 && Notes().empty()); // nothing of it runs, then or later
+            Create(El("Frame", { { "settled", "yes" }, { "onLoad", "ends" } }));
+            CHECK(g_xmlDones[0] == stopped + 2 && Notes().empty());
+            const ext_xml_node* const inner = El("Frame", { { "settled", "yes" }, { "onLoad", "inner" } });
+            g_onLoad["makes"] = [inner](uint64_t) { Create(inner); };
+            Create(El("Frame", { { "settled", "yes" }, { "onLoad", "makes" } }));
+            CHECK(g_xmlDones[1] == whole + 1 && g_xmlDones[0] == stopped + 2 && Notes() == "inner;settled:clean;settled:clean;");
+            const uint64_t still = Create(El("Frame"));
+            for (const uint32_t moment : { 0u, 5u, 31u, 77u }) XmlTell(moment, still, inner);
+            CHECK(Notes().empty());
+        }
+
+        // ---- no answer for the taint of a level, or one run_with refuses: the words do not run, in no other way ----
+        {
+            g_xmlSilent = true;
+            const uint64_t silent = Create(El("Frame", { { "settled", "yes" }, { "radius", "1" }, { "late", "x" } }, { keys() }));
+            CHECK(Notes().empty() && Field(silent, "own") == "nil");
+            Create(El("Frame", { { "settled", "yes" } }));
+            CHECK(Count("the client gives no security for the level of a widget") == 1);
+            g_xmlSilent = false;
+            g_xmlLies   = true;
+            const uint64_t lied = Create(El("Frame", { { "settled", "yes" }, { "radius", "1" }, { "late", "x" } }, { keys() }));
+            CHECK(Notes().empty() && Field(lied, "own") == "nil" && g_xmlRefused > 1 && Count("the client refused the security of a level") == 1);
+            g_xmlLies = false;
+        }
+
+        // ---- a fault and an exception in a word disable their extension alone, and its words go with it ----
+        {
+            CHECK(!Call("Test_Broken").raised && !Call("Test_Thrown").raised);
+            const uint64_t frame = Create(El("Frame", { { "broken", "x" }, { "thrown", "x" }, { "mixin", "M" } }));
+            CHECK(Logged("extensions: 'words-b' is disabled") && Logged("extensions: 'words-c' is disabled") && !Logged("extensions: 'words-a' is disabled"));
+            CHECK(Notes() == "mixin;" && Field(frame, "kind") == "'mixed'" && g_onElement);
+        }
+
+        // ---- a reload keeps the declarations, makes the steps again, and drops what waited ----
+        {
+            g_onLoad["reloads"] = [](uint64_t) { LoadGame(); };
+            Create(El("Frame", { { "settled", "yes" }, { "onLoad", "reloads" } }));
+            CHECK(Notes().empty() && g_keptFns.size() == 5);
+            const uint64_t again = Create(El("Frame", { { "mixin", "M" } }));
+            CHECK(Notes() == "mixin;" && Field(again, "kind") == "'mixed'");
+        }
+        CHECK(g_xmlAside == 0 && g_wrongUses == 0 && g_counts->wrong == 0 && g.stack.empty() && g.base == 0 && !g_jump && !g_taint);
+        CHECK(!Logged("words-a: wrong"));
+
+        // The end: the client has no function of the core any more, and none of its tables is used after.
+        g_stage(3);
+        CHECK(!g_onElement && !g_onDone);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0);
+    }
+
+    /// A client whose "xml" table ends before `moments`, or tells no Base: no service, one line, and the rest goes on.
+    void WordsOlder(bool shorter)
+    {
+        if (shorter) g_xmlApi.struct_size = 176;
+        else g_xmlApi.moments = 0x0E;
+        StageWorded("words-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count("is not published") == 1 && Count("host: wxl.xml is not published") == 1 && Logged("words-a: no wxl.xml"));
+        LoadGame();
+        CHECK(!g_onElement && !g_onDone && g_keptFns.empty() && !g_globals.count("WXL_XmlSteps"));
+        g_stage(3);
+        g_stop();
+    }
+
     // ---- an extension given by path ----
 
     int Given(const std::string& path)
@@ -4119,7 +4991,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|xml|xml-short|xml-moments|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -4217,6 +5089,9 @@ int main(int argc, char** argv)
     }
     else if (mode == "client-fault-read-child") ClientFaultChild(false);
     else if (mode == "client-fault-push-child") ClientFaultChild(true);
+    else if (mode == "xml") Words();
+    else if (mode == "xml-short") WordsOlder(true);
+    else if (mode == "xml-moments") WordsOlder(false);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

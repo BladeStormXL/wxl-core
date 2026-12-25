@@ -19,6 +19,11 @@ namespace wxl::host
     bool PublishScript();
     /// wxl.lua-values: over the "lua" table.
     bool PublishLuaValues();
+    /// wxl.xml: over the "xml", "lua", "interface" and "widgets" tables. After PublishInterface.
+    bool PublishXml();
+    /// The files of a glue or of a game interface are about to be read, in a new script state: what waited for the one
+    /// before is dropped, and the core's own script functions for the words are made, before any addon runs.
+    void XmlInterfaceBegins();
     /// wxl.net: over the "net" table.
     bool PublishNet();
     /// wxl.files: over the "files" table.
@@ -60,6 +65,8 @@ namespace wxl::host
     void WithdrawInterface();
     void WithdrawLuaValues();
     void WithdrawScript();
+    /// Gives the element and the done function back: no word runs from here on.
+    void WithdrawXml();
     /// Once in a frame: the extensions hear the end of the script objects that ended since the last one.
     void ScriptFrame();
     void WithdrawNet();

@@ -171,6 +171,38 @@ extern "C"
         void (*execute)(const char* source, const char* name);
     };
 
+    /// An element of an interface file, named by its address: good during the call that gave it and never after.
+    struct ext_xml_node;
+
+    /// The interface files while the client loads them. The functions given to set_element and set_done run as the
+    /// client's own code, the taint of an addon set aside and the collector stopped, and must return. The changes of
+    /// a file and its scripts (set_parsed, set_source, set_name to remove) are slots here.
+    struct ext_xml_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        void*    set_parsed;
+        /* Told of each level loaded into a frame, a region, an animation group or an animation, and once the object is
+           whole. A moment that is not known is to be ignored. */
+        void (*set_element)(void (*fn)(uint32_t moment, uint64_t widget, const ext_xml_node* node));
+        void*    set_source;
+        const char* (*name)(const ext_xml_node* node);
+        const char* (*text)(const ext_xml_node* node);
+        const char* (*attribute)(const ext_xml_node* node, const char* key);
+        int (*attribute_at)(const ext_xml_node* node, uint32_t index, const char** key, const char** value);
+        ext_xml_node* (*parent)(const ext_xml_node* node);
+        ext_xml_node* (*first_child)(const ext_xml_node* node);
+        ext_xml_node* (*next)(const ext_xml_node* node);
+        void*    changes[7]; ///< set_name, set_text, set_attribute, add, copy, move, remove
+        int (*load_template)(uint64_t widget, const char* name);
+        /* These three came after the others: a table of 152 bytes ends before them. */
+        uint64_t (*level_taint)(uint64_t widget);
+        int (*run_with)(uint64_t taint, void (*fn)(void* data), void* data);
+        void (*set_done)(void (*fn)(uint64_t widget, int complete));
+        /* The moments this client tells, a bit (1 << moment) for each. A table of 176 bytes ends before it. */
+        uint32_t moments;
+    };
+
     struct ext_net_api
     {
         uint32_t struct_size;
@@ -238,6 +270,10 @@ static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168
 static_assert(sizeof(ext_widgets_api) == 104 && offsetof(ext_widgets_api, from_script) == 8);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 56);
+static_assert(sizeof(ext_xml_api) == 184 && offsetof(ext_xml_api, set_element) == 16 && offsetof(ext_xml_api, name) == 32 &&
+              offsetof(ext_xml_api, next) == 80 && offsetof(ext_xml_api, load_template) == 144 &&
+              offsetof(ext_xml_api, level_taint) == 152 && offsetof(ext_xml_api, run_with) == 160 &&
+              offsetof(ext_xml_api, set_done) == 168 && offsetof(ext_xml_api, moments) == 176);
 static_assert(sizeof(ext_net_api) == 48);
 static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolver) == 24 &&
               offsetof(ext_files_api, set_provider) == 32);
@@ -250,7 +286,7 @@ namespace wxl::host::client
 
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
-                       kObjectsVersion = 1, kProgressVersion = 1;
+                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1;
 
     /// Flags of ext_progress_desc, and the most bytes the client copies of each of its texts.
     constexpr uint32_t kProgressCancel = 1, kProgressNoTotal = 2;
@@ -269,6 +305,7 @@ namespace wxl::host::client
     inline const ext_files_api*     g_files     = nullptr;
     inline const ext_widgets_api*   g_widgets   = nullptr;
     inline const ext_objects_api*   g_objects   = nullptr;
+    inline const ext_xml_api*       g_xml       = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
 
@@ -326,6 +363,7 @@ namespace wxl::host::client
         g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion);
         g_objects   = Get<ext_objects_api>("objects", kObjectsVersion);
         g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
+        g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
@@ -336,6 +374,7 @@ namespace wxl::host::client
     inline void Release()
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
+        g_xml = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
     }
 
@@ -962,6 +1001,128 @@ namespace wxl::host::client
             if (!g_interface) return;
             const Into into;
             g_interface->execute(source, name);
+        }
+    }
+
+    namespace xml
+    {
+        /// The moments of a level, and the one of the whole object, whose node may be null.
+        constexpr uint32_t kBefore = 1, kAfter = 2, kWhole = 3, kBase = 4;
+        constexpr uint32_t kMoments = 1u << kBefore | 1u << kAfter | 1u << kWhole | 1u << kBase;
+
+        using Element = void (*)(uint32_t moment, uint64_t widget, const ext_xml_node* node);
+        using Done    = void (*)(uint64_t widget, int complete);
+
+        namespace detail
+        {
+            inline Element g_element = nullptr;
+            inline Done    g_done    = nullptr;
+
+            inline void OnElement(uint32_t moment, uint64_t widget, const ext_xml_node* node)
+            {
+                const Back back;
+                if (g_element) g_element(moment, widget, node);
+            }
+            inline void OnDone(uint64_t widget, int complete)
+            {
+                const Back back;
+                if (g_done) g_done(widget, complete);
+            }
+        }
+
+        /// Whether this client tells the four moments above.
+        inline bool HasMoments() { return g_xml && (g_xml->moments & kMoments) == kMoments; }
+
+        /// `fn` hears the moments of each object; null: none, and a load costs the client nothing for it. A call that
+        /// runs goes on to its end.
+        inline void SetElement(Element fn)
+        {
+            if (!g_xml) return;
+            detail::g_element = fn;
+            const Into into;
+            g_xml->set_element(fn ? &detail::OnElement : nullptr);
+        }
+        /// `fn` hears the end of each outermost load, and whether its object is whole and alive. Null: none.
+        inline void SetDone(Done fn)
+        {
+            if (!g_xml) return;
+            detail::g_done = fn;
+            const Into into;
+            g_xml->set_done(fn ? &detail::OnDone : nullptr);
+        }
+
+        // An element, in the call that gave it. None of them touches the script state or the taint.
+        inline const char* Name(const ext_xml_node* node)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->name(node);
+        }
+        inline const char* Text(const ext_xml_node* node)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->text(node);
+        }
+        inline const char* Attribute(const ext_xml_node* node, const char* key)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->attribute(node, key);
+        }
+        inline int AttributeAt(const ext_xml_node* node, uint32_t index, const char** key, const char** value)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->attribute_at(node, index, key, value);
+        }
+        inline ext_xml_node* Parent(const ext_xml_node* node)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->parent(node);
+        }
+        inline ext_xml_node* FirstChild(const ext_xml_node* node)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->first_child(node);
+        }
+        inline ext_xml_node* Next(const ext_xml_node* node)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->next(node);
+        }
+
+        /// Reads the template `name` into `widget` as one more level: a texture, a font string, an animation group or
+        /// an animation, at kBefore or kAfter of this very widget. The element function is entered again before it
+        /// returns. It raises nothing, and leaves the taint as found.
+        inline int LoadTemplate(uint64_t widget, const char* name)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->load_template(widget, name);
+        }
+
+        /// A number for the taint of the level told now, for this very widget: 1 for none, 0 for no answer. The same
+        /// one for the same taint until the client closes.
+        inline uint64_t LevelTaint(uint64_t widget)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->level_taint(widget);
+        }
+        /// Runs fn(data) with the taint of a number LevelTaint answered, from the element and the done function alone.
+        /// What `fn` reads can taint it further; the taint and the stack are put back after it. 0, with `fn` not
+        /// called, for any other number. What runs inside lua::AsOwn or ui::Execute has the taint set aside: neither is
+        /// used under it.
+        inline int RunWith(uint64_t taint, void (*fn)(void*), void* data)
+        {
+            if (!g_xml || !fn) return 0;
+            const lua::detail::Own own{ fn, data };
+            const Into             into;
+            return g_xml->run_with(taint, &lua::detail::OnOwn, const_cast<lua::detail::Own*>(&own));
         }
     }
 
