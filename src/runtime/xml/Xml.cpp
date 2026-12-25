@@ -457,11 +457,12 @@ namespace wxl::runtime::xml
             for (const Said& one : said)
                 if (one.word->when <= WXL_XML_AFTER)
                     Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0, level.object);
+            // Held before the first try: every try of a word is given the same node, which it may compare.
             for (Kept& kept : early)
             {
-                if (Run(kept, 0) != WXL_XML_NOT_YET || !g_host) continue;
+                if (!g_host) return;
                 Hold(kept, tree);
-                g_done.push_back(std::move(kept));
+                if (Run(kept, 0) == WXL_XML_NOT_YET && g_host) g_done.push_back(std::move(kept));
             }
         }
 

@@ -4390,7 +4390,11 @@ namespace
 
     void (*g_mark)(const char*)          = nullptr;
     void (*g_take)(char*, size_t)        = nullptr;
-    struct XmlCounts { int tries, last, refused, taken, denied, wrong; };
+    struct XmlCounts
+    {
+        int         tries, last, refused, taken, denied, wrong;
+        const void *nodes[8], *levels[8];
+    };
     XmlCounts* g_counts = nullptr;
 
     std::string Notes()
@@ -4769,6 +4773,17 @@ namespace
             *g_counts = {};
             Create(Holding({ Anchored("TOP", "$parent.Nowhere") }));
             CHECK(g_counts->tries == 3 && g_counts->last == 1 && Notes().empty());
+            // Every try is given the same node and the same level, the first one included: a word may compare them.
+            const XmlCounts& c = *g_counts;
+            CHECK(c.nodes[0] && c.nodes[0] == c.nodes[1] && c.nodes[1] == c.nodes[2] && c.nodes[0] != c.levels[0]);
+            CHECK(c.levels[0] && c.levels[0] == c.levels[1] && c.levels[1] == c.levels[2]);
+            // Two levels of one widget wait side by side, each with its own.
+            g_xmlTemplates["Lost"] = { Anchored("TOP", "$parent.Nowhere") };
+            *g_counts = {};
+            Create(Holding({ Anchored("TOP", "$parent.Nowhere", { { "inherits", "Lost" } }) }));
+            CHECK(c.tries == 6 && c.last == 2 && Notes().empty());
+            CHECK(c.nodes[0] == c.nodes[2] && c.nodes[2] == c.nodes[4] && c.nodes[1] == c.nodes[3] && c.nodes[3] == c.nodes[5] &&
+                  c.nodes[0] != c.nodes[1]);
 
             // Whole when only the template says it; a child frame is whole, its OnLoad run, before its parent's Done.
             Create(El("Frame", { { "inherits", "Base" } }));

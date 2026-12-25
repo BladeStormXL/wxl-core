@@ -25,6 +25,7 @@ namespace
     struct Counts
     {
         int tries = 0, last = 0, refused = 0, taken = 0, denied = 0, wrong = 0;
+        const void *nodes[8] = {}, *levels[8] = {}; ///< what the first tries of relativeKey were given
     } counts;
 
     void Expect(bool what, const char* said)
@@ -100,6 +101,11 @@ namespace
             call.Append(call.Self().Parent(), value, call.Self(), XmlCall::Once);
         }).HasValue(), "parentArray");
         Expect(xml->Attribute("Region", "Anchors/Anchor", "relativeKey", [](XmlCall& call, std::string_view value) -> bool {
+            if (counts.tries < 8)
+            {
+                counts.nodes[counts.tries]  = call.Node().Raw();
+                counts.levels[counts.tries] = call.Level().Raw();
+            }
             ++counts.tries;
             if (call.Last()) ++counts.last;
             const Widget target = Follow(call, call.Self(), value);
