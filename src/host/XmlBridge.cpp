@@ -331,8 +331,20 @@ namespace
         if (!lua::CheckStack(state, static_cast<int>(work->count) + 16) || !Begin(state, *work)) return 0;
         PushText(state, work->name);
         lua::PushBoolean(state, (work->flags & WXL_XML_CALL_OF_TYPE) != 0);
+        lua::PushBoolean(state, (work->flags & WXL_XML_CALL_LOGS) != 0);
         for (uint32_t i = 0; i < work->count; ++i) Push(state, work->values[i]);
-        if (Ask(state, kCall) == kNumber && lua::ToNumber(state, -1) == 1) work->answer = 1;
+        if (Ask(state, kCall) != kNumber) return 0;
+        if (lua::ToNumber(state, -1) == 1)
+        {
+            work->answer = 1;
+            return 0;
+        }
+        if (!(work->flags & WXL_XML_CALL_LOGS)) return 0;
+        // The error the step caught, read like any answer: the word goes on with the taint it was raised under.
+        lua::RawGetI(state, 1, 2);
+        if (!lua::ToBoolean(state, -1)) return 0;
+        lua::RawGetI(state, 1, 3);
+        xml::MethodRaised(work->widget, work->name, lua::Type(state, -1) == kString ? lua::ToLString(state, -1, nullptr) : nullptr);
         return 0;
     }
 

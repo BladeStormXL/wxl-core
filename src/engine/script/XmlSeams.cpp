@@ -47,7 +47,7 @@
 // What a word does on a widget is raw reads and writes on the widget's table (lua_rawget 0x0084E600, lua_rawset,
 // lua_next 0x0084EF50), with no collection step, so nothing raises but Lua's memory error. A value pushed takes
 // lua_tainted; a tainted value read sets lua_tainted when a scope is open and no closure is marked. A method is
-// called in lua_pcall (0x0084EC50) with the client's error handler.
+// called in lua_pcall (0x0084EC50) with the client's error handler, or without one when the word asks for a line in the log.
 
 #include "engine/script/XmlSeams.hpp"
 
@@ -421,7 +421,9 @@ namespace
         if (!state || !Native<CheckStackFn>(off::lua_checkstack)(state, static_cast<int>(count) + 16)) return 0;
         const int         base = Top(state);
         collector::NoStep quiet(state);
-        gs::RawGetI(state, gs::kRegistryIndex, Native<HandlerRefFn>(off::FrameScript_GetErrorHandlerReference)());
+        const bool        logs = (flags & WXL_XML_CALL_LOGS) != 0;
+        if (logs) gs::PushNil(state);
+        else gs::RawGetI(state, gs::kRegistryIndex, Native<HandlerRefFn>(off::FrameScript_GetErrorHandlerReference)());
         const int handler = Top(state);
         bool      found   = wxl::script::PushWidgetTable(state, widget);
         const int self    = Top(state);
@@ -461,7 +463,14 @@ namespace
         gs::PushValue(state, self);
         for (uint32_t i = 0; i < count; ++i) Push(state, values[i]);
         quiet.End();
-        const int status = gs::PCall(state, static_cast<int>(count) + 1, 0, handler);
+        const int status = gs::PCall(state, static_cast<int>(count) + 1, 0, logs ? 0 : handler);
+        // The taint in place stays the one the error was raised under: lua_pcall puts none back, with a handler or without.
+        if (status != 0 && logs && gs::Context() == state)
+        {
+            const std::string text = gs::Type(state, -1) == 4 ? gs::ToString(state, -1) : "";
+            gs::SetTop(state, base);
+            xml::MethodRaised(widget, method, text.empty() ? nullptr : text.c_str());
+        }
         // The method may have closed the script state: the stack is then another one's.
         if (gs::Context() == state) gs::SetTop(state, base);
         return status == 0 ? 1 : 0;

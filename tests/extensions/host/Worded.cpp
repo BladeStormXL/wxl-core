@@ -145,6 +145,11 @@ namespace
             call.CallOfType(call.Self(), "SetPoint", point, call.Self().Parent());
             order += std::string("typed:") + As(call) + ";";
         }, When::Done).HasValue(), "typed");
+        // The same with its error in the log alone.
+        Expect(xml->Attribute("Region", "logged", [](XmlCall& call, std::string_view point) {
+            const bool done = call.CallOfType(Logged(), call.Self(), "SetPoint", point, call.Self().Parent());
+            order += std::string("logged:") + (done ? "1:" : "0:") + As(call) + ";";
+        }, When::Done).HasValue(), "logged");
         // A method that is not there; an array read without a scope; a field that is no widget.
         Expect(xml->Attribute("Frame", "odd", [](XmlCall& call, std::string_view) {
             const Widget self = call.Self();

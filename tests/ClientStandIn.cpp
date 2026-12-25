@@ -906,17 +906,23 @@ namespace
             [](const Args& a) {
                 Value method = a[3].boolean ? fakelua::Nil() : RawRead(a[1], a[2]);
                 if (method.type != 6) method = IndexOf(a[1]).type == 5 ? RawRead(IndexOf(a[1]), a[2]) : fakelua::Nil();
-                Answer(a, fakelua::Boolean(false));
+                Answer(a, fakelua::Number(0));
                 if (method.type != 6) return true;
                 const auto*       fn    = static_cast<const ScriptFn*>(method.function);
                 const char* const taint = g_taint;
                 if (fn->taint) g_taint = fn->taint;
                 Args passed{ a[1] };
-                passed.insert(passed.end(), a.begin() + 4, a.end());
+                passed.insert(passed.end(), a.begin() + 5, a.end());
                 const bool returned = fn->body(passed);
+                if (!returned && a[4].boolean)
+                {
+                    // Caught: what the step writes after it is written under the taint the error was raised under.
+                    RawWrite(a[0], fakelua::Number(2), fakelua::Boolean(true));
+                    RawWrite(a[0], fakelua::Number(3), fakelua::String("Test.lua:9: the method raised"));
+                }
                 g_taint = taint;
                 if (returned) Answer(a, fakelua::Number(1));
-                return returned;
+                return returned || a[4].boolean;
             },
         };
         const Value table = fakelua::NewTable();
@@ -4855,6 +4861,14 @@ namespace
             const size_t handled = g_handled.size();
             Create(Holding({ Anchored("TOP", "$parent") }));
             CHECK(g_handled.size() == handled + 1 && Notes() == "anchor:clean;failed;" && !Logged("words-a' is disabled"));
+            // Asked to be logged: one line with the widget, the method and the text, and the client is told nothing.
+            Create(Holding({ El("Texture", { { "logged", "x" } }) }));
+            CHECK(g_handled.size() == handled + 1 && Notes() == "logged:0:clean;");
+            CHECK(Count("xml: SetPoint of a Texture raised a script error: Test.lua:9: the method raised") == 1);
+            // An addon's method that raises: the word goes on as the addon's.
+            fakelua::Set(g_typeMethods, S("SetPoint"), Method("x", "AddonA", true));
+            Create(Holding({ El("Texture", { { "logged", "x" } }) }));
+            CHECK(g_handled.size() == handled + 1 && Notes() == "logged:0:tainted;" && !Logged("words-a' is disabled"));
             fakelua::Set(g_typeMethods, S("SetPoint"), stock);
             // No memory for one push: the word is not done, one line says so, nothing jumps over the extension.
             g.failAt = g.allocations + 1;

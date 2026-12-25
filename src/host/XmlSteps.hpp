@@ -11,8 +11,10 @@ namespace wxl::host
     // the taint of the code when it goes through a register, and stores a constant of the source with none.
     // The nil read last is an answer too: one an addon wrote tells its taint to who reads it.
     // getmetatable answers what a `__metatable` hides behind: such a table is not walked further.
+    // The last one calls a method. Asked to, it catches the error the method raises and hands it out in out[2], its text in
+    // out[3], both written after the method: the taint the error was raised under goes with them.
     inline constexpr const char* kXmlSteps = R"lua(
-local rawget, rawset, rawequal, next, type, getmetatable = rawget, rawset, rawequal, next, type, getmetatable
+local rawget, rawset, rawequal, next, type, getmetatable, pcall = rawget, rawset, rawequal, next, type, getmetatable, pcall
 WXL_XmlSteps = {
     function(out, t, key)
         local value = rawget(t, key)
@@ -62,7 +64,7 @@ WXL_XmlSteps = {
         answer = 1
         out[1] = answer
     end,
-    function(out, t, name, ofType, ...)
+    function(out, t, name, ofType, catches, ...)
         local method, answer
         if not ofType then method = rawget(t, name) end
         if type(method) ~= "function" then
@@ -73,7 +75,16 @@ WXL_XmlSteps = {
         answer = 0
         out[1] = answer
         if type(method) ~= "function" then return end
-        method(t, ...)
+        if catches then
+            local ran, text = pcall(method, t, ...)
+            if not ran then
+                local raised = not ran
+                out[2], out[3] = raised, text
+                return
+            end
+        else
+            method(t, ...)
+        end
         answer = 1
         out[1] = answer
     end,
