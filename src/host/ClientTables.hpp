@@ -258,6 +258,39 @@ extern "C"
         int (*is_cancelled)(uint64_t handle);
         int (*close)(uint64_t handle);
     };
+
+    /// One entry of a character's list, and one of its whole look: `option` 0 stands for the choice's own.
+    struct ext_look_choice
+    {
+        uint32_t option;
+        uint32_t choice;
+    };
+
+    /// Where a subject is. Without a character of it (`drawn` 0) all but `revision` is 0, the count of its list too.
+    struct ext_look_state
+    {
+        uint32_t revision;
+        uint32_t shown_revision; ///< 0 for a character of a 3.3.5 model, and until a new one shows its first look
+        uint32_t drawn;
+        uint32_t newer; ///< it is drawn with one of the newer models, which alone take a list
+        uint32_t model;
+        uint32_t race, sex, class_id;
+        uint32_t set_count;
+        uint32_t kept_count;
+    };
+
+    /// The lists of choices of the players' newer models, by subject: a player's GUID, or 0 for the creation screen.
+    struct ext_looks_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint32_t (*set)(uint64_t subject, const ext_look_choice* choices, uint32_t count);
+        uint32_t (*clear)(uint64_t subject);
+        int (*state)(uint64_t subject, ext_look_state* out, uint32_t size);
+        uint32_t (*list)(uint64_t subject, ext_look_choice* out, uint32_t* fates, uint32_t capacity);
+        uint32_t (*shown)(uint64_t subject, ext_look_choice* out, uint32_t capacity);
+        void (*set_shown)(void (*fn)(uint64_t subject, uint32_t revision));
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -279,6 +312,11 @@ static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolve
               offsetof(ext_files_api, set_provider) == 32);
 static_assert(sizeof(ext_progress_desc) == 40 && offsetof(ext_progress_desc, total) == 32);
 static_assert(sizeof(ext_progress_api) == 40 && offsetof(ext_progress_api, close) == 32);
+static_assert(sizeof(ext_look_choice) == 8 && offsetof(ext_look_choice, choice) == 4);
+static_assert(sizeof(ext_look_state) == 40 && offsetof(ext_look_state, newer) == 12 &&
+              offsetof(ext_look_state, class_id) == 28 && offsetof(ext_look_state, kept_count) == 36);
+static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 && offsetof(ext_looks_api, state) == 24 &&
+              offsetof(ext_looks_api, shown) == 40 && offsetof(ext_looks_api, set_shown) == 48);
 
 namespace wxl::host::client
 {
@@ -286,11 +324,17 @@ namespace wxl::host::client
 
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
-                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1;
+                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1;
 
     /// Flags of ext_progress_desc, and the most bytes the client copies of each of its texts.
     constexpr uint32_t kProgressCancel = 1, kProgressNoTotal = 2;
     constexpr size_t   kProgressText   = 8192;
+
+    /// The longest list of "looks", the subject of its creation screen, and what becomes of an entry of a list.
+    constexpr uint32_t kLookChoicesMax = 64;
+    constexpr uint64_t kLookCreation   = 0;
+    constexpr uint32_t kLookKept = 0, kLookUnknownChoice = 1, kLookOtherModel = 2, kLookOptionMismatch = 3,
+                       kLookDuplicateOption = 4, kLookNeedsChoice = 5, kLookNotJudged = 255;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -306,6 +350,7 @@ namespace wxl::host::client
     inline const ext_widgets_api*   g_widgets   = nullptr;
     inline const ext_objects_api*   g_objects   = nullptr;
     inline const ext_xml_api*       g_xml       = nullptr;
+    inline const ext_looks_api*     g_looks     = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
 
@@ -365,6 +410,7 @@ namespace wxl::host::client
         g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
+        g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
@@ -374,7 +420,7 @@ namespace wxl::host::client
     inline void Release()
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
-        g_xml = nullptr;
+        g_xml = nullptr, g_looks = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
     }
 
@@ -1137,6 +1183,14 @@ namespace wxl::host::client
                 const Back back;
                 return g_receive ? g_receive(opcode, time, body, size) : 0;
             }
+
+            inline void (*g_characterCreate)() = nullptr;
+
+            inline void OnCharacterCreate()
+            {
+                const Back back;
+                if (g_characterCreate) g_characterCreate();
+            }
         }
 
         inline uint32_t FirstOpcode()
@@ -1167,6 +1221,15 @@ namespace wxl::host::client
             if (!g_net) return 0;
             const Into into;
             return g_net->send(opcode, body, size);
+        }
+        /// `fn` is called when the client is about to ask for a new character, before its own message is built: one
+        /// sent from it goes first. The client gives up after it when it is not connected. Null: none.
+        inline void SetCharacterCreate(void (*fn)())
+        {
+            if (!g_net) return;
+            detail::g_characterCreate = fn;
+            const Into into;
+            g_net->set_character_create(fn ? &detail::OnCharacterCreate : nullptr);
         }
     }
 
@@ -1311,6 +1374,64 @@ namespace wxl::host::client
             if (!table) return 0;
             const Into into;
             return table->close(handle);
+        }
+    }
+
+    namespace looks
+    {
+        namespace detail
+        {
+            inline void (*g_shown)(uint64_t subject, uint32_t revision) = nullptr;
+
+            inline void OnShown(uint64_t subject, uint32_t revision)
+            {
+                const Back back;
+                if (g_shown) g_shown(subject, revision);
+            }
+        }
+
+        /// The list's revision; 0 when the client has no newer looks, or has not read its tables yet.
+        inline uint32_t Set(uint64_t subject, const ext_look_choice* choices, uint32_t count)
+        {
+            if (!g_looks) return 0;
+            const Into into;
+            return g_looks->set(subject, choices, count);
+        }
+        /// The subject's revision; 0 for one that never had a list.
+        inline uint32_t Clear(uint64_t subject)
+        {
+            if (!g_looks) return 0;
+            const Into into;
+            return g_looks->clear(subject);
+        }
+        inline bool State(uint64_t subject, ext_look_state& out)
+        {
+            out = ext_look_state{};
+            if (!g_looks) return false;
+            const Into into;
+            return g_looks->state(subject, &out, sizeof out) != 0;
+        }
+        /// The count of the list; at most `capacity` entries and fates are written, each to a place that may be null.
+        inline uint32_t List(uint64_t subject, ext_look_choice* out, uint32_t* fates, uint32_t capacity)
+        {
+            if (!g_looks) return 0;
+            const Into into;
+            return g_looks->list(subject, out, fates, capacity);
+        }
+        /// The same for the whole look, one choice an option; 0 without a character of a newer model.
+        inline uint32_t Shown(uint64_t subject, ext_look_choice* out, uint32_t capacity)
+        {
+            if (!g_looks) return 0;
+            const Into into;
+            return g_looks->shown(subject, out, capacity);
+        }
+        /// `fn` is told each look shown whole, between two frames, never from inside Set or Clear. Null: none.
+        inline void SetShown(void (*fn)(uint64_t subject, uint32_t revision))
+        {
+            if (!g_looks) return;
+            detail::g_shown = fn;
+            const Into into;
+            g_looks->set_shown(fn ? &detail::OnShown : nullptr);
         }
     }
 }

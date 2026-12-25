@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The wxl.net service's table: who holds which opcode, the lines of its log, what a disabled extension gives back.
+// The wxl.net service's table: who holds which opcode and who is called before a character is asked for, the lines of
+// its log, what a disabled extension gives back.
 // The connection itself is the host's (Host).
 
 #include "runtime/net/Messages.hpp"
 
 #include "common/Log.hpp"
 #include "runtime/extensions/Services.hpp"
+#include "wxl/Core.hpp"
 #include "wxl/abi/Plugin.h"
 
 namespace wxl::runtime::net
 {
     namespace
     {
-        Handlers    g_handlers;
-        const Host* g_host = nullptr;
+        Handlers       g_handlers;
+        CreateHandlers g_createHandlers;
+        const Host*    g_host = nullptr;
 
         struct Delivery
         {
@@ -26,6 +29,14 @@ namespace wxl::runtime::net
         {
             auto* d = static_cast<Delivery*>(context);
             d->handler->fn(d->handler->user, d->message->opcode, d->time, d->message->body, d->message->size);
+        }
+
+        /// An exception ends here and goes on as the fault the owners' guard catches: the function is the
+        /// extension's bare one, and in 32 bits an exception that nothing catches on its way ends the process.
+        void CallCreateHandler(void* context)
+        {
+            const auto& held = *static_cast<const CreateHandler*>(context);
+            wxl::detail::Boundary([&held] { held.fn(held.user); });
         }
 
         uint32_t __cdecl ApiFirstOpcode() { return g_handlers.First(); }
@@ -57,8 +68,18 @@ namespace wxl::runtime::net
             return g_host->send(opcode, data, size);
         }
 
+        int __cdecl ApiSetCharacterCreate(WXL_NetCreateHandler handler, void* user)
+        {
+            const owners::Id owner  = owners::Current();
+            const int        status = g_createHandlers.Set(owner, handler, user);
+            if (status == WXL_OK)
+                WLOG_INFO("net: %s is %s before each new character asked of the server", owners::Name(owner),
+                          handler ? "called" : "no longer called");
+            return status;
+        }
+
         const WXL_NetApi g_api = { sizeof(WXL_NetApi), WXL_NET_API_VERSION, &ApiFirstOpcode, &ApiSetHandler,
-                                   &ApiClearHandler, &ApiConnected, &ApiSend };
+                                   &ApiClearHandler, &ApiConnected, &ApiSend, &ApiSetCharacterCreate };
     }
 
     void SetFirst(uint32_t first) { g_handlers.SetFirst(first); }
@@ -72,12 +93,22 @@ namespace wxl::runtime::net
         WLOG_INFO_ONCE("net: first message past the client's table (0x%X) handled", message.opcode);
     }
 
+    void CharacterCreating()
+    {
+        for (const owners::Id owner : g_createHandlers.Owners())
+        {
+            CreateHandler held;
+            if (g_createHandlers.Find(owner, held)) owners::Call(owner, "a character creation handler", &CallCreateHandler, &held);
+        }
+    }
+
     void Unbind() { g_host = nullptr; }
 
     void Publish(const Host* host)
     {
         g_host = host;
         owners::OnDisable("message handlers", [](owners::Id owner) { return g_handlers.DropOwner(owner); });
+        owners::OnDisable("character creation handlers", [](owners::Id owner) { return g_createHandlers.DropOwner(owner); });
         extensions::PublishInterface(WXL_NET_API_NAME, WXL_NET_API_VERSION, const_cast<WXL_NetApi*>(&g_api));
     }
 }

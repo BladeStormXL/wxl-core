@@ -40,6 +40,13 @@ namespace wxl::host
     /// extensions are unloaded, before the client's tables are let go.
     void WithdrawProgress();
 
+    /// wxl.character-look: over the "looks" table. Before the first extension loads: of two services of one name and
+    /// version, the one published first is the one found.
+    bool PublishLooks();
+    /// The client tells no look any more, and the service answers 0 from here on. After the extensions are unloaded,
+    /// before the client's tables are let go: the lists still set go with those.
+    void WithdrawLooks();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

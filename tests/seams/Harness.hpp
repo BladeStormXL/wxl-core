@@ -96,6 +96,7 @@ namespace harness
     void CheckInterface();
     void CheckLuaValues();
     void CheckFiles();
+    void CheckCharacterCreate();
 
     /// The client's image, as Wow.exe holds it: this test is linked at the client's image base without relocation
     /// (tests/CMakeLists.txt), so this array covers the client globals the seams read and the addresses of the

@@ -74,6 +74,22 @@ target_link_libraries(wxl-lua-values-test PRIVATE wxl_common WarcraftXL::sdk)
 target_compile_definitions(wxl-lua-values-test PRIVATE ${WXL_DEFS})
 add_test(NAME lua-values COMMAND wxl-lua-values-test)
 
+# --- the net service: opcodes, owners, message framing, and who is called before a new character; a DLL that throws ---
+wxl_add_extension(wxl-test-asks
+    SOURCES extensions/Asks.cpp
+    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/built-net/wxl-test-asks")
+add_executable(wxl-net-test
+    NetTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/runtime/net/Messages.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/net/NetService.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/extensions/Services.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp")
+target_include_directories(wxl-net-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(wxl-net-test PRIVATE wxl_common WarcraftXL::sdk)
+target_compile_definitions(wxl-net-test PRIVATE ${WXL_DEFS})
+add_dependencies(wxl-net-test wxl-test-asks)
+add_test(NAME net COMMAND wxl-net-test "$<TARGET_FILE:wxl-test-asks>")
+
 # --- a host that links the common part: the stages called by hand, the SDK's examples without a hook or a client
 # address loaded, events sent, an extension that faults and one that throws disabled while the host goes on, a DLL
 # of the other architecture refused. The x86 core is the 32-bit client's DLL; this host is the x64 one.
@@ -149,21 +165,33 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-test-windowed
             SOURCES extensions/host/Windowed.cpp
             OUTPUT_DIRECTORY "${client_built}/wxl-test-windowed")
+        # wxl.character-look: an extension over the C table, told by the test what to do.
+        wxl_add_extension(wxl-test-looked
+            SOURCES extensions/host/Looked.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-looked")
         add_executable(wxl-client-stand-in ClientStandIn.cpp)
         target_include_directories(wxl-client-stand-in PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
-                         wxl-storage wxl-test-worded wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed wxl-test-current)
+                         wxl-storage wxl-test-worded wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
+                         wxl-test-looked wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
+        set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
+            "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
         foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
                      entities-client-fault refused missing older settings storage storage-end storage-older
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
-                     progress-none unload-fault client-fault xml xml-short xml-moments given)
+                     progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-short
+                     xml-moments given)
+            set(given_extension "${WXL_TEST_EXTENSION}")
+            if(mode STREQUAL "looks-given")
+                set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")
+            endif()
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"
                              "${CMAKE_CURRENT_BINARY_DIR}/built/current" "${CMAKE_CURRENT_BINARY_DIR}/scratch-client-${mode}"
-                             "${WXL_TEST_EXTENSION}")
+                             "${given_extension}")
             set_tests_properties(extension-host-${mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
         endforeach()
     endif()
@@ -237,13 +265,6 @@ target_include_directories(wxl-objects-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(wxl-objects-test PRIVATE WarcraftXL::sdk)
 target_compile_definitions(wxl-objects-test PRIVATE ${WXL_DEFS})
 add_test(NAME objects COMMAND wxl-objects-test)
-
-# --- the net service's opcodes, owners and message framing --------------------------------------
-add_executable(wxl-net-test NetTest.cpp "${PROJECT_SOURCE_DIR}/src/runtime/net/Messages.cpp")
-target_include_directories(wxl-net-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(wxl-net-test PRIVATE WarcraftXL::sdk)
-target_compile_definitions(wxl-net-test PRIVATE ${WXL_DEFS})
-add_test(NAME net COMMAND wxl-net-test)
 
 # --- the progress window: top-left placement, updates, the cancel latch, Close ------------------
 add_executable(wxl-progress-test ProgressTest.cpp "${PROJECT_SOURCE_DIR}/src/runtime/ui/ProgressDialog.cpp")
@@ -388,6 +409,7 @@ add_executable(wxl-seams-test
     seams/InterfaceCheck.cpp
     seams/LuaValuesCheck.cpp
     seams/FilesCheck.cpp
+    seams/CharacterCreateCheck.cpp
     "${PROJECT_SOURCE_DIR}/src/client/CGObject_C/Lifetime.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGObject_C/LifetimeThunks.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGUnit_C/Damage.cpp"
@@ -395,6 +417,7 @@ add_executable(wxl-seams-test
     "${PROJECT_SOURCE_DIR}/src/client/CGUnit_C/DeathAndName.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CGChat/Chat.cpp"
     "${PROJECT_SOURCE_DIR}/src/client/CWorldScene/World.cpp"
+    "${PROJECT_SOURCE_DIR}/src/client/ClientConnection/CharacterCreate.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/events/Event.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
     "${PROJECT_SOURCE_DIR}/src/engine/script/InterfaceSeams.cpp"
@@ -405,7 +428,10 @@ add_executable(wxl-seams-test
     "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     "${PROJECT_SOURCE_DIR}/src/runtime/objects/Objects.cpp"
-    "${PROJECT_SOURCE_DIR}/src/runtime/objects/Lifetime.cpp")
+    "${PROJECT_SOURCE_DIR}/src/runtime/objects/Lifetime.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/net/Messages.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/net/NetService.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/extensions/Services.cpp")
 target_include_directories(wxl-seams-test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
 target_link_libraries(wxl-seams-test PRIVATE wxl_common WarcraftXL::game)
 target_compile_definitions(wxl-seams-test PRIVATE ${WXL_DEFS})
