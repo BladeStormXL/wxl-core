@@ -232,6 +232,9 @@ namespace
         g_slotOf.erase(found);
     }
 
+    void (*g_objectGone)(void* object) = nullptr;
+    void (*g_stateEnded)()             = nullptr;
+
     RegisterFn             g_origRegister   = nullptr;
     RegisterFn             g_origUnregister = nullptr;
     DestroyFn              g_origDestroy    = nullptr;
@@ -252,12 +255,14 @@ namespace
 
     void __fastcall DestroyDetour(void* object, void*)
     {
+        if (g_objectGone) g_objectGone(object);
         Ended(object);
         g_origDestroy(object);
     }
 
     void* __fastcall DeleteDetour(void* object, void*, unsigned flags)
     {
+        if (g_objectGone) g_objectGone(object);
         Ended(object);
         return g_origDelete(object, flags);
     }
@@ -554,6 +559,7 @@ namespace
     void ForgetState()
     {
         script::InterfaceEnded();
+        if (g_stateEnded) g_stateEnded();
         // Every object ends with its script state, held or not: the userdata left are not objects any more.
         for (const auto& [number, object] : g_objects) script::ObjectEnded(uint64_t(g_state) << 32 | number);
         g_objects.clear();
@@ -1068,6 +1074,27 @@ namespace
 
 namespace wxl::script
 {
+    uint64_t WidgetOf(void* object)
+    {
+        if (!object) return 0;
+        // The registration makes a table and a reference: no step, so no finalizer of a script, runs in it.
+        if (Field<int32_t>(object, kRegistered) == 0 && gs::Context())
+        {
+            const collector::NoStep quiet(gs::Context());
+            Native<RegisterFn>(off::FrameScript_Object::RegisterScriptObject)(object, nullptr);
+        }
+        return HandleOf(object);
+    }
+
+    void* ObjectOfWidget(uint64_t widget) { return ObjectOf(widget); }
+
+    bool PushWidgetTable(void* state, uint64_t widget) { return PushWidget(state, widget) != 0; }
+
+    uint64_t WidgetAtIndex(void* state, int index) { return gs::Type(state, index) == gs::kTypeTable ? WidgetAt(state, index) : 0; }
+
+    void OnObjectGone(void (*gone)(void* object)) { g_objectGone = gone; }
+    void OnStateEnded(void (*ended)()) { g_stateEnded = ended; }
+
     bool InstallScriptSeams()
     {
         static_assert(off::FrameScript_Object::RegisterScriptObject == 0x00819880 &&
