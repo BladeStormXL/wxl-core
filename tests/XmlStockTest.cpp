@@ -646,6 +646,7 @@ namespace
     {
         auto* const level = static_cast<Node*>(node);
         Widget&     frame = New(level->name, static_cast<Widget*>(parent));
+        frame.name = Said(level, "name");
         FrameLoad(frame, level);
         Detour<LoadDetourFn>("CSimpleFrame::PostLoadXML")(&frame, nullptr, node, nullptr);
         return &frame;
@@ -1128,11 +1129,12 @@ int main(int argc, char** argv)
         Create(El("Frame", {}, { El("Animations", {}, { El("AnimationGroup", { { "inherits", "GT, GT2, Missing" } },
                                     { El("KeyValues", {}, { El("KeyValue", { { "key", "own" }, { "value", "x" } }) }) }) }) }));
         Widget& group = g_widgets.back();
-        // GT by the client, GT2 and what it inherits by the word, each level with the taint of its template; a name
+        // GT by the client, GT2 and what it inherits by the word, each level with the taint of its template, or of the level
+        // that asks for it when the template is the client's: GT3 is read for the addon's GT2. A name
         // that is no template is refused. Both templates are free again.
         CHECK(g_taken == 1 && g_denied == 1 && Field(group, "kind") == "mixed" && Field(group, "second") == "yes" &&
               Field(group, "third") == "yes" && Field(group, "own") == "x");
-        CHECK(TaintOf(group, "second") == "AddonA" && TaintOf(group, "third") == "clean" && TaintOf(group, "own") == "clean" &&
+        CHECK(TaintOf(group, "second") == "AddonA" && TaintOf(group, "third") == "AddonA" && TaintOf(group, "own") == "clean" &&
               taint::Now().tainted == nullptr && taint::Now().expected == 0);
         CHECK(!g_templates["GT2"].busy && !g_templates["GT3"].busy && xml::OpenLevels() == 0);
         // A template another extension keeps under a name of its own, turned in its handlers of the client's two
@@ -1188,14 +1190,33 @@ int main(int argc, char** argv)
         CHECK(g_radiusSaid == "7/tainted" && g_order.find("settled:AddonA;") != std::string::npos);
         CHECK(taint::Now().tainted == nullptr && taint::Now().expected == 0);
 
-        // A template of the client inherited by an addon's file: the client reads that level as its own, and so do
-        // the words; made by an addon's script (a tainted closure being called), everything is the addon's.
+        // A template of the client inherited by a frame of an addon's file: the client puts the taint aside for that level
+        // and reads it as its own, and so do the words. The same when a script of the addon makes the frame: the C function it
+        // calls runs with the taint in place and no closure marked (OP_CALL, 0x00858968).
+        const taint::State addonScript{ "AddonA", 1, 0 };
         g_templates["Stock"] = Template{ El("Frame", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "stock" }, { "value", "x" } }) }) }),
                                          nullptr, false };
-        Widget& theirs = Create(El("Frame", { { "inherits", "Stock" } }, { keys }), addonFile);
-        CHECK(TaintOf(theirs, "stock") == "clean" && TaintOf(theirs, "own") == "AddonA");
-        Widget& scripted = Create(El("Frame", { { "inherits", "Stock" } }, { keys }), taint::State{ "AddonA", 1, 1 });
-        CHECK(TaintOf(scripted, "stock") == "AddonA" && TaintOf(scripted, "own") == "AddonA");
+        for (const taint::State& in : { addonFile, addonScript })
+        {
+            Widget& theirs = Create(El("Frame", { { "inherits", "Stock" } }, { El("KeyValues", {}, { El("KeyValue", { { "key", "own" }, { "value", "x" } }) }) }), in);
+            CHECK(TaintOf(theirs, "stock") == "clean" && TaintOf(theirs, "own") == "AddonA");
+        }
+        // Into a texture, a group and an animation the client reads its template with the taint in place: the level is the
+        // addon's, in its file, in what its script makes, and in one more template a word asks for. In a file of the client the
+        // same templates are clean.
+        g_templates["StockArt"]  = Template{ El("Texture", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "stock" }, { "value", "x" } }) }) }), nullptr, false };
+        g_templates["StockMove"] = Template{ El("AnimationGroup", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "stock" }, { "value", "x" } }) }) }), nullptr, false };
+        g_templates["StockMore"] = Template{ El("AnimationGroup", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "more" }, { "value", "x" } }) }) }), nullptr, false };
+        g_templates["StockStep"] = Template{ El("Alpha", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "stock" }, { "value", "x" } }) }) }), nullptr, false };
+        for (const taint::State& in : { addonFile, addonScript, kClean })
+        {
+            const std::string whose = in.tainted ? "AddonA" : "clean";
+            Create(El("Frame", {}, { El("Animations", {}, { El("AnimationGroup", { { "inherits", "StockMove, StockMore" } }, { El("Alpha", { { "inherits", "StockStep" } }) }) }),
+                                     El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "StockArt" } }) }) }) }), in);
+            const size_t count = g_widgets.size();
+            CHECK(TaintOf(g_widgets[count - 1], "stock") == whose && TaintOf(g_widgets[count - 2], "stock") == whose &&
+                  TaintOf(g_widgets[count - 3], "stock") == whose && TaintOf(g_widgets[count - 3], "more") == whose);
+        }
         taint::Set(kClean);
 
         // An element written inside an addon's template is the addon's at any depth. The client reads the template of a
@@ -1221,14 +1242,14 @@ int main(int argc, char** argv)
         CHECK(TaintOf(g_widgets[g_widgets.size() - 2], "inner") == "AddonA" && TaintOf(g_widgets.back(), "inner") == "AddonA" &&
               taint::Now().tainted == nullptr);
         // Inside a template of the client the taint in place says it: none for a frame, whoever makes it, and the
-        // addon's for a texture of its file. The template's own level is clean on both.
+        // addon's for a texture of its file, the template's own level included.
         g_templates["StockPanel"]  = Template{ El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", {}, { inner() }) }) }) }), nullptr, false };
         g_templates["StockMoving"] = Template{
             El("Texture", {}, { keys, El("Animations", {}, { El("AnimationGroup", {}, { inner() }) }) }), nullptr, false };
         Create(El("Frame", { { "inherits", "StockPanel" } }), addonFile);
         CHECK(TaintOf(g_widgets.back(), "inner") == "clean");
         Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "StockMoving" } }) }) }) }), addonFile);
-        CHECK(TaintOf(g_widgets.back(), "inner") == "AddonA" && TaintOf(g_widgets[g_widgets.size() - 2], "own") == "clean" &&
+        CHECK(TaintOf(g_widgets.back(), "inner") == "AddonA" && TaintOf(g_widgets[g_widgets.size() - 2], "own") == "AddonA" &&
               taint::Now().tainted == addonFile.tainted);
         taint::Set(kClean);
 

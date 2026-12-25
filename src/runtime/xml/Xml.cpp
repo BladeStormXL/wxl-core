@@ -4,6 +4,7 @@
 
 #include "common/Log.hpp"
 #include "runtime/script/Interface.hpp"
+#include "runtime/script/Script.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -105,6 +106,7 @@ namespace wxl::runtime::xml
             const Word* word  = nullptr;
             Call*       outer = nullptr;
             void*       object = nullptr; ///< at Base and After: the object of the level
+            uint64_t    taint  = 0;       ///< the security of the level
             int         answer = WXL_XML_HANDLED;
         };
 
@@ -385,6 +387,7 @@ namespace wxl::runtime::xml
             call.head.user       = word->user;
             call.word            = word;
             call.object          = object;
+            call.taint           = taint;
             g_host->Run(taint, leaks, &Enter, &call);
             return call.answer;
         }
@@ -699,33 +702,18 @@ namespace wxl::runtime::xml
             return g_host->CallMethod(widget, method, values, count, flags) ? 1 : 0;
         }
 
-        /// The words of the template `name` for the object, the templates it inherits first. False when it cannot be
-        /// taken.
-        bool ExtraLevel(void* object, uint64_t widget, const char* name, int depth)
+        /// The words of the template `name` for the object, the one it inherits first. `asked`: the security of the level that
+        /// asks for it. False when it cannot be taken.
+        bool ExtraLevel(void* object, uint64_t widget, const char* name, uint64_t asked, int depth)
         {
             uint64_t    taint = 0;
             void* const node  = g_host->TemplateTake(name, &taint);
             if (!node) return false;
-            if (depth < 16)
-                if (const char* inherits = g_host->NodeAttribute(node, "inherits"))
-                {
-                    // The text is the node's: the names are copied before a word runs.
-                    std::vector<std::string> names;
-                    std::string              one;
-                    for (const char* at = inherits;; ++at)
-                    {
-                        if (*at && *at != ' ' && *at != ',')
-                        {
-                            one += *at;
-                            continue;
-                        }
-                        if (!one.empty()) names.push_back(std::move(one));
-                        one.clear();
-                        if (!*at) break;
-                    }
-                    for (const std::string& base : names)
-                        if (g_host && g_host->WidgetAlive(widget)) ExtraLevel(object, widget, base.c_str(), depth + 1);
-                }
+            // A template of the client is read as whoever asks for it.
+            if (!taint) taint = asked;
+            // The whole text is one name, as for the client. It is the node's own: copied before a word runs.
+            const char* const inherits = depth < 16 ? g_host->NodeAttribute(node, "inherits") : nullptr;
+            if (inherits && *inherits) ExtraLevel(object, widget, std::string(inherits).c_str(), taint, depth + 1);
             // A word of an inherited template may have ended the widget.
             if (g_host && g_alive && g_host->WidgetAlive(widget))
             {
@@ -757,7 +745,7 @@ namespace wxl::runtime::xml
                 g_extra           = outer;
                 return loaded ? 1 : 0;
             }
-            return ExtraLevel(object, call->widget, name, 0) ? 1 : 0;
+            return ExtraLevel(object, call->widget, name, g_running->taint, 0) ? 1 : 0;
         }
 
         const WXL_XmlApi g_api = {
@@ -958,6 +946,24 @@ namespace wxl::runtime::xml
         g_whole.clear();
         g_done.clear();
         g_marks.clear();
+    }
+
+    void MethodRaised(uint64_t widget, const char* method, const char* text)
+    {
+        const WXL_ScriptApi* const script = script::Api();
+        const char* const          type   = script->WidgetType(widget);
+        // One without a name is placed by the nearest parent that has one.
+        std::string who   = std::string("a ") + (type ? type : "widget that is gone");
+        bool        named = false;
+        char        name[128];
+        uint64_t    at = widget;
+        for (int up = 0; at && !named && up < 16; ++up, at = script->WidgetParent(at))
+            if (script->WidgetName(at, name, sizeof name))
+            {
+                who += (up ? std::string(" in '") : std::string(" '")) + name + "'";
+                named = true;
+            }
+        TellOnce(std::string(method) + " of " + who + " raised a script error: " + (text ? text : "?"));
     }
 
     uint32_t Words() { return g_alive; }

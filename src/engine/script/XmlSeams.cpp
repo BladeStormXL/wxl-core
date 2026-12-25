@@ -33,11 +33,13 @@
 // `__newindex` raises, a frame made under a script's pcall) returns to none of these functions. Each detour has a Mark on the
 // stack while the client's function runs: the registry finds the ones jumped over by it.
 //
-// Security. CSimpleFrame::LoadXML sets lua_tainted to the template's taint around its level (0x00493377) and puts
-// the one it found back before the release (0x004933B0); textures, font strings and animations read a template with
-// the taint in place. A word runs with the taint the template was stored with in every case, kept from the acquire;
-// the element's own level with the one in place when it began, unless the element is written inside a template of an
-// addon: what that template writes is the addon's at any depth, the animations of a texture's template included.
+// Security. CSimpleFrame::LoadXML sets lua_tainted to the template's taint around its level (0x00493377) unless a tainted
+// closure is being called (0x0049336E), and puts the one it found back before the release (0x004933B0); textures, font strings
+// and animations read a template with the taint in place. A word runs with the taint the template was stored with, kept from
+// the acquire, when it has one, at any depth inside it: the animations of a texture's template included. A template of the
+// client has none: its level is read with the taint in place when it begins, which is none for a frame and the addon's for a
+// texture or an animation of an addon's file or script. So is the element's own level. A C function called by an addon's script
+// runs with lua_tainted set and lua_taintedclosure 0 (OP_CALL clears it, 0x00858968).
 //
 // A node (XMLNode): parent +0x04, first child +0x08, name +0x14, text +0x18, attributes count +0x24 and array +0x28
 // of 0x18 bytes each, name +0x08 and value +0x14, next sibling +0x34 (XMLNode::GetAttributeByName 0x00814730).
@@ -162,13 +164,13 @@ namespace
     }
 
     /// The taint of a template an addon stored holds for the template and for every element inside it. A template of
-    /// the client says it for its own level alone: an element inside it has the taint in place, which is none where
-    /// the client put it aside (the level of a frame's template) and the one of the file or the script elsewhere.
+    /// the client has none to give: its level, as an element inside it, has the taint in place, which is none where the client
+    /// put it aside (the level of a frame's template) and the one of the file or the script elsewhere.
     bool LevelTaint(void* node, uint64_t* level, bool* ofTemplate)
     {
         const Held* const held = HeldAbove(node);
         *ofTemplate            = held && (held->tainted || held->node == node);
-        *level                 = reinterpret_cast<uintptr_t>(*ofTemplate ? held->tainted : taint::Now().tainted);
+        *level                 = reinterpret_cast<uintptr_t>(held && held->tainted ? held->tainted : taint::Now().tainted);
         return true;
     }
 

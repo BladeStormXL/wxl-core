@@ -50,8 +50,8 @@ namespace wxl::runtime::xml
         int (*WidgetAlive)(uint64_t widget);
 
         /// The security of the level that begins on `node` now, as a number Run takes: the template's when the node
-        /// is a template being inherited, or an element written inside one that is an addon's (`ofTemplate` then true),
-        /// else the one in place. False when the client gives none: no word of the level runs.
+        /// is an addon's template being inherited or an element written inside one, else the one in place. `ofTemplate`: the
+        /// node is a template being inherited, or that element. False when the client gives none: no word of the level runs.
         bool (*LevelTaint)(void* node, uint64_t* taint, bool* ofTemplate);
         /// Runs fn(context) with that security in place, one scope open, and puts back what it found. With `leaks`,
         /// the security is left alone going in, and what a read told is left in place going out when the client's own
@@ -68,7 +68,7 @@ namespace wxl::runtime::xml
 
         // ---- one more template for a widget ---------------------------------------------------------------------
         /// The element of the template `name`, held until TemplateGive, with the security it was stored with as a
-        /// number Run takes; null when there is none or when it is being read.
+        /// number Run takes, 0 for none; null when there is none or when it is being read.
         void* (*TemplateTake)(const char* name, uint64_t* taint);
         void (*TemplateGive)(const char* name);
         /// The number LevelBegan takes for the class of the object.
@@ -136,6 +136,10 @@ namespace wxl::runtime::xml
     void ObjectGone(void* object);
     /// The interface in place ends: what waited is dropped, the declarations stay.
     void InterfaceEnded();
+
+    /// One line in the log for a script error a method raised in a quiet call: the method, the widget, the text. The same
+    /// line is said once.
+    void MethodRaised(uint64_t widget, const char* method, const char* text);
 
     /// How many words are declared and alive.
     uint32_t Words();
