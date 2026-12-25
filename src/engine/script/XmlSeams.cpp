@@ -575,8 +575,39 @@ namespace
         g_origAnimLoad(object, node, status);
     }
 
+    /// A take or a give the core makes for a word, through the client's function and so through every handler of it:
+    /// an extension may keep a template under another name and turn the name asked into it there. This detour is the
+    /// last of the chain: it notes what the client answered for the name it was really asked, and ties no level to it.
+    struct Own
+    {
+        bool        taking  = false; ///< the next call of the client's acquire that comes here is the core's
+        bool        seen    = false;
+        void*       node    = nullptr;
+        const char* tainted = nullptr;
+        char        locked  = 0;
+        std::string name;            ///< the name the chain turned the asked one into
+    };
+    Own                      g_take;
+    std::vector<std::string> g_giving; ///< the names the core gives back now, as the chain turns them
+
     void* __cdecl AcquireDetour(const char* name, const char** tainted, char* locked)
     {
+        if (g_take.taking)
+        {
+            // Taken off first: a handler or a word that nests another acquire is the client's again.
+            g_take.taking = false;
+            const char* told = nullptr;
+            char        busy = 0;
+            void* const node = g_origAcquire(name, &told, &busy);
+            g_take.seen      = true;
+            g_take.node      = node;
+            g_take.tainted   = told;
+            g_take.locked    = busy;
+            g_take.name      = name ? name : "";
+            if (tainted) *tainted = told;
+            if (locked) *locked = busy;
+            return node;
+        }
         void* const node = g_origAcquire(name, tainted, locked);
         if (node && name && locked && !*locked && !xml::Idle())
         {
@@ -587,20 +618,47 @@ namespace
         return node;
     }
 
-    /// A template for a word: taken from the client as a level takes it, past the detours, so no level is tied to it.
+    /// A template for a word: taken from the client as a level takes it, by the client's function, so that the
+    /// handlers of an extension see the name. Null when there is none or when it is being read: it is then left as
+    /// it is, locked by whoever reads it.
     void* TemplateTake(const char* name, uint64_t* taint)
     {
         const char* tainted = nullptr;
         char        locked  = 0;
-        void* const node    = g_origAcquire(name, &tainted, &locked);
+        g_take              = Own{};
+        g_take.taking       = true;
+        void* node          = Native<AcquireFn>(off::FrameXML_AcquireHashNode)(name, &tainted, &locked);
+        g_take.taking       = false;
+        if (g_take.seen)
+        {
+            // What the client answered, whatever a handler made of the outputs on the way back.
+            node    = g_take.node;
+            tainted = g_take.tainted;
+            locked  = g_take.locked;
+        }
         if (!node || locked) return nullptr;
         *taint = reinterpret_cast<uintptr_t>(tainted);
         return node;
     }
-    void TemplateGive(const char* name) { g_origRelease(name); }
+    void TemplateGive(const char* name)
+    {
+        // The name asked again: the chain turns it into the one it gave the take.
+        g_giving.emplace_back();
+        const size_t depth = g_giving.size();
+        Native<ReleaseFn>(off::FrameXML_ReleaseHashNode)(name);
+        if (g_giving.size() >= depth) g_giving.resize(depth - 1);
+    }
 
     void __cdecl ReleaseDetour(const char* name)
     {
+        if (!g_giving.empty() && g_giving.back().empty())
+        {
+            // The core's own give: no level was tied to this template. Marked as met, so that a release a handler
+            // nests is the client's.
+            g_giving.back() = name ? name : "?";
+            g_origRelease(name);
+            return;
+        }
         void* node = nullptr;
         if (name)
             for (size_t i = g_held.size(); i-- > 0;)
@@ -651,6 +709,8 @@ namespace
     void StateEnded()
     {
         g_held.clear();
+        g_giving.clear();
+        g_take = Own{};
         xml::InterfaceEnded();
     }
 

@@ -429,11 +429,25 @@ namespace
     using ReleaseDetourFn = void(__cdecl*)(const char* name);
     using CreateDetourFn  = void*(__cdecl*)(void* node, void* parent, void* status);
 
+    /// A handler of another extension, before the core's in the chain of both functions: it keeps some templates
+    /// under a name of its own and turns the name asked into it.
+    std::string Renamed(const char* name)
+    {
+        const std::string kept = std::string("Kept_") + (name ? name : "");
+        return g_templates.count(kept) ? kept : std::string(name ? name : "");
+    }
+    void* __cdecl RenamingAcquire(const char* name, const char** tainted, char* locked)
+    {
+        return Detour<AcquireDetourFn>("FrameXML_AcquireHashNode")(Renamed(name).c_str(), tainted, locked);
+    }
+    void __cdecl RenamingRelease(const char* name) { Detour<ReleaseDetourFn>("FrameXML_ReleaseHashNode")(Renamed(name).c_str()); }
+
+    /// The client's two functions, called at their address as the client calls them: the whole chain runs.
     Node* Acquire(const char* name, const char** tainted, char* locked)
     {
-        return static_cast<Node*>(Detour<AcquireDetourFn>("FrameXML_AcquireHashNode")(name, tainted, locked));
+        return static_cast<Node*>(Native<AcquireDetourFn>(off::FrameXML_AcquireHashNode)(name, tainted, locked));
     }
-    void Release(const char* name) { Detour<ReleaseDetourFn>("FrameXML_ReleaseHashNode")(name); }
+    void Release(const char* name) { Native<ReleaseDetourFn>(off::FrameXML_ReleaseHashNode)(name); }
     void RegionLoad(Widget& widget, Node* node)
     {
         Detour<LoadDetourFn>("CScriptRegion::LoadXML")(reinterpret_cast<uint8_t*>(&widget) + 0x20, nullptr, node, nullptr);
@@ -939,6 +953,8 @@ int main(int argc, char** argv)
     wxl::runtime::iface::MainThread();
     CHECK(wxl::script::InstallSeams() && wxl::script::InstallScriptSeams() && wxl::script::InstallXmlSeams());
     CHECK(wxl::script::AllowCallback(&ErrorHandler));
+    stock::Stub(off::FrameXML_AcquireHashNode, reinterpret_cast<const void*>(&RenamingAcquire));
+    stock::Stub(off::FrameXML_ReleaseHashNode, reinterpret_cast<const void*>(&RenamingRelease));
     OpenState();
     LoadInterface();
 
@@ -1119,6 +1135,24 @@ int main(int argc, char** argv)
         CHECK(TaintOf(group, "second") == "AddonA" && TaintOf(group, "third") == "clean" && TaintOf(group, "own") == "clean" &&
               taint::Now().tainted == nullptr && taint::Now().expected == 0);
         CHECK(!g_templates["GT2"].busy && !g_templates["GT3"].busy && xml::OpenLevels() == 0);
+        // A template another extension keeps under a name of its own, turned in its handlers of the client's two
+        // functions: the word's take and give go through them as a level's do. A template that is being read is
+        // refused and left locked.
+        g_templates["Kept_GT4"] = Template{ El("AnimationGroup", { { "mixin", "M" } },
+                                               { El("KeyValues", {}, { El("KeyValue", { { "key", "fourth" }, { "value", "yes" } }) }) }),
+                                            "AddonA", false };
+        g_taken = g_denied = 0;
+        Create(El("Frame", {}, { El("Animations", {}, { El("AnimationGroup", { { "inherits", "GT, GT4" } }) }) }));
+        CHECK(g_taken == 1 && g_denied == 0 && Field(g_widgets.back(), "fourth") == "yes" && TaintOf(g_widgets.back(), "fourth") == "AddonA" &&
+              Field(g_widgets.back(), "Hello") == "function");
+        CHECK(!g_templates["Kept_GT4"].busy && !g_templates["GT"].busy && g_templates.count("GT4") == 0 && xml::OpenLevels() == 0 &&
+              taint::Now().tainted == nullptr);
+        g_templates["Kept_GT4"].busy = true;
+        g_taken = g_denied = 0;
+        Create(El("Frame", {}, { El("Animations", {}, { El("AnimationGroup", { { "inherits", "GT, GT4" } }) }) }));
+        CHECK(g_taken == 0 && g_denied == 1 && g_templates["Kept_GT4"].busy && Field(g_widgets.back(), "fourth") == "nil");
+        g_templates["Kept_GT4"].busy = false;
+
         // Not for a frame, which reads every name itself, and not at Done.
         g_taken = g_denied = 0;
         Create(El("Frame", { { "extraTemplate", "GT3" } }));
