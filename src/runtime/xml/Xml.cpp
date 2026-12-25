@@ -75,12 +75,12 @@ namespace wxl::runtime::xml
             std::string                                      name, text;
             std::vector<std::pair<std::string, std::string>> attributes;
             const Copy *                                     parent = nullptr, *first = nullptr, *next = nullptr;
+            const void*                                      from = nullptr; ///< the element it was made from: compared, never read
         };
         /// The element of one level with all that is under it, shared by the calls its words wait with.
         struct Tree
         {
-            std::deque<Copy>                                nodes; ///< never moved: they point at each other
-            std::unordered_map<const void*, const Copy*>    of;    ///< by the element each was made from
+            std::deque<Copy> nodes; ///< the level first; never moved: they point at each other
         };
 
         /// The same, kept for later: its own copy of the text, the security of the level.
@@ -275,7 +275,7 @@ namespace wxl::runtime::xml
         {
             Copy& copy  = tree.nodes.emplace_back();
             copy.parent = parent;
-            tree.of.emplace(node, &copy);
+            copy.from   = node;
             if (const char* name = g_host->NodeName(node)) copy.name = name;
             if (const char* text = g_host->NodeText(node)) copy.text = text;
             const char *key = nullptr, *value = nullptr;
@@ -299,20 +299,20 @@ namespace wxl::runtime::xml
             return at & 1 ? reinterpret_cast<const Copy*>(at - 1) : nullptr;
         }
 
-        /// Before the call that lent the elements of `kept` ends: from here on it holds copies. `tree` is the one of
-        /// the level, made at the first of its words that waits.
+        /// From here on `kept` holds copies: the client frees the elements of a file at its end, which comes before Done
+        /// when the file is loaded inside another load, and lends an element for one call on 64 bits. `tree` is the one
+        /// of the level, made at the first of its words that waits.
         void Hold(Kept& kept, std::shared_ptr<const Tree>& tree)
         {
-            if (!g_host->lends) return;
             if (!tree)
             {
                 auto made = std::make_shared<Tree>();
                 CopyNode(kept.level, nullptr, *made);
                 tree = std::move(made);
             }
-            const auto level = tree->of.find(kept.level), node = tree->of.find(kept.node);
-            kept.level = Name(level == tree->of.end() ? nullptr : level->second);
-            kept.node  = Name(node == tree->of.end() ? nullptr : node->second);
+            const auto node = std::find_if(tree->nodes.begin(), tree->nodes.end(), [&](const Copy& copy) { return copy.from == kept.node; });
+            kept.level = Name(&tree->nodes.front());
+            kept.node  = Name(node == tree->nodes.end() ? nullptr : &*node);
             kept.tree  = tree;
         }
 
@@ -853,7 +853,7 @@ namespace wxl::runtime::xml
     void ObjectLoaded(void* object)
     {
         if (g_open.empty() && g_whole.empty()) return;
-        for (size_t i = 0; !g_host->lends && i < g_open.size();)
+        for (size_t i = 0; g_host && !g_host->tellsEnds && i < g_open.size();)
         {
             if (g_open[i].object != object)
             {

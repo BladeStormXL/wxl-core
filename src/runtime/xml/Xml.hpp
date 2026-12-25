@@ -75,9 +75,9 @@ namespace wxl::runtime::xml
 
         /// Told when the first word is declared and when the last one is gone; may be null.
         void (*Listen)(bool words);
-        /// An element is good only during the call that told it: what a word at Whole or at Done is given later is a
-        /// copy the registry makes.
-        bool lends;
+        /// The host says the end of each level (LevelEnded): a level still open when its object is loaded was stopped by a
+        /// script error. Else ObjectLoaded ends the levels of the object.
+        bool tellsEnds;
     };
 
     /// Names the host, null for none: Declare then answers WXL_E_UNSUPPORTED. Registers what a disabled extension
