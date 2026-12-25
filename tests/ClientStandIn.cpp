@@ -26,6 +26,12 @@
 //   progress wxl.progress: each call, the texts copied and cut, handles that are wrong or closed, other threads,
 //            a text that cannot be read on the main thread and on another, the end with windows open
 //   progress-none  a client without its "progress" table
+//   looks    wxl.character-look: each call, before and after the client has read its tables, with and without a character,
+//            with a newer model and with a 3.3.5 one; the listeners, taken off and added from inside a call, a fault and
+//            an exception in one; a second service of the same name; the end
+//   looks-none, looks-short  a client without its "looks" table, and one whose table ends before set_shown
+//   looks-given  an extension given by path carries the choices of 0x52E and 0x52F to the table, and sends 0x52D;
+//            skipped (77) without one
 //   unload-fault  an extension that faults on a thread of its own during its load, and one during the unload
 //   client-fault  the client faults inside a file read and inside a push an extension asked for: a child process
 //            ends on each
@@ -41,11 +47,14 @@
 
 #include "host/ClientTables.hpp"
 #include "tests/FakeLua.hpp"
+#include "wxl/abi/CharacterLook.h"
 #include "wxl/abi/Ecs.h"
 #include "wxl/abi/Plugin.h"
 
 #include <windows.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <csetjmp>
 #include <deque>
@@ -59,6 +68,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace
@@ -1019,6 +1030,196 @@ namespace
         return n;
     }
 
+    // ---- the "looks" table: lists of choices by subject, and the characters they are judged on. ----
+    // Nothing is drawn: a character shows the look asked for when the test says so (ShowLook), and the client tells it
+    // at its next frame (LookFrame), never from inside a call of its table.
+
+    struct LookOption
+    {
+        uint32_t id, model;
+    };
+    struct LookChoice
+    {
+        uint32_t id, option, needs; ///< `needs`: a choice the look must have, 0 for none
+    };
+    constexpr LookOption kLookOptions[] = { { 10, 1 }, { 20, 1 }, { 30, 1 }, { 40, 2 } };
+    constexpr LookChoice kLookChoices[] = { { 100, 10, 0 }, { 101, 10, 0 }, { 200, 20, 0 }, { 201, 20, 101 },
+                                            { 300, 30, 0 }, { 301, 30, 0 }, { 400, 40, 0 } };
+    struct LookCharacter
+    {
+        bool     newer;
+        uint32_t model, race, sex, classId;
+        bool     whole = false; ///< it showed a look
+        uint32_t shown = 0;     ///< the revision of that look
+    };
+    struct LookList
+    {
+        uint32_t                     revision = 0;
+        std::vector<ext_look_choice> entries;
+    };
+    bool                              g_looksRead = false; ///< the client has read its tables
+    std::map<uint64_t, LookList>      g_lookLists;
+    std::map<uint64_t, LookCharacter> g_lookCharacters;
+    uint32_t                          g_lookRevision = 0;
+    std::vector<std::pair<uint64_t, uint32_t>> g_lookNews; ///< shown, and not told yet
+    void (*g_lookShown)(uint64_t, uint32_t) = nullptr;
+    int g_lookWrong = 0; ///< a call off the main thread, or one with a list no client takes
+
+    const LookChoice* FindLookChoice(uint32_t id)
+    {
+        for (const LookChoice& row : kLookChoices)
+            if (row.id == id) return &row;
+        return nullptr;
+    }
+    bool OnLookThread()
+    {
+        if (GetCurrentThreadId() == g_mainThread) return true;
+        ++g_lookWrong;
+        return false;
+    }
+
+    /// What becomes of each entry on a newer model, and the look: one choice an option, its first when none is given.
+    void JudgeLook(const std::vector<ext_look_choice>& entries, uint32_t model, std::vector<uint32_t>& fates,
+                   std::vector<ext_look_choice>& look)
+    {
+        std::map<uint32_t, size_t> kept;
+        fates.assign(entries.size(), 0);
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            const LookChoice* row = FindLookChoice(entries[i].choice);
+            if (!row) fates[i] = 1;
+            else if (entries[i].option && entries[i].option != row->option) fates[i] = 3;
+            else if (std::none_of(std::begin(kLookOptions), std::end(kLookOptions),
+                                  [&](const LookOption& o) { return o.id == row->option && o.model == model; }))
+                fates[i] = 2;
+            else
+            {
+                if (kept.count(row->option)) fates[kept[row->option]] = 4;
+                kept[row->option] = i;
+            }
+        }
+        look.clear();
+        for (const LookOption& option : kLookOptions)
+        {
+            if (option.model != model) continue;
+            uint32_t choice = 0;
+            for (const LookChoice& row : kLookChoices)
+                if (!choice && row.option == option.id) choice = row.id;
+            if (const auto given = kept.find(option.id); given != kept.end())
+            {
+                const LookChoice* row = FindLookChoice(entries[given->second].choice);
+                if (!row->needs || std::any_of(look.begin(), look.end(), [&](const ext_look_choice& c) { return c.choice == row->needs; }))
+                    choice = row->id;
+                else fates[given->second] = 5;
+            }
+            look.push_back({ option.id, choice });
+        }
+    }
+
+    /// What a list leaves for each option, in whatever order it was given.
+    std::map<uint32_t, uint32_t> LookLeft(const std::vector<ext_look_choice>& entries)
+    {
+        std::map<uint32_t, uint32_t> left;
+        for (const ext_look_choice& e : entries)
+        {
+            const LookChoice* row = FindLookChoice(e.choice);
+            left[row ? row->option : 0x80000000u + e.choice] = e.choice;
+        }
+        return left;
+    }
+
+    uint32_t LookClear(uint64_t subject)
+    {
+        if (!OnLookThread() || !g_looksRead) return 0;
+        const auto found = g_lookLists.find(subject);
+        if (found == g_lookLists.end()) return 0;
+        if (!found->second.entries.empty())
+        {
+            found->second.entries.clear();
+            found->second.revision = ++g_lookRevision;
+        }
+        return found->second.revision;
+    }
+    uint32_t LookSet(uint64_t subject, const ext_look_choice* choices, uint32_t count)
+    {
+        if ((!choices && count) || count > 64) ++g_lookWrong;
+        if (!OnLookThread() || (!choices && count) || count > 64 || !g_looksRead) return 0;
+        if (!count) return LookClear(subject);
+        const std::vector<ext_look_choice> entries(choices, choices + count);
+        LookList&                          list = g_lookLists[subject];
+        if (!list.entries.empty() && LookLeft(list.entries) == LookLeft(entries)) return list.revision;
+        list.entries  = entries;
+        list.revision = ++g_lookRevision;
+        return list.revision;
+    }
+    int LookState(uint64_t subject, ext_look_state* out, uint32_t size)
+    {
+        if (!OnLookThread() || !out) return 0;
+        ext_look_state state{};
+        const auto     list = g_lookLists.find(subject);
+        const auto     character = g_lookCharacters.find(subject);
+        if (list != g_lookLists.end()) state.revision = list->second.revision;
+        if (character != g_lookCharacters.end())
+        {
+            const LookCharacter& c = character->second;
+            state.shown_revision = c.shown, state.drawn = 1, state.newer = c.newer, state.model = c.newer ? c.model : 0;
+            state.race = c.race, state.sex = c.sex, state.class_id = c.classId;
+            if (list != g_lookLists.end())
+            {
+                state.set_count = static_cast<uint32_t>(list->second.entries.size());
+                std::vector<uint32_t>        fates;
+                std::vector<ext_look_choice> look;
+                if (c.newer) JudgeLook(list->second.entries, c.model, fates, look);
+                state.kept_count = static_cast<uint32_t>(std::count(fates.begin(), fates.end(), 0u));
+            }
+        }
+        std::memcpy(out, &state, std::min<size_t>(size, sizeof state));
+        return 1;
+    }
+    uint32_t LookListOf(uint64_t subject, ext_look_choice* out, uint32_t* fates, uint32_t capacity)
+    {
+        if (!OnLookThread()) return 0;
+        const auto list = g_lookLists.find(subject);
+        if (list == g_lookLists.end()) return 0;
+        const auto                   character = g_lookCharacters.find(subject);
+        std::vector<uint32_t>        judged(list->second.entries.size(), 255);
+        std::vector<ext_look_choice> look;
+        if (character != g_lookCharacters.end() && character->second.newer)
+            JudgeLook(list->second.entries, character->second.model, judged, look);
+        for (size_t i = 0; i < judged.size() && i < capacity; ++i)
+        {
+            if (out) out[i] = list->second.entries[i];
+            if (fates) fates[i] = judged[i];
+        }
+        return static_cast<uint32_t>(judged.size());
+    }
+    uint32_t LookShownOf(uint64_t subject, ext_look_choice* out, uint32_t capacity)
+    {
+        if (!OnLookThread()) return 0;
+        const auto character = g_lookCharacters.find(subject);
+        if (character == g_lookCharacters.end() || !character->second.newer) return 0;
+        const auto                   list = g_lookLists.find(subject);
+        std::vector<uint32_t>        fates;
+        std::vector<ext_look_choice> look;
+        JudgeLook(list == g_lookLists.end() ? std::vector<ext_look_choice>() : list->second.entries, character->second.model, fates, look);
+        for (size_t i = 0; out && i < look.size() && i < capacity; ++i) out[i] = look[i];
+        return static_cast<uint32_t>(look.size());
+    }
+    void LookSetShown(void (*fn)(uint64_t, uint32_t)) { g_lookShown = fn; }
+    ext_looks_api g_looksApi = { sizeof(ext_looks_api), 1, &LookSet, &LookClear, &LookState, &LookListOf, &LookShownOf, &LookSetShown };
+
+    /// The character of a subject has the look asked for, whole. Told when it is its first or of another revision.
+    void ShowLook(uint64_t subject)
+    {
+        LookCharacter& c = g_lookCharacters.at(subject);
+        if (!c.newer) return;
+        const auto     list     = g_lookLists.find(subject);
+        const uint32_t revision = list == g_lookLists.end() ? 0 : list->second.revision;
+        if (!c.whole || c.shown != revision) g_lookNews.push_back({ subject, revision });
+        c.whole = true;
+        c.shown = revision;
+    }
+
     // ---- the table of ext_host_start ----
 
     void (*g_frame)(void)                                         = nullptr;
@@ -1684,6 +1885,7 @@ namespace
         if (!std::strcmp(name, "interface")) table = &g_interface, has = g_interface.version;
         if (!std::strcmp(name, "net")) table = &g_net, has = g_net.version;
         if (!std::strcmp(name, "files")) table = &g_files, has = g_files.version;
+        if (!std::strcmp(name, "looks")) table = &g_looksApi, has = g_looksApi.version;
         if (!std::strcmp(name, "progress")) table = &g_progressApi, has = g_progressApi.version;
         if (!std::strcmp(name, "widgets") && !g_noWidgets) table = &g_widgets, has = g_widgets.version;
         if (!std::strcmp(name, "objects") && !g_noObjects) table = &g_objectsApi, has = g_objectsApi.version;
@@ -1706,6 +1908,7 @@ namespace
         Poison(g_net);
         Poison(g_files);
         Poison(g_progressApi);
+        Poison(g_looksApi);
     }
 
     HMODULE g_dll = nullptr;
@@ -3963,6 +4166,386 @@ namespace
 
     int  g_faultStatus = -2;
     bool g_firstGone   = false; ///< the DLL of stored-y was freed when stored-w faulted
+    // ---- wxl.character-look ----
+
+    void StageLooked(const std::string& name)
+    {
+        Stage(name, g_built + "\\wxl-test-looked\\wxl-test-looked.dll", ManifestOf(g_built + "\\wxl-test-looked\\wxl.json"));
+    }
+    /// Runs `fn` as an extension's code, under the core's guard; whether it came back.
+    template <class F>
+    bool As(const std::string& module, F&& fn)
+    {
+        using Fn       = std::remove_reference_t<F>;
+        const auto run = Export<int (*)(void (*)(void*), void*)>(module, "Test_As");
+        return run && run([](void* p) { (*static_cast<Fn*>(p))(); }, &fn) == WXL_OK;
+    }
+    const WXL_CharacterLookApi* LooksFoundBy(const std::string& module)
+    {
+        return Export<const WXL_CharacterLookApi* (*)()>(module, "Test_Looks")();
+    }
+    /// A frame of the client: the looks shown since the last one are told, then the DLL's own.
+    void LookFrame()
+    {
+        for (const auto& [subject, revision] : std::exchange(g_lookNews, {}))
+            if (g_lookShown) g_lookShown(subject, revision);
+        g_frame();
+    }
+
+    using LookNumbers = std::vector<std::array<uint32_t, 4>>;
+    LookNumbers SetOf(const WXL_CharacterLookApi& api, uint64_t subject)
+    {
+        WXL_LookEntry  entries[WXL_LOOK_MAX_CHOICES];
+        const uint32_t count = api.GetSet(subject, entries, WXL_LOOK_MAX_CHOICES);
+        LookNumbers    out;
+        for (uint32_t i = 0; i < count; ++i) out.push_back({ entries[i].optionId, entries[i].choiceId, entries[i].fate, entries[i].shownChoice });
+        return out;
+    }
+    WXL_LookState LookStateOf(const WXL_CharacterLookApi& api, uint64_t subject)
+    {
+        WXL_LookState state;
+        std::memset(&state, 0xCD, sizeof state);
+        CHECK(api.GetState(subject, &state, sizeof state) != 0);
+        return state;
+    }
+    bool IsLook(const WXL_LookState& s, const std::array<uint32_t, 9>& expected) { return !std::memcmp(&s, expected.data(), sizeof s); }
+
+    /// A listener of the test: what it was told, and what it does beside.
+    struct Hearing
+    {
+        std::vector<std::pair<uint64_t, uint32_t>> heard;
+        uint32_t                                   owner = 0; ///< whose code it ran as, the last time
+        std::function<void()>                      does;
+    };
+    void __cdecl OnLookShown(uint64_t subject, uint32_t revision, void* user)
+    {
+        auto& hearing = *static_cast<Hearing*>(user);
+        hearing.heard.push_back({ subject, revision });
+        hearing.owner = g_whoRuns ? g_whoRuns() : 0;
+        if (hearing.does) hearing.does();
+    }
+
+    constexpr uint64_t kLookPlayer = 0x700000002ull, kLookOther = 0x700000003ull;
+    constexpr uint32_t kSet = WXL_LOOK_STATE_SET, kThere = WXL_LOOK_STATE_CHARACTER, kRetail = WXL_LOOK_STATE_RETAIL,
+                       kReady = WXL_LOOK_STATE_READY;
+
+    void Looks()
+    {
+        for (const char* name : { "looked-a", "looked-b", "looked-c", "looked-d-own" }) StageLooked(name);
+        CHECK(g_start(&g_api) == 1 && g_asked["looks"] == 1 && g_lookShown);
+        g_stage(1);
+        g_stage(2);
+        // The client has not read its tables: nothing is set. An extension's own service of the same version does not
+        // take the place of the core's.
+        CHECK(Count(": loaded: wxl.character-look answers 0") == 4 && !Logged("wxl.character-look is not published"));
+        const WXL_CharacterLookApi* found = LooksFoundBy("looked-a");
+        CHECK(found && LooksFoundBy("looked-d-own") == found && found->structSize == sizeof(WXL_CharacterLookApi) && found->apiVersion == 1);
+        if (!found) return;
+        const WXL_CharacterLookApi& api = *found;
+        CHECK(api.Clear(kLookPlayer, "test") == 0 && IsLook(LookStateOf(api, kLookPlayer), {}) && api.ClearAll("test") == 0);
+        g_looksRead = true;
+
+        // Set, with nobody of the subject there: kept, not judged; its entries as they were given.
+        const WXL_LookChoice first[] = { { 0, 201 }, { 10, 101 } };
+        const uint32_t       r1      = api.Set(kLookPlayer, first, 2, nullptr);
+        CHECK(r1 != 0 && IsLook(LookStateOf(api, kLookPlayer), { r1, 0, kSet, 2 }));
+        CHECK(SetOf(api, kLookPlayer) == LookNumbers({ { 0, 201, 255, 0 }, { 10, 101, 255, 0 } }) && api.GetShown(kLookPlayer, nullptr, 0) == 0);
+        // Refused before the client is asked: no list, one too long. What was set stays. A count of 0 clears.
+        const std::vector<WXL_LookChoice> many(WXL_LOOK_MAX_CHOICES + 1, WXL_LookChoice{ 10, 100 });
+        CHECK(api.Set(kLookPlayer, nullptr, 2, "test") == 0 && api.Set(kLookPlayer, many.data(), WXL_LOOK_MAX_CHOICES + 1, "test") == 0);
+        CHECK(g_lookWrong == 0 && api.GetSet(kLookPlayer, nullptr, 0) == 2);
+        CHECK(api.Set(kLookOther, many.data(), WXL_LOOK_MAX_CHOICES, "test") == r1 + 1 && api.GetSet(kLookOther, nullptr, 0) == WXL_LOOK_MAX_CHOICES);
+        CHECK(api.Set(kLookOther, nullptr, 0, "test") == r1 + 2 && api.Clear(kLookOther, "test") == r1 + 2 && api.GetSet(kLookOther, nullptr, 0) == 0);
+        CHECK(IsLook(LookStateOf(api, kLookOther), { r1 + 2 }));
+
+        // The character comes: judged at once, ready once it shows the list. The option of an entry that gave none is
+        // read from the look.
+        g_lookCharacters[kLookPlayer] = { true, 1, 10, 1, 8 };
+        CHECK(IsLook(LookStateOf(api, kLookPlayer), { r1, 0, kSet | kThere | kRetail, 2, 2, 1, 10, 1, 8 }));
+        CHECK(SetOf(api, kLookPlayer) == LookNumbers({ { 20, 201, 0, 201 }, { 10, 101, 0, 101 } }));
+        ShowLook(kLookPlayer);
+        CHECK(IsLook(LookStateOf(api, kLookPlayer), { r1, r1, kSet | kThere | kRetail | kReady, 2, 2, 1, 10, 1, 8 }));
+        // Another list: its look is answered at once, the one it shows is still the one before.
+        const WXL_LookChoice second[] = { { 10, 101 }, { 20, 101 }, { 20, 999 }, { 0, 400 }, { 0, 999 }, { 0, 201 }, { 0, 100 }, { 30, 301 } };
+        const uint32_t       r2       = api.Set(kLookPlayer, second, 8, "test");
+        CHECK(r2 > r1 && IsLook(LookStateOf(api, kLookPlayer), { r2, r1, kSet | kThere | kRetail, 8, 2, 1, 10, 1, 8 }));
+        // Every fate, with the choice the option is drawn with. That of an entry that named none and is left out is
+        // not known: 0 for both.
+        CHECK(SetOf(api, kLookPlayer) == LookNumbers({ { 10, 101, WXL_LOOK_DUPLICATE_OPTION, 100 },
+                                                       { 20, 101, WXL_LOOK_OPTION_MISMATCH, 200 },
+                                                       { 20, 999, WXL_LOOK_UNKNOWN_CHOICE, 200 },
+                                                       { 0, 400, WXL_LOOK_OTHER_MODEL, 0 },
+                                                       { 0, 999, WXL_LOOK_UNKNOWN_CHOICE, 0 },
+                                                       { 0, 201, WXL_LOOK_NEEDS_CHOICE, 0 },
+                                                       { 10, 100, WXL_LOOK_KEPT, 100 },
+                                                       { 30, 301, WXL_LOOK_KEPT, 301 } }));
+        // No more is written than there is room for, and the whole count is answered.
+        {
+            WXL_LookEntry  entries[2] = { { 7, 7, 7, 7 }, { 7, 7, 7, 7 } };
+            WXL_LookChoice look[4]    = { { 7, 7 }, { 7, 7 }, { 7, 7 }, { 7, 7 } };
+            CHECK(api.GetSet(kLookPlayer, entries, 1) == 8 && entries[0].choiceId == 101 && entries[1].choiceId == 7);
+            CHECK(api.GetShown(kLookPlayer, nullptr, 9) == 3 && api.GetShown(kLookPlayer, look, 2) == 3 && look[1].choiceId == 200 && look[2].choiceId == 7);
+            CHECK(api.GetShown(kLookPlayer, look, 4) == 3 && look[0].optionId == 10 && look[0].choiceId == 100 && look[2].optionId == 30 &&
+                  look[2].choiceId == 301 && look[3].optionId == 7);
+            WXL_LookState state;
+            std::memset(&state, 0xCD, sizeof state);
+            CHECK(api.GetState(kLookPlayer, &state, 8) == 1 && state.revision == r2 && state.shownRevision == r1 && state.flags == 0xCDCDCDCD);
+            std::array<WXL_LookState, 2> larger;
+            std::memset(larger.data(), 0xCD, sizeof larger);
+            CHECK(api.GetState(kLookPlayer, larger.data(), sizeof larger) == 1 && larger[0].classId == 8 && larger[1].revision == 0xCDCDCDCD);
+            CHECK(api.GetState(kLookPlayer, nullptr, sizeof state) == 0 && api.GetState(kLookPlayer, &state, 0) == 0);
+        }
+        // The same choice left for each option: nothing changes, and the entries first given are the ones answered.
+        const WXL_LookChoice plain[] = { { 10, 101 }, { 30, 301 } }, same[] = { { 0, 301 }, { 0, 101 } };
+        const uint32_t       r3      = api.Set(kLookPlayer, plain, 2, "test");
+        CHECK(r3 > r2 && api.Set(kLookPlayer, same, 2, "test") == r3 && SetOf(api, kLookPlayer)[0] == LookNumbers::value_type({ 10, 101, 0, 101 }));
+
+        // A character of a 3.3.5 model: there, not retail, never ready for a list; nothing is judged. One no list was
+        // ever set for is ready as soon as it is there.
+        g_lookCharacters[kLookOther] = { false, 0, 2, 0, 1 };
+        const uint32_t r4 = api.Set(kLookOther, plain, 2, "test");
+        ShowLook(kLookOther);
+        CHECK(IsLook(LookStateOf(api, kLookOther), { r4, 0, kSet | kThere, 2, 0, 0, 2, 0, 1 }));
+        CHECK(SetOf(api, kLookOther) == LookNumbers({ { 10, 101, 255, 0 }, { 30, 301, 255, 0 } }) && api.GetShown(kLookOther, nullptr, 0) == 0);
+        g_lookCharacters[0x99] = { true, 1, 10, 0, 1 };
+        CHECK(IsLook(LookStateOf(api, 0x99), { 0, 0, kThere | kRetail | kReady, 0, 0, 1, 10, 0, 1 }));
+
+        // ClearAll: those that still have a list, whoever set it, are counted and cleared.
+        CHECK(As("looked-b", [&] { api.Set(WXL_LOOK_SUBJECT_CREATION, plain, 2, "b"); }));
+        api.Set(0x98, plain, 2, "test");
+        api.Clear(0x98, "test");
+        CHECK(api.ClearAll("test") == 3 && api.ClearAll("test") == 0);
+        for (const uint64_t subject : { kLookPlayer, kLookOther, uint64_t(0) }) CHECK(api.GetSet(subject, nullptr, 0) == 0);
+
+        // Off the main thread: refused, the client is not asked.
+        uint32_t answers = 1;
+        CHECK(OnThread([&] {
+            WXL_LookState state;
+            answers = api.Set(kLookPlayer, plain, 2, "test") + api.Clear(kLookPlayer, "test") + api.ClearAll("test") + api.GetSet(kLookPlayer, nullptr, 0) +
+                      api.GetShown(kLookPlayer, nullptr, 0) + uint32_t(api.GetState(kLookPlayer, &state, sizeof state)) + api.Listen(&OnLookShown, nullptr);
+        }));
+        CHECK(answers == 0 && g_lookWrong == 0 && Logged("looks: Set called by 'core' off the main thread: refused"));
+
+        // ---- the listeners ----
+        g_lookNews.clear();
+        Hearing  a, b, c, later;
+        uint32_t ta = 0, tb = 0, tc = 0;
+        CHECK(api.Listen(nullptr, nullptr) == 0);
+        CHECK(As("looked-a", [&] { ta = api.Listen(&OnLookShown, &a); }) && As("looked-b", [&] { tb = api.Listen(&OnLookShown, &b); }) &&
+              As("looked-c", [&] { tc = api.Listen(&OnLookShown, &c); }));
+        CHECK(ta && tb && tc && ta != tb && tb != tc);
+        // Told between two frames, never from inside Set; each as its extension's code. Set and Clear work from there,
+        // and what they change is told later.
+        a.does = [&] { api.Set(kLookPlayer, second, 8, "a"); };
+        const uint32_t r5 = api.Set(kLookPlayer, plain, 2, "test");
+        ShowLook(kLookPlayer);
+        CHECK(a.heard.empty());
+        LookFrame();
+        const std::vector<std::pair<uint64_t, uint32_t>> told = { { kLookPlayer, r5 } };
+        CHECK(a.heard == told && b.heard == told && c.heard == told && api.GetSet(kLookPlayer, nullptr, 0) == 8);
+        a.does = nullptr;
+        ShowLook(kLookPlayer);
+        LookFrame();
+        CHECK(a.heard.size() == 2 && a.heard[1].second == LookStateOf(api, kLookPlayer).revision && b.heard.size() == 2);
+        LookFrame();
+        CHECK(a.heard.size() == 2); // nothing new to tell
+
+        // From inside a call: one takes off itself and the next, and adds another. The one taken off is not called,
+        // the new one hears from the next look on.
+        uint32_t tl = 0;
+        a.does = [&] {
+            api.Unlisten(ta);
+            api.Unlisten(tb);
+            tl = api.Listen(&OnLookShown, &later);
+        };
+        api.Clear(kLookPlayer, "test");
+        ShowLook(kLookPlayer);
+        LookFrame();
+        CHECK(a.heard.size() == 3 && b.heard.size() == 2 && c.heard.size() == 3 && later.heard.empty() && tl > tc);
+        a.does = nullptr;
+        api.Set(kLookPlayer, plain, 2, "test");
+        ShowLook(kLookPlayer);
+        LookFrame();
+        CHECK(a.heard.size() == 3 && b.heard.size() == 2 && c.heard.size() == 4 && later.heard.size() == 1);
+        api.Unlisten(tb); // twice, and one that is none: nothing
+        api.Unlisten(0xFFFF);
+
+        // A fault in one, then an exception in another: its extension alone is disabled, its listeners go, the rest is
+        // told. The lists it set stay.
+        CHECK(As("looked-b", [&] { tb = api.Listen(&OnLookShown, &b); }));
+        CHECK(As("looked-c", [&] { api.Set(0x97, plain, 2, "c"); }));
+        c.does = [] { *g_absent = 1; };
+        api.Clear(kLookPlayer, "test");
+        ShowLook(kLookPlayer);
+        LookFrame();
+        CHECK(c.heard.size() == 5 && later.heard.size() == 2 && b.heard.size() == 3);
+        CHECK(Logged("extensions: 'looked-c' is disabled: an access violation") && Logged(" in a listener of looks shown; taken back: 1 look listeners"));
+        CHECK(api.GetSet(0x97, nullptr, 0) == 2 && !Logged("'looked-b' is disabled"));
+        b.does = [] { throw 7; };
+        api.Set(kLookPlayer, plain, 2, "test");
+        ShowLook(kLookPlayer);
+        LookFrame();
+        CHECK(Logged("extensions: 'looked-b' is disabled: ") && later.heard.size() == 3 && c.heard.size() == 5);
+        api.Clear(kLookPlayer, "test");
+        ShowLook(kLookPlayer);
+        LookFrame();
+        CHECK(later.heard.size() == 4 && b.heard.size() == 4 && c.heard.size() == 5);
+
+        // A list that cannot be read, and a place that cannot be written: the caller's fault, and the client was not
+        // inside.
+        CHECK(!As("looked-d-own", [&] { api.Set(kLookPlayer, reinterpret_cast<const WXL_LookChoice*>(uintptr_t(16)), 1, "d"); }));
+        CHECK(Logged("extensions: 'looked-d-own' is disabled: an access violation") && api.GetSet(kLookPlayer, nullptr, 0) == 0);
+        CHECK(LooksFoundBy("looked-a") == &api);
+
+        // Sixteen at once, of everyone together.
+        CHECK(As("looked-a", [&] {
+            int added = 0;
+            while (added < 32 && api.Listen(&OnLookShown, &a)) ++added;
+            CHECK(added == 15); // and the one it added from inside a call
+        }));
+        CHECK(Logged("looks: 'looked-a' asked for one listener too many (16 at most)"));
+
+        // The end: what an extension reads as it goes is answered, its listeners are taken back, its lists are not;
+        // then the client is told that nobody listens, and nothing of its table is called again.
+        api.Set(kLookPlayer, plain, 2, "test");
+        ShowLook(kLookPlayer);
+        g_stage(3);
+        CHECK(Logged("looked-a: unloading: 2 entries set on the player") && Logged("extensions: 'looked-a' ends; taken back: 16 look listeners"));
+        CHECK(!g_lookShown && g_lookLists[kLookPlayer].entries.size() == 2 && g_lookLists[0x97].entries.size() == 2);
+        PoisonTables();
+        WXL_LookState state;
+        CHECK(api.Set(kLookPlayer, plain, 2, "test") == 0 && api.Clear(kLookPlayer, "test") == 0 && api.ClearAll("test") == 0 &&
+              api.GetSet(kLookPlayer, nullptr, 0) == 0 && api.GetShown(kLookPlayer, nullptr, 0) == 0 && api.GetState(kLookPlayer, &state, sizeof state) == 0 &&
+              api.Listen(&OnLookShown, &a) == 0);
+        api.Unlisten(1);
+        LookFrame();
+        CHECK(g_trapped == 0 && g_lookWrong == 0 && a.heard.size() == 3);
+        g_stop();
+        CHECK(FreeLibrary(g_dll));
+    }
+
+    /// A client without the table, or whose table ends before its last function.
+    void LooksNone(bool shorter)
+    {
+        if (shorter) g_looksApi.struct_size = offsetof(ext_looks_api, set_shown);
+        else g_lacks = "looks";
+        for (const char* name : { "looked-a", "looked-own", "looked-z" }) StageLooked(name);
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Count("host: wxl.character-look is not published by the core: the client lacks the \"looks\" table") == 1);
+        // The one an extension publishes is then the one found, by those that load after it and those that ask later.
+        CHECK(Logged("looked-a: loaded: no wxl.character-look") && Logged("looked-own: loaded: wxl.character-look answers 77") &&
+              Logged("looked-z: loaded: wxl.character-look answers 77"));
+        const WXL_LookChoice choice = { 0, 100 };
+        CHECK(LooksFoundBy("looked-a") && LooksFoundBy("looked-a")->Set(1, &choice, 1, "test") == 77);
+        g_frame();
+        CHECK(!g_lookShown && g_lookLists.empty());
+        g_stage(3);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
+    void Number(std::string& to, uint64_t value, int bytes)
+    {
+        for (int i = 0; i < bytes; ++i) to += static_cast<char>(value >> (8 * i));
+    }
+    std::string ListBytes(std::initializer_list<ext_look_choice> list)
+    {
+        std::string out(1, static_cast<char>(list.size()));
+        for (const ext_look_choice& c : list) Number(out, c.option, 4), Number(out, c.choice, 4);
+        return out;
+    }
+
+    /// The extension that carries the characters' choices (0x52D, 0x52E, 0x52F), given by path: its lists reach the
+    /// client's table before the characters come, and a new character's choices go before the client asks for it.
+    int LooksGiven(const std::string& path)
+    {
+        if (path.empty() || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            std::printf("no extension given: skipped\n");
+            return 77;
+        }
+        const size_t      slash = path.find_last_of("\\/");
+        const std::string name  = path.substr(slash + 1, path.size() - slash - 5);
+        Stage(name, path, ReadFile(path.substr(0, slash) + "\\wxl.json"));
+        StageLooked("looked-panel");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Logged("extensions: loaded '" + name + "'") && Logged("found, the lists go to it"));
+        BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
+        g_frame();
+        CHECK(g_lookLists.empty() && g_sent.empty());
+
+        // A list the client does not take, as one without newer looks: said, and the next message is handed as usual.
+        g_connected = true;
+        std::string refused(1, 1);
+        Number(refused, 0x44, 8), refused += ListBytes({ { 10, 100 } });
+        CHECK(Receive(0x52E, refused) == 1 && Logged("1 refused by it") && g_lookLists.empty());
+        g_looksRead = true;
+        CHECK(Receive(0x52E, refused) == 1 && g_lookLists[0x44].entries.size() == 1);
+
+        // The selection screen: two characters, then a list again without the second.
+        std::string both(1, 2);
+        Number(both, 0x11, 8), both += ListBytes({ { 10, 101 }, { 20, 201 } });
+        Number(both, 0x22, 8), both += ListBytes({ { 30, 301 } });
+        CHECK(Receive(0x52E, both) == 1);
+        CHECK(g_lookLists[0x44].entries.empty() && g_lookLists[0x11].entries.size() == 2 && g_lookLists[0x11].entries[1].option == 20 &&
+              g_lookLists[0x11].entries[1].choice == 201 && g_lookLists[0x22].entries.size() == 1 && g_lookLists[0x22].entries[0].choice == 301);
+        CHECK(Logged("2 character(s) with choices; look service: 2 set, 1 cleared"));
+        // The characters come after their lists: the first look each shows is that of its list. One of them has a
+        // 3.3.5 model, which changes nothing for the extension.
+        g_lookCharacters[0x11] = { true, 1, 10, 1, 8 };
+        g_lookCharacters[0x22] = { false, 0, 2, 0, 1 };
+        ShowLook(0x11);
+        ShowLook(0x22);
+        CHECK(g_lookNews.size() == 1 && g_lookNews[0].second == g_lookLists[0x11].revision);
+        LookFrame();
+        const uint32_t before = g_lookRevision;
+        CHECK(Receive(0x52E, both) == 1 && g_lookRevision == before); // the same again: nothing changes
+        std::string one(1, 1);
+        Number(one, 0x11, 8), one += ListBytes({ { 10, 101 }, { 20, 201 } });
+        CHECK(Receive(0x52E, one) == 1 && g_lookLists[0x22].entries.empty() && g_lookLists[0x11].entries.size() == 2);
+
+        // The world: a player that comes into view, then its list changed, then none.
+        std::string player;
+        Number(player, 0x33, 8);
+        CHECK(Receive(0x52F, player + ListBytes({ { 10, 100 }, { 30, 301 } })) == 1 && g_lookLists[0x33].entries.size() == 2);
+        g_lookCharacters[0x33] = { true, 1, 10, 0, 2 };
+        ShowLook(0x33);
+        CHECK(g_lookNews.size() == 1 && g_lookNews[0].second == g_lookLists[0x33].revision);
+        LookFrame();
+        CHECK(Receive(0x52F, player + ListBytes({ { 10, 101 } })) == 1 && g_lookLists[0x33].entries.size() == 1 && g_lookLists[0x33].entries[0].choice == 101);
+        CHECK(Receive(0x52F, player + ListBytes({})) == 1 && g_lookLists[0x33].entries.empty());
+
+        // A new character: the panel's list on the creation screen, an option left to the choice, an entry left out.
+        const WXL_CharacterLookApi* api    = LooksFoundBy("looked-panel");
+        const WXL_LookChoice        list[] = { { 0, 301 }, { 10, 101 }, { 0, 400 } };
+        g_lookCharacters[0] = { true, 1, 10, 1, 8 };
+        CHECK(api && As("looked-panel", [&] { api->Set(WXL_LOOK_SUBJECT_CREATION, list, 3, "panel"); }));
+        g_create();
+        CHECK(g_sent.size() == 1 && g_sent[0].opcode == 0x52D &&
+              g_sent[0].body == std::string("\x01\x0A\x08\x01", 4) + ListBytes({ { 10, 101 }, { 30, 301 } }));
+        // The same screen with a 3.3.5 model: the list is kept, nothing is sent.
+        g_lookCharacters[0] = { false, 0, 10, 1, 8 };
+        g_create();
+        CHECK(g_sent.size() == 1 && Logged("the look service draws no retail character on the creation screen"));
+
+        // The connection ends: its lists are taken back, the panel's is not.
+        g_connected = false;
+        for (int i = 0; i < 3; ++i) LookFrame();
+        for (const auto& [subject, kept] : g_lookLists) CHECK(kept.entries.empty() == (subject != 0));
+        CHECK(!Logged("is disabled") && g_lookWrong == 0);
+        g_stage(3);
+        CHECK(!GetModuleHandleA((name + ".dll").c_str()) && !g_lookShown);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0);
+        return 0;
+    }
+
     void FaultStoredW(const std::string& closed)
     {
         if (closed != "stored-y") return;
@@ -4132,7 +4715,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|given> "
                     "<WarcraftXL.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -4213,6 +4796,10 @@ int main(int argc, char** argv)
     else if (mode == "storage-idle") StorageIdle();
     else if (mode == "progress") Progress();
     else if (mode == "progress-none") ProgressNone();
+    else if (mode == "looks") Looks();
+    else if (mode == "looks-none") LooksNone(false);
+    else if (mode == "looks-short") LooksNone(true);
+    else if (mode == "looks-given") skipped = LooksGiven(given);
     else if (mode == "unload-fault") UnloadFault();
     else if (mode == "client-fault")
     {
