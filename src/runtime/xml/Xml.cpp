@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace wxl::runtime::xml
@@ -52,6 +54,8 @@ namespace wxl::runtime::xml
             uint64_t     taint  = 0;
             bool         ofTemplate = false;
             bool         based = false; ///< its words at Base have run
+            bool         closing = false; ///< its words at After run now
+            bool         mute  = false; ///< the client gave no security for it: none of its words runs
             bool         extra = false; ///< a template a word asked for
         };
 
@@ -64,6 +68,21 @@ namespace wxl::runtime::xml
             const char* value = nullptr; ///< the node's own text: good while the level is read
         };
 
+        /// An element kept past the call that lent it. The extension names it by its address with the lowest bit set,
+        /// which no element of the client has.
+        struct Copy
+        {
+            std::string                                      name, text;
+            std::vector<std::pair<std::string, std::string>> attributes;
+            const Copy *                                     parent = nullptr, *first = nullptr, *next = nullptr;
+        };
+        /// The element of one level with all that is under it, shared by the calls its words wait with.
+        struct Tree
+        {
+            std::deque<Copy>                                nodes; ///< never moved: they point at each other
+            std::unordered_map<const void*, const Copy*>    of;    ///< by the element each was made from
+        };
+
         /// The same, kept for later: its own copy of the text, the security of the level.
         struct Kept
         {
@@ -74,6 +93,7 @@ namespace wxl::runtime::xml
             bool        hasValue = false;
             std::string value;
             uint64_t    taint = 0;
+            std::shared_ptr<const Tree> tree; ///< what `level` and `node` name, when the client lends its elements
         };
 
         /// The head is what the extension is given.
@@ -100,6 +120,7 @@ namespace wxl::runtime::xml
         std::vector<Kept>                               g_done;
         int                                             g_depth   = 0;
         Call*                                           g_running = nullptr;
+        void*                                           g_extra   = nullptr; ///< the object the client reads one more template into, for a word
         std::unordered_set<std::string>                 g_told;
 
         bool Serving() { return g_host && iface::IsMainThread(); }
@@ -250,6 +271,51 @@ namespace wxl::runtime::xml
             }
         }
 
+        const Copy* CopyNode(void* node, const Copy* parent, Tree& tree)
+        {
+            Copy& copy  = tree.nodes.emplace_back();
+            copy.parent = parent;
+            tree.of.emplace(node, &copy);
+            if (const char* name = g_host->NodeName(node)) copy.name = name;
+            if (const char* text = g_host->NodeText(node)) copy.text = text;
+            const char *key = nullptr, *value = nullptr;
+            for (uint32_t i = 0; g_host->NodeAttributeAt(node, i, &key, &value); ++i)
+                if (key && value) copy.attributes.emplace_back(key, value);
+            const Copy** next = &copy.first;
+            for (void* child = g_host->NodeFirstChild(node); child; child = g_host->NodeNext(child))
+            {
+                const Copy* const made = CopyNode(child, &copy, tree);
+                *next                  = made;
+                next                   = &const_cast<Copy*>(made)->next;
+            }
+            return &copy;
+        }
+
+        void* Name(const Copy* copy) { return copy ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(copy) | 1) : nullptr; }
+        /// The copy an extension's node names; null for an element of the client.
+        const Copy* Copied(const void* node)
+        {
+            const auto at = reinterpret_cast<uintptr_t>(node);
+            return at & 1 ? reinterpret_cast<const Copy*>(at - 1) : nullptr;
+        }
+
+        /// Before the call that lent the elements of `kept` ends: from here on it holds copies. `tree` is the one of
+        /// the level, made at the first of its words that waits.
+        void Hold(Kept& kept, std::shared_ptr<const Tree>& tree)
+        {
+            if (!g_host->lends) return;
+            if (!tree)
+            {
+                auto made = std::make_shared<Tree>();
+                CopyNode(kept.level, nullptr, *made);
+                tree = std::move(made);
+            }
+            const auto level = tree->of.find(kept.level), node = tree->of.find(kept.node);
+            kept.level = Name(level == tree->of.end() ? nullptr : level->second);
+            kept.node  = Name(node == tree->of.end() ? nullptr : node->second);
+            kept.tree  = tree;
+        }
+
         /// Everything the level says of the words of its class, in the order of the words.
         void Read(const Level& level, std::vector<Said>& said)
         {
@@ -361,6 +427,7 @@ namespace wxl::runtime::xml
             if (!widget) return;
             std::vector<Kept>        early;
             std::vector<const Word*> whole;
+            std::shared_ptr<const Tree> tree;
             for (const Said& one : said)
             {
                 if (one.word->when <= WXL_XML_AFTER) continue;
@@ -377,16 +444,25 @@ namespace wxl::runtime::xml
                         std::erase_if(kept, [&](const Kept& old) { return old.word == one.word; });
                     }
                     kept.push_back(Keep(one, widget, level.taint));
+                    Hold(kept.back(), tree);
                 }
                 else if (one.word->flags & WXL_XML_EARLY) early.push_back(Keep(one, widget, level.taint));
-                else g_done.push_back(Keep(one, widget, level.taint));
+                else
+                {
+                    g_done.push_back(Keep(one, widget, level.taint));
+                    Hold(g_done.back(), tree);
+                }
             }
             // A word may run scripts, which may make elements: nothing of the lists is held over a call.
             for (const Said& one : said)
                 if (one.word->when <= WXL_XML_AFTER)
                     Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0, level.object);
             for (Kept& kept : early)
-                if (Run(kept, 0) == WXL_XML_NOT_YET) g_done.push_back(std::move(kept));
+            {
+                if (Run(kept, 0) != WXL_XML_NOT_YET || !g_host) continue;
+                Hold(kept, tree);
+                g_done.push_back(std::move(kept));
+            }
         }
 
         void RunWhole(void* object)
@@ -492,6 +568,7 @@ namespace wxl::runtime::xml
                 return WXL_E_INVALID_ARGUMENT;
             }
             ++g_alive;
+            if (g_alive == 1 && g_host->Listen) g_host->Listen(true);
             ++g_version;
             WLOG_DEBUG("xml: the %s declared by '%s'", Spelled(g_words.back()).c_str(), owners::Name(owner));
             return WXL_OK;
@@ -499,31 +576,61 @@ namespace wxl::runtime::xml
 
         void* Raw(WXL_XmlNode node) { return const_cast<void*>(static_cast<const void*>(node)); }
 
-        const char* __cdecl ApiNodeName(WXL_XmlNode node) { return Serving() && node ? g_host->NodeName(Raw(node)) : nullptr; }
-        const char* __cdecl ApiNodeText(WXL_XmlNode node) { return Serving() && node ? g_host->NodeText(Raw(node)) : nullptr; }
+        const char* __cdecl ApiNodeName(WXL_XmlNode node)
+        {
+            if (!Serving() || !node) return nullptr;
+            const Copy* const copy = Copied(node);
+            return copy ? copy->name.c_str() : g_host->NodeName(Raw(node));
+        }
+        const char* __cdecl ApiNodeText(WXL_XmlNode node)
+        {
+            if (!Serving() || !node) return nullptr;
+            if (const Copy* const copy = Copied(node)) return copy->text.empty() ? nullptr : copy->text.c_str();
+            return g_host->NodeText(Raw(node));
+        }
         const char* __cdecl ApiNodeAttribute(WXL_XmlNode node, const char* name)
         {
-            return Serving() && node && name ? g_host->NodeAttribute(Raw(node), name) : nullptr;
+            if (!Serving() || !node || !name) return nullptr;
+            const Copy* const copy = Copied(node);
+            if (!copy) return g_host->NodeAttribute(Raw(node), name);
+            for (const auto& [key, value] : copy->attributes)
+                if (Same(key.c_str(), name)) return value.c_str();
+            return nullptr;
         }
         int __cdecl ApiNodeAttributeAt(WXL_XmlNode node, uint32_t index, const char** name, const char** value)
         {
-            const char *n = nullptr, *v = nullptr;
-            const int   has = Serving() && node ? g_host->NodeAttributeAt(Raw(node), index, &n, &v) : 0;
+            const char *      n = nullptr, *v = nullptr;
+            int               has  = 0;
+            const Copy* const copy = Copied(node);
+            if (!Serving() || !node) has = 0;
+            else if (!copy) has = g_host->NodeAttributeAt(Raw(node), index, &n, &v);
+            else if (index < copy->attributes.size())
+            {
+                has = 1;
+                n   = copy->attributes[index].first.c_str();
+                v   = copy->attributes[index].second.c_str();
+            }
             if (name) *name = has ? n : nullptr;
             if (value) *value = has ? v : nullptr;
             return has ? 1 : 0;
         }
         WXL_XmlNode __cdecl ApiNodeParent(WXL_XmlNode node)
         {
-            return Serving() && node ? static_cast<WXL_XmlNode>(g_host->NodeParent(Raw(node))) : nullptr;
+            if (!Serving() || !node) return nullptr;
+            const Copy* const copy = Copied(node);
+            return static_cast<WXL_XmlNode>(copy ? Name(copy->parent) : g_host->NodeParent(Raw(node)));
         }
         WXL_XmlNode __cdecl ApiNodeFirstChild(WXL_XmlNode node)
         {
-            return Serving() && node ? static_cast<WXL_XmlNode>(g_host->NodeFirstChild(Raw(node))) : nullptr;
+            if (!Serving() || !node) return nullptr;
+            const Copy* const copy = Copied(node);
+            return static_cast<WXL_XmlNode>(copy ? Name(copy->first) : g_host->NodeFirstChild(Raw(node)));
         }
         WXL_XmlNode __cdecl ApiNodeNext(WXL_XmlNode node)
         {
-            return Serving() && node ? static_cast<WXL_XmlNode>(g_host->NodeNext(Raw(node))) : nullptr;
+            if (!Serving() || !node) return nullptr;
+            const Copy* const copy = Copied(node);
+            return static_cast<WXL_XmlNode>(copy ? Name(copy->next) : g_host->NodeNext(Raw(node)));
         }
 
         /// The call whose function runs now, innermost: the only one a word may act through.
@@ -619,6 +726,14 @@ namespace wxl::runtime::xml
             void* const object = g_running->object;
             if (!object || g_running->word->when > WXL_XML_AFTER || !g_host->WidgetAlive(call->widget)) return 0;
             if (g_host->ObjectIs(object, "Frame")) return 0;
+            if (g_host->TemplateLoad)
+            {
+                void* const outer = g_extra;
+                g_extra           = object;
+                const int loaded  = g_host->TemplateLoad(call->widget, name);
+                g_extra           = outer;
+                return loaded ? 1 : 0;
+            }
             return ExtraLevel(object, call->widget, name, 0) ? 1 : 0;
         }
 
@@ -643,6 +758,14 @@ namespace wxl::runtime::xml
             g_alive -= taken;
             ++g_version;
             Order();
+            if (!g_alive && g_host && g_host->Listen)
+            {
+                // Nothing is told from here on, the end of the load that runs included: nothing waits for it.
+                g_open.clear();
+                g_whole.clear();
+                g_done.clear();
+                g_host->Listen(false);
+            }
             return taken;
         }
     }
@@ -670,7 +793,9 @@ namespace wxl::runtime::xml
         level.object = object;
         level.node   = node;
         level.words  = words;
-        level.taint  = g_host->LevelTaint(node, &level.ofTemplate);
+        level.extra  = object == g_extra;
+        level.mute   = !g_host->LevelTaint(node, &level.taint, &level.ofTemplate);
+        if (level.mute) TellOnce("the client gives no security for the level of a widget: its words do not run");
         g_open.push_back(level);
     }
 
@@ -683,7 +808,7 @@ namespace wxl::runtime::xml
             g_open[i].based = true;
             // A word may make elements: the list is not held over its call.
             const Level level = g_open[i];
-            if (level.words->base) Base(level);
+            if (level.words->base && !level.mute) Base(level);
             return;
         }
     }
@@ -702,10 +827,32 @@ namespace wxl::runtime::xml
         }
     }
 
+    void LevelEnded(void* object, void* node)
+    {
+        const auto place = [object, node](bool closing) {
+            for (size_t i = g_open.size(); i-- > 0;)
+                if (g_open[i].object == object && g_open[i].node == node && g_open[i].closing == closing) return i;
+            return g_open.size();
+        };
+        size_t at = place(false);
+        if (at == g_open.size()) return;
+        // It stays open while its words run: a template one of them asks for is not the last level of the widget.
+        g_open[at].closing = true;
+        const Level level  = g_open[at];
+        if (!level.mute) Close(level);
+        at = place(true);
+        if (at == g_open.size()) return;
+        g_open.erase(g_open.begin() + static_cast<ptrdiff_t>(at));
+        if (!g_host || !g_whole.count(object) || g_host->ObjectIs(object, "Animation")) return;
+        for (const Level& other : g_open)
+            if (other.object == object) return;
+        RunWhole(object);
+    }
+
     void ObjectLoaded(void* object)
     {
         if (g_open.empty() && g_whole.empty()) return;
-        for (size_t i = 0; i < g_open.size();)
+        for (size_t i = 0; !g_host->lends && i < g_open.size();)
         {
             if (g_open[i].object != object)
             {
@@ -745,6 +892,14 @@ namespace wxl::runtime::xml
         if (g_depth == 0 && (!g_done.empty() || !g_open.empty())) RunDone();
     }
 
+    void LoadEnded(bool whole)
+    {
+        g_open.clear();
+        g_whole.clear();
+        if (whole) RunDone();
+        else g_done.clear();
+    }
+
     void ObjectGone(void* object)
     {
         if (!g_open.empty()) std::erase_if(g_open, [object](const Level& level) { return level.object == object; });
@@ -775,6 +930,7 @@ namespace wxl::runtime::xml
         g_done.clear();
         g_depth   = 0;
         g_running = nullptr;
+        g_extra   = nullptr;
         g_told.clear();
     }
 }

@@ -3,11 +3,15 @@
 // read, and what waits for the end of a widget or of the outermost element. It holds no client address and no script
 // state: what touches the client is the host's (Host), which also says when a level begins and ends.
 //
-// A level is told when the client starts to read it (LevelBegan) and is over at the first of two moments: its
-// template is given back (TemplateReleased), or its widget has read all its levels (ObjectLoaded). The words at
-// Base run when the host says that the part every region reads is read (LevelBase), and with the ones at After
-// when it never says so; the ones at After run at the end of the level; the ones at Whole wait for ObjectLoaded,
-// the ones at Done for the end of the outermost scope (ScopeEnded). A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
+// A level is told when the client starts to read it (LevelBegan). The words at Base run when the host says that the
+// part every region reads is read (LevelBase), and with the ones at After when it never says so; the ones at After run
+// at the end of the level. The ones at Whole wait until every level of the widget is read, the ones at Done until the
+// outermost element is made. A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
+//
+// The two clients tell the ends in two ways, and a host uses one. The 32-bit one: a level is over when its template is
+// given back (TemplateReleased) or when its widget has read them all (ObjectLoaded), and the outermost element is made
+// when the scopes that nest are closed (ScopeEnded). The 64-bit one says the end of each level (LevelEnded) and of each
+// outermost load (LoadEnded), and lends an element for one call only (`lends`).
 
 #pragma once
 
@@ -43,11 +47,11 @@ namespace wxl::runtime::xml
 
         /// The security of the level that begins on `node` now, as a number Run takes: the template's when the node
         /// is a template being inherited, or an element written inside one that is an addon's (`ofTemplate` then true),
-        /// else the one in place.
-        uint64_t (*LevelTaint)(void* node, bool* ofTemplate);
+        /// else the one in place. False when the client gives none: no word of the level runs.
+        bool (*LevelTaint)(void* node, uint64_t* taint, bool* ofTemplate);
         /// Runs fn(context) with that security in place, one scope open, and puts back what it found. With `leaks`,
         /// the security is left alone going in, and what a read told is left in place going out when the client's own
-        /// read would have left it.
+        /// read would have left it. When the client takes no such number, fn is not called: no word runs another way.
         void (*Run)(uint64_t taint, bool leaks, void (*fn)(void* context), void* context);
 
         // ---- what a word does on a widget: inside Run, raising no script error ----------------------------------
@@ -65,6 +69,15 @@ namespace wxl::runtime::xml
         void (*TemplateGive)(const char* name);
         /// The number LevelBegan takes for the class of the object.
         uintptr_t (*ClassOf)(void* object);
+        /// The client reads the template `name` into the widget as one more level, with the calls of any level; 0 when
+        /// it does not. Null: the registry runs the words of the template by itself (TemplateTake).
+        int (*TemplateLoad)(uint64_t widget, const char* name);
+
+        /// Told when the first word is declared and when the last one is gone; may be null.
+        void (*Listen)(bool words);
+        /// An element is good only during the call that told it: what a word at Whole or at Done is given later is a
+        /// copy the registry makes.
+        bool lends;
     };
 
     /// Names the host, null for none: Declare then answers WXL_E_UNSUPPORTED. Registers what a disabled extension
@@ -85,6 +98,10 @@ namespace wxl::runtime::xml
     void LevelBase(void* object, void* node);
     /// The template `node` is given back: its level, when one is being read, is over.
     void TemplateReleased(void* node);
+    /// The level `node` of `object` is read, the part of the widget's class included: its words at After run. When it
+    /// was the last one open, so do the words at Whole, before the client makes the child frames; an animation's wait
+    /// for ObjectLoaded, since its group has not read its own level yet.
+    void LevelEnded(void* object, void* node);
     /// Every level of `object` is read, and its OnLoad has not run: the levels still open are over, then the words
     /// at Whole run.
     void ObjectLoaded(void* object);
@@ -94,6 +111,9 @@ namespace wxl::runtime::xml
     /// Done run when the outermost one ends.
     void ScopeBegan();
     void ScopeEnded();
+    /// The outermost load is over. Whole: the words at Done run. Else nothing of it is kept: its widget was destroyed,
+    /// or a script error stopped it. A level left open belongs to an object whose load an error stopped: it is dropped.
+    void LoadEnded(bool whole);
     /// The object is destroyed: nothing waits for it any more.
     void ObjectGone(void* object);
     /// The interface in place ends: what waited is dropped, the declarations stay.

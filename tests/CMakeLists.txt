@@ -363,6 +363,7 @@ wxl_add_stock_test(xml-stock
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/xml/Names.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/xml/Xml.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
     LINK wxl_common WarcraftXL::game)
