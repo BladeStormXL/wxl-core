@@ -252,9 +252,19 @@ namespace
         Tell(g.stack.back());
         return 1;
     }
+    /// The nil a field holds, with the taint of the code that wrote it.
+    Value NilOf(const Value& table, const Value& key)
+    {
+        for (const auto& [name, value] : table.table->pairs)
+            if (fakelua::Same(name, key)) return value;
+        return fakelua::Nil();
+    }
     void RawGetI(void* s, int index, int n)
     {
+        const Value table = *fakelua::Slot(index);
         fakelua::RawGetI(s, index, n);
+        // A nil tells who wrote it, as any value.
+        if (table.type == 5 && !g.stack.back().type) g.stack.back() = NilOf(table, fakelua::Number(n));
         Tell(g.stack.back());
     }
     int GetGlobal(void* s, const char* name)
@@ -832,10 +842,10 @@ namespace
 
     Value RawRead(const Value& table, const Value& key)
     {
-        const Value* found = fakelua::Get(table, key);
-        if (!found) return fakelua::Nil();
-        Tell(*found);
-        return *found;
+        const Value* const found = fakelua::Get(table, key);
+        const Value        value = found ? *found : NilOf(table, key);
+        Tell(value);
+        return value;
     }
     void RawWrite(const Value& table, const Value& key, Value value)
     {
@@ -857,14 +867,13 @@ namespace
         const std::function<bool(const Args&)> steps[] = {
             [](const Args& a) { return Answer(a, RawRead(a[1], a[2])), true; },
             [](const Args& a) {
-                Value table = a[1];
-                for (int hop = 0; hop < 8 && table.type == 5; ++hop)
+                Value table = a[1], found = fakelua::Nil();
+                for (int hop = 0; hop < 8 && table.type == 5 && !found.type; ++hop)
                 {
-                    const Value found = RawRead(table, a[2]);
-                    if (found.type) return Answer(a, found), true;
+                    found = RawRead(table, a[2]);
                     table = IndexOf(table);
                 }
-                return true;
+                return Answer(a, found), true;
             },
             [](const Args& a) {
                 int count = 0;
@@ -4747,6 +4756,14 @@ namespace
             Create(Holding({ El("Texture", { { "typed", "TOP" } }) }));
             CHECK(Notes() == "typed:tainted;" && g_methodRanAs == "AddonA" && TaintOf(Last(), "replacedTo") == "AddonA");
             fakelua::Set(g_typeMethods, S("SetPoint"), stock);
+            // A name an addon emptied in the scope, then found among the globals: the read of the nil says it.
+            g_globals["Emptied"] = S("e");
+            g_taint = "AddonA";
+            RawWrite(g_globals["Scope"], S("Emptied"), fakelua::Nil());
+            g_taint = nullptr;
+            const uint64_t emptied = Create(El("Frame", {}, { El("KeyValues", {}, { Pair("got", "Emptied", { { "type", "global" } }), Pair("after", "x") }) }));
+            CHECK(Field(emptied, "got") == "'e'" && TaintOf(emptied, "after") == "AddonA");
+            Notes();
             // Nothing a word used set the taint aside.
             CHECK(g_xmlAside == 0 && g_xmlRefused == 0 && g_taint == nullptr && g_wrongUses == 0);
         }

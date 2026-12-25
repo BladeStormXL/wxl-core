@@ -10,7 +10,7 @@
 // the taint of the level, and that of each addon's value read since.
 //
 // A few steps have no function in the "lua" table: to read a field by its name, to walk a table's `__index`, to copy a
-// table, to take the method of a type. They are the script functions of kSteps, made as the client's own code before the
+// table, to take the method of a type. They are the script functions of XmlSteps.hpp, made as the client's own code before the
 // first file of each interface, when no addon has run, over functions of the client taken at that same moment. Kept
 // clean, they run with the taint in place and never lower it. Their answer comes back in a table made for the call, and
 // the word's code reads it there: what an addon's value told the step, it tells the word.
@@ -23,6 +23,7 @@
 
 #include "common/Log.hpp"
 #include "host/ClientTables.hpp"
+#include "host/XmlSteps.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/xml/Names.hpp"
 #include "runtime/xml/Xml.hpp"
@@ -101,76 +102,7 @@ namespace
 
     enum Step { kRead, kFind, kMix, kAppend, kCall, kStepCount };
 
-    // Each writes its answer in out[1]. They take what they use before any addon runs, and read and write raw.
-    // An answer is written from a local made after the last read, never as a constant: the client marks a value with
-    // the taint of the code when it goes through a register, and stores a constant of the source with none.
-    // getmetatable answers what a `__metatable` hides behind: such a table is not walked further.
-    const char* const kSteps = R"lua(
-local rawget, rawset, rawequal, next, type, getmetatable = rawget, rawset, rawequal, next, type, getmetatable
-WXL_XmlSteps = {
-    function(out, t, key)
-        local value = rawget(t, key)
-        out[1] = value
-    end,
-    function(out, t, key)
-        for hop = 1, 8 do
-            local value = rawget(t, key)
-            if type(value) ~= "nil" then out[1] = value return end
-            local meta = getmetatable(t)
-            if type(meta) ~= "table" then return end
-            t = rawget(meta, "__index")
-            if type(t) ~= "table" then return end
-        end
-    end,
-    function(out, t, from, keep)
-        local count = 0
-        for key, value in next, from do
-            if not keep or type(rawget(t, key)) == "nil" then
-                rawset(t, key, value)
-                count = count + 1
-            end
-        end
-        local answer = count + 0
-        out[1] = answer
-    end,
-    function(out, t, field, value, once)
-        local array = rawget(t, field)
-        if type(array) ~= "table" then
-            array = {}
-            rawset(t, field, array)
-        end
-        if type(value) == "nil" then return end
-        local count, answer = #array
-        if once then
-            for i = 1, count do
-                if rawequal(rawget(array, i), value) then
-                    answer = 0
-                    out[1] = answer
-                    return
-                end
-            end
-        end
-        rawset(array, count + 1, value)
-        answer = 1
-        out[1] = answer
-    end,
-    function(out, t, name, ofType, ...)
-        local method, answer
-        if not ofType then method = rawget(t, name) end
-        if type(method) ~= "function" then
-            local meta = getmetatable(t)
-            local index = type(meta) == "table" and rawget(meta, "__index")
-            method = type(index) == "table" and rawget(index, name)
-        end
-        answer = 0
-        out[1] = answer
-        if type(method) ~= "function" then return end
-        method(t, ...)
-        answer = 1
-        out[1] = answer
-    end,
-}
-)lua";
+    // The functions themselves are in XmlSteps.hpp, in this order.
 
     uint64_t g_steps[kStepCount] = {}; ///< the kept functions of the script state in place
 
@@ -192,7 +124,7 @@ WXL_XmlSteps = {
         std::memset(g_steps, 0, sizeof(g_steps));
         void* const state = lua::State();
         if (!state) return;
-        ui::Execute(kSteps, "WXL_XmlSteps");
+        ui::Execute(wxl::host::kXmlSteps, "WXL_XmlSteps");
         const int top = lua::Top(state);
         lua::Protect(state, 0, &KeepSteps, nullptr);
         lua::SetTop(state, top);
