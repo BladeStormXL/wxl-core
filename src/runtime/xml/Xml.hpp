@@ -42,7 +42,8 @@ namespace wxl::runtime::xml
         int (*WidgetAlive)(uint64_t widget);
 
         /// The security of the level that begins on `node` now, as a number Run takes: the template's when the node
-        /// is a template being inherited (`ofTemplate` then true), else the one in place.
+        /// is a template being inherited, or an element written inside one that is an addon's (`ofTemplate` then true),
+        /// else the one in place.
         uint64_t (*LevelTaint)(void* node, bool* ofTemplate);
         /// Runs fn(context) with that security in place, one scope open, and puts back what it found. With `leaks`,
         /// the security is left alone going in, and what a read told is left in place going out when the client's own

@@ -32,7 +32,8 @@
 // Security. CSimpleFrame::LoadXML sets lua_tainted to the template's taint around its level (0x00493377) and puts
 // the one it found back before the release (0x004933B0); textures, font strings and animations read a template with
 // the taint in place. A word runs with the taint the template was stored with in every case, kept from the acquire;
-// the element's own level with the one in place when it began.
+// the element's own level with the one in place when it began, unless the element is written inside a template of an
+// addon: what that template writes is the addon's at any depth, the animations of a texture's template included.
 //
 // A node (XMLNode): parent +0x04, first child +0x08, name +0x14, text +0x18, attributes count +0x24 and array +0x28
 // of 0x18 bytes each, name +0x08 and value +0x14, next sibling +0x34 (XMLNode::GetAttributeByName 0x00814730).
@@ -224,16 +225,24 @@ namespace
     };
     std::vector<Held> g_held;
 
+    /// The template the node is, or is written in at any depth: the innermost of those being inherited.
+    const Held* HeldAbove(void* node)
+    {
+        if (g_held.empty()) return nullptr;
+        for (void* at = node; at; at = NodeParent(at))
+            for (size_t i = g_held.size(); i-- > 0;)
+                if (g_held[i].node == at) return &g_held[i];
+        return nullptr;
+    }
+
+    /// The taint of a template an addon stored holds for the template and for every element inside it. A template of
+    /// the client says it for its own level alone: an element inside it has the taint in place, which is none where
+    /// the client put it aside (the level of a frame's template) and the one of the file or the script elsewhere.
     uint64_t LevelTaint(void* node, bool* ofTemplate)
     {
-        for (size_t i = g_held.size(); i-- > 0;)
-            if (g_held[i].node == node)
-            {
-                *ofTemplate = true;
-                return reinterpret_cast<uintptr_t>(g_held[i].tainted);
-            }
-        *ofTemplate = false;
-        return reinterpret_cast<uintptr_t>(taint::Now().tainted);
+        const Held* const held = HeldAbove(node);
+        *ofTemplate            = held && (held->tainted || held->node == node);
+        return reinterpret_cast<uintptr_t>(*ofTemplate ? held->tainted : taint::Now().tainted);
     }
 
     /// The client's own way around a template's level (CSimpleFrame::LoadXML 0x00493359 to 0x004933C2): one scope
