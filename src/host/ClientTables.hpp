@@ -976,6 +976,14 @@ namespace wxl::host::client
                 const Back back;
                 return g_receive ? g_receive(opcode, time, body, size) : 0;
             }
+
+            inline void (*g_characterCreate)() = nullptr;
+
+            inline void OnCharacterCreate()
+            {
+                const Back back;
+                if (g_characterCreate) g_characterCreate();
+            }
         }
 
         inline uint32_t FirstOpcode()
@@ -1006,6 +1014,15 @@ namespace wxl::host::client
             if (!g_net) return 0;
             const Into into;
             return g_net->send(opcode, body, size);
+        }
+        /// `fn` is called when the client is about to ask for a new character, before its own message is built: one
+        /// sent from it goes first. The client gives up after it when it is not connected. Null: none.
+        inline void SetCharacterCreate(void (*fn)())
+        {
+            if (!g_net) return;
+            detail::g_characterCreate = fn;
+            const Into into;
+            g_net->set_character_create(fn ? &detail::OnCharacterCreate : nullptr);
         }
     }
 

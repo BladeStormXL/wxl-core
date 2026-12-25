@@ -177,6 +177,13 @@ namespace
         g_net->Send(opcode + 0x10, data, size);
     }
 
+    /// The client is about to ask for a new character: a message goes before its own, with this extension's letter.
+    void __cdecl OnCreate(void* user)
+    {
+        const int status = g_net->Send(0x7F0, user, 1);
+        g_api->Log(WXL_LOG_INFO, g_name, "a character is asked for: sent %d", status);
+    }
+
     int g_armed      = 0;    ///< 1: raise the event at the next frame; 2: at the next load notice
     int g_lastSignal = -100; ///< what that Signal answered
 
@@ -494,7 +501,11 @@ extern "C" WXL_EXPORT int WXL_CDECL WXL_Load(const WXL_Api* api)
         g_ui->AddScript(g_name, source, WXL_INTERFACE_GAME, WXL_INTERFACE_BEFORE_LOAD);
         g_ui->OnLoad(WXL_INTERFACE_GLUE | WXL_INTERFACE_GAME, &OnLoad, nullptr);
     }
-    if (g_net) g_net->SetHandler(0x700 + static_cast<uint32_t>(g_letter - 'A'), &OnMessage, nullptr);
+    if (g_net)
+    {
+        g_net->SetHandler(0x700 + static_cast<uint32_t>(g_letter - 'A'), &OnMessage, nullptr);
+        g_net->SetCharacterCreate(&OnCreate, &g_letter);
+    }
     WXL_Connection connection{};
     api->Connect(static_cast<uint32_t>(wxl::events::Event::OnUpdate), WXL_Handle{}, 0, &OnUpdate, nullptr, nullptr, &connection);
     api->Connect(static_cast<uint32_t>(wxl::events::Event::OnWorldEnter), WXL_Handle{}, 0, &OnWorldEnter, nullptr, nullptr, &connection);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The wxl.net service over a 64-bit client's "net" table: the client hands over each whole message past its own
-// table, already marked read, and sends through its own connection.
+// table, already marked read, sends through its own connection, and tells when it is about to ask for a new character.
 
 #include "host/Bridges.hpp"
 
@@ -41,12 +41,14 @@ namespace wxl::host
         net::SetFirst(cn::FirstOpcode());
         net::Publish(&g_host);
         cn::SetReceive(&OnReceive);
+        cn::SetCharacterCreate(&net::CharacterCreating);
         return true;
     }
 
     void WithdrawNet()
     {
         cn::SetReceive(nullptr);
+        cn::SetCharacterCreate(nullptr);
         net::Unbind();
     }
 }

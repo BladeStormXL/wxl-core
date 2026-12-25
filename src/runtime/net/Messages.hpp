@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The net service ("wxl.net"): server messages past the client's handler table, given to the extensions.
+// The net service ("wxl.net"): server messages past the client's handler table, given to the extensions, and the
+// functions they have called before the client asks for a new character.
 
 #pragma once
 
@@ -53,6 +54,33 @@ namespace wxl::runtime::net
         std::map<uint32_t, Handler> m_handlers;
     };
 
+    /// What an extension has called when the client is about to ask for a new character.
+    struct CreateHandler
+    {
+        owners::Id           owner = owners::kCore;
+        WXL_NetCreateHandler fn    = nullptr;
+        void*                user  = nullptr;
+    };
+
+    /// One of those for each extension that asked, in the order they first did. Set comes from any thread, the reads
+    /// from the client's main one.
+    class CreateHandlers
+    {
+    public:
+        /// The owner's own is replaced in its place, or given back by a null `fn`. WXL_OK, or WXL_E_NOT_FOUND when
+        /// there is none to give back.
+        int Set(owners::Id owner, WXL_NetCreateHandler fn, void* user);
+        uint32_t DropOwner(owners::Id owner);
+
+        std::vector<owners::Id> Owners() const;
+        /// The owner's, copied out; false when it has none.
+        bool Find(owners::Id owner, CreateHandler& out) const;
+
+    private:
+        mutable std::mutex         m_lock;
+        std::vector<CreateHandler> m_handlers;
+    };
+
     /// A received message as the dispatch reads it: its opcode, then its body.
     struct Message
     {
@@ -86,12 +114,18 @@ namespace wxl::runtime::net
     /// the extension, and the message counts as handled.
     void Deliver(const Handler& handler, const Message& message, uint32_t timeReceived);
 
+    /// The client is about to ask for a new character and has built nothing of its message: calls each extension's
+    /// function as its own code, under the owners' guard. A fault or an exception there disables that extension, and
+    /// the next one is called. A function given back by one called before it is not called.
+    void CharacterCreating();
+
     /// Publishes wxl.net over `host` and registers its take-back.
     void Publish(const Host* host);
 
     /// The host's connection is gone: Connected answers 0 and Send WXL_E_NOT_FOUND from here on.
     void Unbind();
 
-    /// The same over the 32-bit client's connection; its dispatch hook is the "net" feature.
+    /// The same over the 32-bit client's connection; its dispatch hook is the "net" feature, the one that calls
+    /// CharacterCreating the "character-create" feature (client/ClientConnection/CharacterCreate.cpp).
     void Publish();
 }

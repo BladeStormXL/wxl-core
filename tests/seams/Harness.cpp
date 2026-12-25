@@ -135,6 +135,7 @@ int main()
     harness::CheckInterface();
     harness::CheckLuaValues();
     harness::CheckFiles();
+    harness::CheckCharacterCreate();
     std::printf("%d failure(s)\n", harness::g_failures);
     return harness::g_failures == 0 ? 0 : 1;
 }

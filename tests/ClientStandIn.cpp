@@ -778,7 +778,8 @@ namespace
         g_sent.push_back(Sent{ opcode, std::string(static_cast<const char*>(body), size) });
         return 1;
     }
-    void SetCharacterCreate(void (*)(void)) {}
+    void (*g_create)() = nullptr;
+    void SetCharacterCreate(void (*fn)(void)) { g_create = fn; }
     ext_net_api g_net = { sizeof(ext_net_api), 1, &FirstOpcode, &SetReceive, &Connected, &Send, &SetCharacterCreate };
 
     int Receive(uint32_t opcode, const std::string& body)
@@ -1756,7 +1757,7 @@ namespace
         g_stage(2);
         CHECK(Count("loaded at engine start") == 1);
         CHECK(Logged("scripted-a: loaded") && Logged("scripted-b: loaded") && !Logged("scripted-a: no wxl."));
-        CHECK(g_functions.size() >= 16 && g_eventNames && g_load && g_receive);
+        CHECK(g_functions.size() >= 16 && g_eventNames && g_load && g_receive && g_create);
         // Each table was asked for with its own version.
         CHECK(g_asked["lua"] == 1 && g_asked["interface"] == 2 && g_asked["net"] == 1 && g_asked["files"] == 2);
         // Nothing registered a redirect or a provider: the client was given neither.
@@ -1877,6 +1878,15 @@ namespace
         CHECK(Receive(0x700, "limit") == 1 && g_sent.size() == 1 && g_sent[0].body.size() == 0x7FFB);
         CHECK(Logged("scripted-a: limit: " + std::to_string(WXL_OK) + ", one more: " + std::to_string(WXL_E_INVALID_ARGUMENT)));
 
+        // A character asked for: both extensions send first. Not connected: both are called, nothing goes.
+        g_sent.clear();
+        g_create();
+        CHECK(g_sent.size() == 2 && g_sent[0].opcode == 0x7F0 && g_sent[0].body == "A" && g_sent[1].opcode == 0x7F0 && g_sent[1].body == "B");
+        g_connected = false;
+        g_create();
+        CHECK(g_sent.size() == 2 && Logged("scripted-b: a character is asked for: sent " + std::to_string(WXL_E_NOT_FOUND)));
+        g_connected = true;
+
         // The frames: OnUpdate. Two were told above, for the event raised from a frame.
         g_frame();
         g_frame();
@@ -1892,6 +1902,9 @@ namespace
             CHECK(SelfOf("scripted-a.dll") == 0 && g.stack.size() == stack && !g_jump);
             CHECK(Call("TB_Add", { fakelua::Number(1), fakelua::Number(1) }).Printed() == "error Test.lua:7: TB_Add: its extension is disabled");
             CHECK(Receive(0x701, "ping") == 0); // its opcode was taken back
+            g_sent.clear();
+            g_create(); // and it is told of no character any more
+            CHECK(g_sent.size() == 1 && g_sent[0].body == "A");
             int wrong = 0;
             for (int i = 0; i < 1000; ++i)
                 if (Call("TA_Fail", { fakelua::String("after") }).Printed() != "error Test.lua:7: after" || SelfOf("scripted-a.dll") != 0) ++wrong;
@@ -1939,7 +1952,7 @@ namespace
         CHECK(Count("extensions: 'wxl-test-current' ends; it held nothing to take back") == 2);
         // Both were disabled by their faults: refused to the end.
         CHECK(Logged("scripted-b: unloading: read 10, ") && Logged("scripted-a: unloading: read 10, "));
-        CHECK(!g_eventNames && !g_load && !g_receive && g_frame && g_stage);
+        CHECK(!g_eventNames && !g_load && !g_receive && !g_create && g_frame && g_stage);
         PoisonTables();
         const Outcome late = Call("TA_Add", { fakelua::Number(1), fakelua::Number(1) });
         CHECK(!late.raised && late.results.empty());
@@ -2172,7 +2185,7 @@ namespace
         g_stage(2);
         CHECK(Count("host: wxl.net is not published: the client lacks the \"net\" table") == 1 && !Logged("host: wxl.lua "));
         CHECK(Logged("scripted-a: no wxl.net") && !Logged("scripted-a: no wxl.lua") && Logged("scripted-a: loaded"));
-        CHECK(!g_receive);
+        CHECK(!g_receive && !g_create);
         CHECK(g_opened == 2 && Count("host: OnWorldEnter and OnWorldLeave are not raised: the client gave no table of "
                                      "its world of entities") == 1);
         // An extension that asks for its table gets none, and is told why once.

@@ -62,6 +62,46 @@ namespace wxl::runtime::net
         return m_handlers.size();
     }
 
+    int CreateHandlers::Set(owners::Id owner, WXL_NetCreateHandler fn, void* user)
+    {
+        if (!fn) return DropOwner(owner) ? WXL_OK : WXL_E_NOT_FOUND;
+        std::lock_guard<std::mutex> guard(m_lock);
+        for (CreateHandler& held : m_handlers)
+        {
+            if (held.owner != owner) continue;
+            held = CreateHandler{ owner, fn, user };
+            return WXL_OK;
+        }
+        m_handlers.push_back(CreateHandler{ owner, fn, user });
+        return WXL_OK;
+    }
+
+    uint32_t CreateHandlers::DropOwner(owners::Id owner)
+    {
+        std::lock_guard<std::mutex> guard(m_lock);
+        return static_cast<uint32_t>(std::erase_if(m_handlers, [owner](const CreateHandler& held) { return held.owner == owner; }));
+    }
+
+    std::vector<owners::Id> CreateHandlers::Owners() const
+    {
+        std::lock_guard<std::mutex> guard(m_lock);
+        std::vector<owners::Id>     owners;
+        for (const CreateHandler& held : m_handlers) owners.push_back(held.owner);
+        return owners;
+    }
+
+    bool CreateHandlers::Find(owners::Id owner, CreateHandler& out) const
+    {
+        std::lock_guard<std::mutex> guard(m_lock);
+        for (const CreateHandler& held : m_handlers)
+        {
+            if (held.owner != owner) continue;
+            out = held;
+            return true;
+        }
+        return false;
+    }
+
     bool Split(const uint8_t* data, uint32_t base, uint32_t read, uint32_t size, Message& out)
     {
         if (!data || read < base || read > size || size - read < 2) return false;
