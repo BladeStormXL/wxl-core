@@ -1,0 +1,1052 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The wxl.xml service of the 32-bit core over the client's own Lua: the stock Wow.exe laid at its base, a script
+// state made by its lua_newstate, the registry of words, the script registry and their seams linked in. The words
+// are declared with the SDK's C++ names, as an extension does.
+//
+// What the client's loader does is checked in two ways. Its code is read where it stands: the calls each function
+// makes and their order (the template read, the taint put back, the template given back), who calls the functions
+// the core hooks, the layout of a node through the client's own XMLNode::GetAttributeByName. And a loader of this
+// test makes the same calls in the same order through the core's detours, on script objects that stand in (a block
+// with the client's layout of FrameScript_Object, registered by the client's own RegisterScriptObject): frames,
+// textures, templates, child frames, OnLoad. No frame of the client is made here: its classes need a screen.
+// Skipped without a Wow.exe.
+
+#include "StockImage.hpp"
+
+#include "engine/hook/Hook.hpp"
+#include "engine/script/LuaRegistry.hpp"
+#include "engine/script/ScriptSeams.hpp"
+#include "engine/script/Taint.hpp"
+#include "engine/script/XmlSeams.hpp"
+#include "runtime/HookPoints.hpp"
+#include "runtime/Owners.hpp"
+#include "runtime/script/Interface.hpp"
+#include "runtime/script/Script.hpp"
+#include "runtime/xml/Xml.hpp"
+#include "wxl/Core.hpp"
+#include "wxl/Xml.hpp"
+#include "wxl/game/Script.hpp"
+#include "wxl/offsets/CScriptRegion.hpp"
+#include "wxl/offsets/CSimpleAnim.hpp"
+#include "wxl/offsets/CSimpleAnimGroup.hpp"
+#include "wxl/offsets/CSimpleFontString.hpp"
+#include "wxl/offsets/CSimpleFrame.hpp"
+#include "wxl/offsets/CSimplePathAnim.hpp"
+#include "wxl/offsets/CSimpleTexture.hpp"
+#include "wxl/offsets/FrameScript_Object.hpp"
+#include "wxl/offsets/XMLNode.hpp"
+#include "wxl/offsets/free/F.hpp"
+#include "wxl/offsets/free/FrameScript.hpp"
+#include "wxl/offsets/free/L.hpp"
+#include "wxl/offsets/free/O.hpp"
+#include "wxl/offsets/free/lua.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace wxl::script::profiles
+{
+    void LoadStartupOnce() {}
+}
+
+namespace
+{
+    namespace stock  = wxl::stock;
+    namespace gs     = wxl::game::script;
+    namespace off    = wxl::offsets;
+    namespace taint  = wxl::script::taint;
+    namespace xml    = wxl::runtime::xml;
+    namespace owners = wxl::runtime::owners;
+    using wxl::game::Native;
+
+#define CHECK(cond) stock::Check((cond), #cond)
+
+    // ---- the hooks ------------------------------------------------------------------------------------------------
+    struct Hooked
+    {
+        uintptr_t address  = 0;
+        void*     detour   = nullptr;
+        void**    original = nullptr;
+    };
+    std::map<std::string, Hooked> g_hooks;
+
+    template <class Fn>
+    Fn Detour(const char* name) { return reinterpret_cast<Fn>(g_hooks[name].detour); }
+
+    void __fastcall OrigRegister(void* object, void*, const char* name)
+    {
+        const Hooked& hook = g_hooks["FrameScript_Object::RegisterScriptObject"];
+        stock::Unstub(hook.address);
+        Native<void(__thiscall*)(void*, const char*)>(hook.address)(object, name);
+        stock::Stub(hook.address, hook.detour);
+    }
+    void __fastcall OrigUnregister(void* object, void*, const char* name)
+    {
+        const Hooked& hook = g_hooks["FrameScript_Object::UnregisterScriptObject"];
+        stock::Unstub(hook.address);
+        Native<void(__thiscall*)(void*, const char*)>(hook.address)(object, name);
+        stock::Stub(hook.address, hook.detour);
+    }
+    void __fastcall  OrigDestroy(void*, void*) {}
+    void* __fastcall OrigDelete(void* object, void*, unsigned) { return object; }
+
+    void* g_state      = nullptr;
+    int   g_handled    = 0;
+    int   g_handlerRef = 0;
+
+    void* __cdecl Allocate(void*, void* block, size_t, size_t size)
+    {
+        if (size) return std::realloc(block, size);
+        std::free(block);
+        return nullptr;
+    }
+
+    void** ContextCell()
+    {
+        const auto* code = reinterpret_cast<const uint8_t*>(off::FrameScript_GetContext);
+        if (code[0] != 0xA1 || code[5] != 0xC3) return nullptr;
+        void** cell;
+        std::memcpy(&cell, code + 1, sizeof cell);
+        return cell;
+    }
+
+    int __cdecl ErrorHandler(void*)
+    {
+        ++g_handled;
+        return 1;
+    }
+
+    void OpenState()
+    {
+        using NewStateFn = void*(__cdecl*)(void* allocate, void* user, int profile);
+        g_state        = Native<NewStateFn>(off::lua_newstate)(reinterpret_cast<void*>(&Allocate), nullptr, 0);
+        *ContextCell() = g_state;
+        Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(g_state, reinterpret_cast<void*>(&ErrorHandler), 0);
+        g_handlerRef = gs::Ref(g_state, gs::kRegistryIndex);
+        for (int i = 0; i <= 5; ++i)
+        {
+            gs::PushString(g_state, ("n" + std::to_string(i)).c_str());
+            gs::PushNumber(g_state, i);
+            gs::RawSet(g_state, gs::kGlobalsIndex);
+        }
+    }
+
+    void __cdecl OrigClose()
+    {
+        Native<void(__cdecl*)(void*)>(off::lua_close)(g_state);
+        g_state        = nullptr;
+        *ContextCell() = nullptr;
+    }
+    int __cdecl  HandlerRef() { return g_handlerRef; }
+    void __cdecl Where(void* state, int) { gs::PushString(state, "script: "); }
+    void __cdecl OrigValidate(const void*) {}
+    int __cdecl  OrigCreateFrames(const char*, const char*, void*, void*) { return 1; }
+
+    // ---- the loader's own functions, stood in: declared here, written after the objects --------------------------
+    void __fastcall  OrigRegionLoad(void* region, void*, void* node, void* status);
+    void __fastcall  OrigNothing(void*, void*, void*, void*) {}
+    void __fastcall  OrigFramePost(void* frame, void*, void* node, void* status);
+    void* __cdecl    OrigAcquire(const char* name, const char** tainted, char* locked);
+    void __cdecl     OrigRelease(const char* name);
+    void* __cdecl    OrigCreate(void* node, void* parent, void* status);
+}
+
+namespace wxl::hook
+{
+    bool Install(const char* name, void* target, void* detour, void** original, int, bool)
+    {
+        const auto        address = reinterpret_cast<uintptr_t>(target);
+        const std::string point   = name;
+        g_hooks[point]            = Hooked{ address, detour, original };
+        if (point == "FrameScript_Object::RegisterScriptObject") *original = reinterpret_cast<void*>(&OrigRegister);
+        else if (point == "FrameScript_Object::UnregisterScriptObject") *original = reinterpret_cast<void*>(&OrigUnregister);
+        else if (point == "FrameScript_Object::~FrameScript_Object") *original = reinterpret_cast<void*>(&OrigDestroy);
+        else if (point == "FrameScript_Object::~FrameScript_Object (deleting)") *original = reinterpret_cast<void*>(&OrigDelete);
+        else if (point == "FrameScript_Destroy") *original = reinterpret_cast<void*>(&OrigClose);
+        else if (point == "CScriptRegion::LoadXML") *original = reinterpret_cast<void*>(&OrigRegionLoad);
+        else if (point == "CSimpleFrame::PostLoadXML") *original = reinterpret_cast<void*>(&OrigFramePost);
+        else if (point == "FrameXML_AcquireHashNode") *original = reinterpret_cast<void*>(&OrigAcquire);
+        else if (point == "FrameXML_ReleaseHashNode") *original = reinterpret_cast<void*>(&OrigRelease);
+        else if (point == "FrameXML_CreateFrame") *original = reinterpret_cast<void*>(&OrigCreate);
+        else if (point.find("LoadXML") != std::string::npos) *original = reinterpret_cast<void*>(&OrigNothing);
+        else return false;
+        if (point.find("egisterScriptObject") != std::string::npos) stock::Stub(address, detour);
+        return true;
+    }
+}
+
+namespace wxl::runtime::hookpoints
+{
+    int AttachByName(const char* pointName, void* detour, void** original, int)
+    {
+        const std::string point = pointName;
+        g_hooks[point]          = Hooked{ 0, detour, original };
+        if (point == "OsValidateFunctionPointer")
+        {
+            *original = reinterpret_cast<void*>(&OrigValidate);
+            stock::Stub(off::OsValidateFunctionPointer, detour);
+        }
+        else if (point == "FrameXML_CreateFrames") *original = reinterpret_cast<void*>(&OrigCreateFrames);
+        else return 0;
+        return 1;
+    }
+}
+
+namespace
+{
+    // ---- a node as the client lays it out -------------------------------------------------------------------------
+    struct Attribute
+    {
+        uint32_t    before[2];
+        const char* name;
+        uint32_t    between[2];
+        const char* value;
+    };
+    struct Node
+    {
+        void*       userData;
+        Node*       parent;
+        Node*       child;
+        uint32_t    nameHead[2];
+        const char* name;
+        const char* text;
+        uint32_t    textSize;
+        uint32_t    room;
+        uint32_t    count;
+        Attribute*  attributes;
+        uint32_t    chunk;
+        uint32_t    offset;
+        Node*       next;
+    };
+    static_assert(sizeof(Attribute) == 0x18 && offsetof(Attribute, name) == 0x08 && offsetof(Attribute, value) == 0x14);
+    static_assert(offsetof(Node, parent) == 0x04 && offsetof(Node, child) == 0x08 && offsetof(Node, name) == 0x14 &&
+                  offsetof(Node, text) == 0x18 && offsetof(Node, count) == 0x24 && offsetof(Node, attributes) == 0x28 &&
+                  offsetof(Node, next) == 0x34);
+
+    std::deque<Node>                   g_nodes;
+    std::deque<std::vector<Attribute>> g_attributes;
+
+    using Pairs = std::vector<std::pair<const char*, const char*>>;
+
+    Node* El(const char* name, const Pairs& attributes = {}, const std::vector<Node*>& children = {})
+    {
+        Node& node = g_nodes.emplace_back();
+        node       = Node{};
+        node.name  = name;
+        auto& list = g_attributes.emplace_back();
+        for (const auto& [key, value] : attributes) list.push_back(Attribute{ {}, key, {}, value });
+        node.count      = static_cast<uint32_t>(list.size());
+        node.attributes = list.data();
+        Node* last      = nullptr;
+        for (Node* child : children)
+        {
+            child->parent = &node;
+            (last ? last->next : node.child) = child;
+            last = child;
+        }
+        return &node;
+    }
+
+    const char* Said(Node* node, const char* name)
+    {
+        return Native<off::XMLNode::GetAttributeByNameFn>(off::XMLNode::GetAttributeByName)(node, nullptr, name);
+    }
+    Node* Child(Node* node, const char* name)
+    {
+        for (Node* child = node->child; child; child = child->next)
+            if (_stricmp(child->name, name) == 0) return child;
+        return nullptr;
+    }
+
+    // ---- a script object as the client lays it out ----------------------------------------------------------------
+    struct Widget
+    {
+        void**       vtable     = nullptr;
+        int32_t      registered = 0;
+        int32_t      ref        = -2;
+        uint8_t      rest[0x100 - 12] = {};
+        const char*  name   = nullptr;
+        const char*  type   = "Frame";
+        Widget*      parent = nullptr;
+        int          metatable = 0;
+        std::string  onLoad; ///< what its <Scripts> would run
+    };
+    static_assert(offsetof(Widget, registered) == 4 && offsetof(Widget, ref) == 8);
+
+    const char* __fastcall VName(Widget* self, void*) { return self->name; }
+    int __fastcall         VMetaTable(Widget* self, void*) { return self->metatable; }
+    void* __fastcall       VNone(Widget*, void*) { return nullptr; }
+    char __fastcall        VIsAType(Widget*, void*, int) { return 1; }
+    Widget* __fastcall     VParent(Widget* self, void*) { return self->parent; }
+    /// As the client's IsA(name): the type, "Region" for a frame, a button, a texture, and "Object".
+    char __fastcall VIsAName(Widget* self, void*, const char* name)
+    {
+        if (_stricmp(name, self->type) == 0 || _stricmp(name, "Object") == 0) return 1;
+        if (_stricmp(self->type, "AnimationGroup") == 0) return 0;
+        if (_stricmp(name, "Region") == 0) return 1;
+        return _stricmp(self->type, "Button") == 0 && _stricmp(name, "Frame") == 0;
+    }
+    const char* __fastcall VTypeName(Widget* self, void*) { return self->type; }
+
+    /// One table of virtual functions for each class: the core tells the classes apart by it.
+    struct Class
+    {
+        const char* type;
+        void*       virtuals[8];
+    };
+#define WXL_TEST_CLASS(name)                                                                                          \
+    { name,                                                                                                           \
+      { reinterpret_cast<void*>(&VNone), reinterpret_cast<void*>(&VName), reinterpret_cast<void*>(&VMetaTable),       \
+        reinterpret_cast<void*>(&VNone), reinterpret_cast<void*>(&VIsAType), reinterpret_cast<void*>(&VParent),       \
+        reinterpret_cast<void*>(&VIsAName), reinterpret_cast<void*>(&VTypeName) } }
+    Class g_classes[] = { WXL_TEST_CLASS("Frame"), WXL_TEST_CLASS("Button"), WXL_TEST_CLASS("Texture"),
+                          WXL_TEST_CLASS("AnimationGroup") };
+
+    std::deque<Widget> g_widgets;
+    int                g_methods = 0; ///< the table of the methods of every type here, in the registry
+
+    Widget& New(const char* type, Widget* parent, bool withTable = true)
+    {
+        Widget& widget = g_widgets.emplace_back();
+        widget.type    = "Frame";
+        for (Class& known : g_classes)
+            if (_stricmp(known.type, type) == 0)
+            {
+                widget.vtable = known.virtuals;
+                widget.type   = known.type;
+            }
+        if (!widget.vtable) widget.vtable = g_classes[0].virtuals;
+        widget.parent    = parent;
+        widget.metatable = g_methods;
+        (void)withTable;
+        return widget;
+    }
+
+    // ---- scripts ------------------------------------------------------------------------------------------------
+    const taint::State kClean{ nullptr, 0, 0 };
+    std::string        g_order; ///< what ran, in order
+    std::string        g_ranAs; ///< the taint T_Note ran under
+
+    /// Runs `code` with one scope open, under `addon`'s taint when it is one's; the taint globals are then put back
+    /// as found. "ok", or "error".
+    std::string Run(const std::string& code, const char* addon = nullptr, bool keepTaint = false)
+    {
+        using LoadFn = int(__cdecl*)(void* state, const char* buffer, size_t size, const char* name);
+        const taint::State found = taint::Now();
+        const int          base  = gs::ArgCount(g_state);
+        if (!keepTaint) taint::Set(taint::State{ addon, 1, 0 });
+        int status = Native<LoadFn>(off::luaL_loadbuffer)(g_state, code.data(), code.size(), "=test");
+        if (status == 0) status = gs::PCall(g_state, 0, 0, 0);
+        gs::SetTop(g_state, base);
+        if (!keepTaint) taint::Set(found);
+        return status == 0 ? "ok" : "error";
+    }
+
+    /// The taint of widget[key], as a script's read would tell it: "clean", the addon, or "absent".
+    std::string TaintOf(Widget& widget, const char* key)
+    {
+        const taint::State found = taint::Now();
+        taint::Set(kClean);
+        gs::RawGetI(g_state, gs::kRegistryIndex, widget.ref);
+        gs::PushString(g_state, key);
+        taint::Set(taint::State{ nullptr, 1, 0 });
+        gs::RawGet(g_state, -2);
+        const char* const told   = taint::Now().tainted;
+        const bool        absent = gs::Type(g_state, -1) == gs::kTypeNil;
+        gs::SetTop(g_state, -3);
+        taint::Set(found);
+        return absent ? "absent" : told ? told : "clean";
+    }
+
+    /// widget[key] as text: a string, a number, "true", "widget", "table", "function" or "nil".
+    std::string Field(Widget& widget, const char* key)
+    {
+        const taint::State found = taint::Now();
+        taint::Set(kClean);
+        gs::RawGetI(g_state, gs::kRegistryIndex, widget.ref);
+        gs::PushString(g_state, key);
+        gs::RawGet(g_state, -2);
+        std::string out;
+        char        number[40];
+        switch (gs::Type(g_state, -1))
+        {
+            case 0: out = "nil"; break;
+            case 1: out = gs::ToBoolean(g_state, -1) ? "true" : "false"; break;
+            case 3:
+                std::snprintf(number, sizeof number, "%g", gs::ToNumber(g_state, -1));
+                out = number;
+                break;
+            case 4: out = gs::ToString(g_state, -1); break;
+            case 5: out = wxl::script::WidgetAtIndex(g_state, gs::ArgCount(g_state)) ? "widget" : "table"; break;
+            case 6: out = "function"; break;
+            default: out = "?"; break;
+        }
+        gs::SetTop(g_state, -3);
+        taint::Set(found);
+        return out;
+    }
+
+    // ---- the loader, in the order of the client's ------------------------------------------------------------------
+    struct Template
+    {
+        Node*       node;
+        const char* tainted;
+        bool        busy;
+    };
+    std::map<std::string, Template> g_templates;
+
+    void* __cdecl OrigAcquire(const char* name, const char** tainted, char* locked)
+    {
+        const auto found = g_templates.find(name);
+        if (found == g_templates.end()) return nullptr;
+        *locked            = found->second.busy ? 1 : 0;
+        *tainted           = found->second.tainted;
+        found->second.busy = true;
+        return found->second.node;
+    }
+    void __cdecl OrigRelease(const char* name) { g_templates[name].busy = false; }
+
+    using LoadDetourFn    = void(__fastcall*)(void* self, void* edx, void* node, void* status);
+    using AcquireDetourFn = void*(__cdecl*)(const char* name, const char** tainted, char* locked);
+    using ReleaseDetourFn = void(__cdecl*)(const char* name);
+    using CreateDetourFn  = void*(__cdecl*)(void* node, void* parent, void* status);
+
+    Node* Acquire(const char* name, const char** tainted, char* locked)
+    {
+        return static_cast<Node*>(Detour<AcquireDetourFn>("FrameXML_AcquireHashNode")(name, tainted, locked));
+    }
+    void Release(const char* name) { Detour<ReleaseDetourFn>("FrameXML_ReleaseHashNode")(name); }
+    void RegionLoad(Widget& widget, Node* node)
+    {
+        Detour<LoadDetourFn>("CScriptRegion::LoadXML")(reinterpret_cast<uint8_t*>(&widget) + 0x20, nullptr, node, nullptr);
+    }
+
+    /// CScriptRegion::LoadXML (0x00488670): parentKey, written as the client writes it.
+    void __fastcall OrigRegionLoad(void* region, void*, void* node, void*)
+    {
+        auto* const widget = reinterpret_cast<Widget*>(static_cast<uint8_t*>(region) - 0x20);
+        auto* const level  = static_cast<Node*>(node);
+        if (const char* code = Said(level, "onLoad")) widget->onLoad = code;
+        const char* key = Said(level, "parentKey");
+        if (!key || !widget->parent || !g_state) return;
+        const uint64_t self = wxl::script::WidgetOf(widget), parent = wxl::script::WidgetOf(widget->parent);
+        if (!self || !parent) return;
+        wxl::script::PushWidgetTable(g_state, parent);
+        gs::PushString(g_state, key);
+        wxl::script::PushWidgetTable(g_state, self);
+        gs::RawSet(g_state, -3);
+        gs::SetTop(g_state, -2);
+    }
+
+    /// The names of an `inherits`, as CSimpleFrame::LoadXML cuts them (SStrTokenize with " ,").
+    std::vector<std::string> Names(const char* list)
+    {
+        std::vector<std::string> names;
+        std::string              one;
+        for (const char* at = list ? list : "";; ++at)
+        {
+            if (*at && *at != ' ' && *at != ',')
+            {
+                one += *at;
+                continue;
+            }
+            if (!one.empty()) names.push_back(one);
+            one.clear();
+            if (!*at) break;
+        }
+        return names;
+    }
+
+    /// Around a template's level of a frame, as CSimpleFrame::LoadXML (0x00493359 to 0x004933C2) and
+    /// CSimpleFrame::LoadXMLInheritance do.
+    template <class Body>
+    void UnderTaint(const char* tainted, Body body)
+    {
+        taint::State now = taint::Now();
+        const char*  saved = now.tainted;
+        ++now.expected;
+        if (now.expected && !now.closure) now.tainted = tainted;
+        taint::Set(now);
+        body();
+        now = taint::Now();
+        if (now.expected && !now.closure) now.tainted = saved;
+        if (--now.expected <= 0) now.expected = 0;
+        taint::Set(now);
+    }
+
+    /// CSimpleTexture::LoadXML (0x00485F40): one template, read with the taint in place, then the level.
+    void TextureLoad(Widget& texture, Node* node)
+    {
+        if (const char* inherits = Said(node, "inherits"))
+        {
+            const char* tainted = nullptr;
+            char        locked  = 0;
+            Node*       base    = Acquire(inherits, &tainted, &locked);
+            if (base && !locked)
+            {
+                TextureLoad(texture, base);
+                Release(inherits);
+            }
+        }
+        RegionLoad(texture, node);
+    }
+    /// LoadXML_Texture (0x00815F40).
+    Widget* MakeTexture(Node* node, Widget* frame)
+    {
+        Widget& texture = New("Texture", frame);
+        TextureLoad(texture, node);
+        Detour<LoadDetourFn>("CSimpleTexture::PostLoadXML")(&texture, nullptr, node, nullptr);
+        return &texture;
+    }
+
+    /// CSimpleFrame::LoadXML (0x004932C0), with the part of the class: the layers.
+    void FrameLoad(Widget& frame, Node* node)
+    {
+        for (const std::string& name : Names(Said(node, "inherits")))
+        {
+            const char* tainted = nullptr;
+            char        locked  = 0;
+            Node*       base    = Acquire(name.c_str(), &tainted, &locked);
+            if (!base || locked) continue;
+            UnderTaint(tainted, [&] { FrameLoad(frame, base); });
+            Release(name.c_str());
+        }
+        RegionLoad(frame, node);
+        if (Node* layers = Child(node, "Layers"))
+            for (Node* layer = layers->child; layer; layer = layer->next)
+                for (Node* region = layer->child; region; region = region->next) MakeTexture(region, &frame);
+    }
+
+    /// CSimpleFrame::LoadXMLInheritance (0x0048F400): the child frames of each level, templates first.
+    void FrameChildren(Widget& frame, Node* node)
+    {
+        for (const std::string& name : Names(Said(node, "inherits")))
+        {
+            const char* tainted = nullptr;
+            char        locked  = 0;
+            Node*       base    = Acquire(name.c_str(), &tainted, &locked);
+            if (!base || locked) continue;
+            UnderTaint(tainted, [&] { FrameChildren(frame, base); });
+            Release(name.c_str());
+        }
+        if (Node* frames = Child(node, "Frames"))
+            for (Node* child = frames->child; child; child = child->next)
+                Detour<CreateDetourFn>("FrameXML_CreateFrame")(child, &frame, nullptr);
+    }
+
+    /// CSimpleFrame::PostLoadXML (0x00490410): the child frames, then OnLoad.
+    void __fastcall OrigFramePost(void* frame, void*, void* node, void*)
+    {
+        auto* const widget = static_cast<Widget*>(frame);
+        FrameChildren(*widget, static_cast<Node*>(node));
+        if (!widget->onLoad.empty()) Run(widget->onLoad, nullptr, true);
+    }
+
+    /// FrameXML_CreateFrame (0x00812FA0): the object, LoadXML, PostLoadXML.
+    void* __cdecl OrigCreate(void* node, void* parent, void*)
+    {
+        auto* const level = static_cast<Node*>(node);
+        Widget&     frame = New(level->name, static_cast<Widget*>(parent));
+        FrameLoad(frame, level);
+        Detour<LoadDetourFn>("CSimpleFrame::PostLoadXML")(&frame, nullptr, node, nullptr);
+        return &frame;
+    }
+
+    /// An element at the top of a file: the client's, or an addon's.
+    Widget& Create(Node* node, const taint::State& in = kClean)
+    {
+        taint::Set(in);
+        return *static_cast<Widget*>(Detour<CreateDetourFn>("FrameXML_CreateFrame")(node, nullptr, nullptr));
+    }
+
+    // ---- the code of the client, read where it stands ----------------------------------------------------------
+    uintptr_t CallTarget(uintptr_t site)
+    {
+        const auto* code = reinterpret_cast<const uint8_t*>(site);
+        if (code[0] != 0xE8) return 0;
+        int32_t relative;
+        std::memcpy(&relative, code + 1, sizeof relative);
+        return site + 5 + static_cast<uintptr_t>(relative);
+    }
+    /// Every direct call of `target` in the code of the client.
+    std::vector<uintptr_t> CallersOf(uintptr_t target)
+    {
+        std::vector<uintptr_t> sites;
+        for (uintptr_t at = 0x00401000; at < 0x009DE000; ++at)
+            if (*reinterpret_cast<const uint8_t*>(at) == 0xE8 && CallTarget(at) == target) sites.push_back(at);
+        return sites;
+    }
+    bool Calls(uintptr_t target, std::vector<uintptr_t> sites) { return CallersOf(target) == sites; }
+    /// Whether the code from `from` to `to` writes or reads the cell at `address` by its address.
+    bool Names(uintptr_t from, uintptr_t to, uint32_t address)
+    {
+        for (uintptr_t at = from; at + 4 <= to; ++at)
+            if (std::memcmp(reinterpret_cast<const void*>(at), &address, 4) == 0) return true;
+        return false;
+    }
+
+    void CheckClient()
+    {
+        // A level of a frame, a texture, a font string: only their three LoadXML call CScriptRegion::LoadXML.
+        CHECK(Calls(off::CScriptRegion::LoadXML, { 0x00485FC7, 0x00487484, 0x0049341E }));
+        // CSimpleFrame::LoadXML: the template found, read through the object's virtual LoadXML (call edx), the taint
+        // found put back, then the template given back; the level's own part comes after.
+        CHECK(CallTarget(0x00493338) == off::FrameXML_AcquireHashNode && CallTarget(0x004933D3) == off::FrameXML_ReleaseHashNode);
+        CHECK(std::memcmp(reinterpret_cast<const void*>(0x00493393), "\xFF\xD2", 2) == 0);
+        CHECK(Names(0x00493370, 0x00493393, off::lua_tainted) && Names(0x004933A4, 0x004933B6, off::lua_tainted));
+        // A texture and a font string read their template by calling themselves, with the taint in place: nothing of
+        // their code up to the level's own read names lua_tainted.
+        CHECK(CallTarget(0x00485F72) == off::FrameXML_AcquireHashNode && CallTarget(0x00485F91) == off::FrameXML_ReleaseHashNode &&
+              !Names(off::CSimpleTexture::LoadXML, 0x00485FC7, off::lua_tainted));
+        CHECK(CallTarget(0x00487434) == off::FrameXML_AcquireHashNode && CallTarget(0x00487455) == off::FrameXML_ReleaseHashNode &&
+              !Names(off::CSimpleFontString::LoadXML, 0x00487484, off::lua_tainted));
+        // An animation group calls itself for its template; an animation's five classes call CSimpleAnim::LoadXML,
+        // which reads its template through the virtual one: it has no call of itself.
+        CHECK(Calls(off::CSimpleAnimGroup::LoadXML, { 0x0049A0AF, 0x0049E4A6, 0x00816041 }) &&
+              CallTarget(0x0049A0B5) == off::FrameXML_ReleaseHashNode);
+        CHECK(Calls(off::CSimpleAnim::LoadXML, { 0x0049BB13, 0x0049BC20, 0x0049BD33, 0x0049BF13, 0x0049C180 }) &&
+              CallTarget(0x0049B863) == off::FrameXML_ReleaseHashNode);
+        // Every release of a template in the client: the five readers of a level, the child frames, a control point,
+        // and the script functions that make an object from a template.
+        CHECK(Calls(off::FrameXML_ReleaseHashNode, { 0x00485F91, 0x00487455, 0x0048F501, 0x004933D3, 0x0049882F, 0x0049A0B5,
+                                                     0x0049B863, 0x0049E4C2, 0x004A21B7, 0x004A240F, 0x004A7D60, 0x004A811B,
+                                                     0x0081BCA5 }));
+        // PostLoadXML: a frame's is called by name from the two classes that have their own, first thing; a texture's
+        // and a font string's from the loader of a layer and from the script function, each right after LoadXML and
+        // before the release; an animation's only through its table of virtual functions.
+        CHECK(Calls(off::CSimpleFrame::PostLoadXML, { 0x0057BEB0, 0x0061FB46 }));
+        CHECK(Calls(off::CSimpleTexture::PostLoadXML, { 0x004A21A7, 0x00815F92 }) &&
+              Calls(off::CSimpleFontString::PostLoadXML, { 0x004A23FF, 0x00815FF2 }) &&
+              Calls(off::CSimpleAnimGroup::PostLoadXML, { 0x0049E4B2, 0x0081604A }) &&
+              Calls(off::CSimpleAnim::PostLoadXML, {}) && Calls(off::CSimplePathAnim::PostLoadXML, {}));
+        // Who makes a frame: the child frames of a level, a file, the script function, a scroll frame's child.
+        CHECK(Calls(off::FrameXML_CreateFrame, { 0x0048F536, 0x008142CA, 0x0081BDDD, 0x0096B952 }));
+        // The child frames are made by CSimpleFrame::LoadXMLInheritance, which calls itself for the templates and which
+        // PostLoadXML calls (0x00490493) before its two runs of a script, OnLoad then OnShow (0x0049055E, 0x0049058B).
+        CHECK(Calls(off::CSimpleFrame::LoadXMLInheritance, { 0x0048F4BE, 0x00490493 }) && CallTarget(0x0049055E) != 0 &&
+              CallTarget(0x0049055E) == CallTarget(0x0049058B));
+    }
+}
+
+// ---- the extension: the four words, written with the SDK's names --------------------------------------------------
+namespace
+{
+    using wxl::XmlCall;
+    using wxl::XmlNode;
+
+    wxl::Xml g_xml;
+    int      g_radius = 0, g_tries = 0, g_last = 0;
+    std::string g_radiusSaid, g_doneAs;
+
+    std::vector<std::string> Split(std::string_view list, const char* cuts)
+    {
+        std::vector<std::string> parts;
+        std::string              one;
+        for (const char c : list)
+        {
+            if (!std::strchr(cuts, c))
+            {
+                one += c;
+                continue;
+            }
+            if (!one.empty()) parts.push_back(one);
+            one.clear();
+        }
+        if (!one.empty()) parts.push_back(one);
+        return parts;
+    }
+
+    /// "$parent" is the parent, any other name a field that is a widget.
+    wxl::Widget Follow(XmlCall& call, wxl::Widget from, std::string_view path)
+    {
+        for (const std::string& step : Split(path, "."))
+        {
+            from = step == "$parent" ? from.Parent() : call.Field(from, step);
+            if (!from) break;
+        }
+        return from;
+    }
+
+    void DeclareWords()
+    {
+        // Declared before the word it runs after: the order is still mixin, then KeyValues.
+        CHECK(g_xml.Block("Object", "KeyValues", [](XmlCall& call, XmlNode block) {
+            g_order += "keys;";
+            for (XmlNode pair : block.Children())
+            {
+                const std::string_view key = pair.Attribute("key"), value = pair.Attribute("value"), type = pair.Attribute("type");
+                if (key.empty()) continue;
+                if (type == "global") call.SetGlobal(call.Self(), key, value, "Scope");
+                else if (type == "number") call.Set(call.Self(), key, std::atof(std::string(value).c_str()));
+                else if (type == "boolean") call.Set(call.Self(), key, value == "true");
+                else call.Set(call.Self(), key, value);
+            }
+        }, wxl::After("mixin")).HasValue());
+        CHECK(g_xml.Attribute("Object", "mixin", [](XmlCall& call, std::string_view value) {
+            g_order += "mixin;";
+            for (const std::string& name : Split(value, ", ")) call.Mixin(call.Self(), name);
+            call.Set(call.Self(), "afterMixin", true);
+        }).HasValue());
+        CHECK(g_xml.Attribute("Region", "parentArray", [](XmlCall& call, std::string_view value) {
+            call.Append(call.Self().Parent(), value, call.Self(), XmlCall::Once);
+        }).HasValue());
+        CHECK(g_xml.Attribute("Region", "Anchors/Anchor", "relativeKey", [](XmlCall& call, std::string_view value) -> bool {
+            ++g_tries;
+            if (call.Last()) ++g_last;
+            const wxl::Widget target = Follow(call, call.Self(), value);
+            if (!target) return false;
+            g_order += "anchor;";
+            const char* tainted = taint::Now().tainted;
+            g_doneAs            = tainted ? tainted : "clean";
+            const std::string point(call.Node().Attribute("point"));
+            call.Call(call.Self(), "SetPoint", point, target, point, 0, 0);
+            return true;
+        }, wxl::When::Done, wxl::Early()).HasValue());
+        CHECK(g_xml.Attribute("Frame", "radius", [](XmlCall& call, std::string_view value) {
+            ++g_radius;
+            g_radiusSaid = std::string(value) + (call.Secure() ? "/secure" : "/tainted");
+            g_order += "radius;";
+        }, wxl::When::Whole).HasValue());
+        CHECK(g_xml.Attribute("Frame", "settled", [](XmlCall& call, std::string_view) {
+            const char* tainted = taint::Now().tainted;
+            g_order += std::string("settled:") + (tainted ? tainted : "clean") + ";";
+            (void)call;
+        }, wxl::When::Done).HasValue());
+
+        // Refused: the same word on a base and on a type made from it, a word of the client, a loop, Early elsewhere.
+        const auto nothing = [](XmlCall&, std::string_view) {};
+        CHECK(g_xml.Attribute("Frame", "mixin", nothing).Code() == wxl::Error::Denied);
+        CHECK(g_xml.Attribute("Button", "RADIUS", nothing).Code() == wxl::Error::Denied);
+        CHECK(g_xml.Attribute("Texture", "radius", nothing).HasValue()); // no base of the other: both hold
+        CHECK(g_xml.Attribute("Region", "parentKey", nothing).Code() == wxl::Error::Denied);
+        CHECK(g_xml.Attribute("Region", "parentKey", nothing, wxl::TakesOver()).HasValue());
+        CHECK(g_xml.Attribute("Frame", "first", nothing, wxl::After("second")).HasValue());
+        CHECK(g_xml.Attribute("Frame", "second", nothing, wxl::After("first")).Code() == wxl::Error::InvalidArgument);
+        CHECK(g_xml.Attribute("Frame", "early", nothing, wxl::Early()).Code() == wxl::Error::InvalidArgument);
+        CHECK(g_xml.Attribute("Frame", "Bad//Path", "x", nothing).Code() == wxl::Error::InvalidArgument);
+    }
+
+    void __cdecl TNote(WXL_ScriptCall*)
+    {
+        const char* tainted = taint::Now().tainted;
+        g_ranAs             = tainted ? tainted : "clean";
+    }
+    bool g_is = false;
+    void __cdecl TIs(WXL_ScriptCall* call) { g_is = wxl::runtime::script::Api()->Bool(call, 1) != 0; }
+    void __cdecl TFail(WXL_ScriptCall* call) { wxl::runtime::script::Api()->Fail(call, "refused"); }
+    void __cdecl TMark(WXL_ScriptCall* call)
+    {
+        uint32_t    size = 0;
+        const char* text = wxl::runtime::script::Api()->Text(call, 1, &size);
+        g_order += std::string(text ? text : "?") + ";";
+    }
+
+    /// The table of the methods every type has here, and the globals of the tests: made by the client's own code.
+    void Prepare()
+    {
+        CHECK(Run("Methods = { SetPoint = function(self, point, target) self.anchoredTo = target self.anchorPoint = point "
+                  "T_Note() end } MethodsMeta = { __index = Methods } "
+                  "M = { Hello = function() end, kind = 'mixed' } Scope = { Inner = { deep = 'scoped' } } "
+                  "Plain = { Inner = { deep = 'global' } } Other = 'other'") == "ok");
+        gs::PushString(g_state, "MethodsMeta");
+        gs::RawGet(g_state, gs::kGlobalsIndex);
+        g_methods = gs::Ref(g_state, gs::kRegistryIndex);
+    }
+
+    /// An interface load, as the script registry's detour of FrameXML_CreateFrames sees it: the added functions are
+    /// written into the state.
+    void LoadInterface()
+    {
+        Native<off::FrameXML_CreateFramesFn>(reinterpret_cast<uintptr_t>(g_hooks["FrameXML_CreateFrames"].detour))(
+            "Interface\\FrameXML\\FrameXML.toc", nullptr, nullptr, nullptr);
+    }
+
+    double Seconds(std::chrono::steady_clock::time_point from)
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    }
+
+    /// 10,000 objects: 2,500 frames of one template, each with a layer of three textures.
+    double Cost(Node* frame)
+    {
+        const size_t before = g_widgets.size();
+        const auto   from   = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2500; ++i) Create(frame);
+        const double seconds = Seconds(from);
+        CHECK(g_widgets.size() - before == 10000);
+        return seconds * 1e9 / 10000;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const char* exe = stock::ExePath(argc, argv);
+    if (!exe)
+    {
+        std::printf("no Wow.exe (argument or WXL_WOW_EXE): skipped\n");
+        return stock::kSkipped;
+    }
+    std::string why;
+    if (!stock::Map(exe, why) || !ContextCell())
+    {
+        stock::Check(false, ("Wow.exe laid at 0x00400000: " + why).c_str());
+        return stock::Result();
+    }
+    CheckClient();
+    stock::Stub(off::FrameScript_GetErrorHandlerReference, reinterpret_cast<const void*>(&HandlerRef));
+    stock::Stub(off::luaL_where, reinterpret_cast<const void*>(&Where));
+    wxl::runtime::iface::MainThread();
+    CHECK(wxl::script::InstallSeams() && wxl::script::InstallScriptSeams() && wxl::script::InstallXmlSeams());
+    CHECK(wxl::script::AllowCallback(&ErrorHandler));
+    OpenState();
+    LoadInterface();
+
+    static WXL_Api link{};
+    link.structSize   = sizeof link;
+    link.apiVersion   = WXL_API_VERSION;
+    link.GetInterface = [](const char* name, uint32_t) -> void* {
+        if (!std::strcmp(name, WXL_SCRIPT_API_NAME)) return const_cast<WXL_ScriptApi*>(wxl::runtime::script::Api());
+        if (!std::strcmp(name, WXL_XML_API_NAME)) return const_cast<WXL_XmlApi*>(xml::Api());
+        return nullptr;
+    };
+    CHECK(wxl::Bind(&link, "words", "1.0.0"));
+    g_xml = wxl::Xml(xml::Api());
+    const owners::Id owner = owners::Add("words"), faulty = owners::Add("faulty");
+    owners::Run(owner, "start", [] {
+        CHECK(wxl::runtime::script::Api()->AddFunction("T_Note", &TNote) == WXL_OK);
+        CHECK(wxl::runtime::script::Api()->AddFunction("T_Mark", &TMark) == WXL_OK);
+        CHECK(wxl::runtime::script::Api()->AddFunction("T_Is", &TIs) == WXL_OK);
+        CHECK(wxl::runtime::script::Api()->AddFunction("T_Fail", &TFail) == WXL_OK);
+    });
+    Prepare();
+
+    // ---- a node: the client's own read of an attribute and the core's walk agree ---------------------------------
+    {
+        Node* node = El("Frame", { { "name", "A" }, { "Mixin", "M" }, { "hidden", "true" } }, { El("Layers"), El("Frames") });
+        const WXL_XmlApi* api = xml::Api();
+        const auto        raw = reinterpret_cast<WXL_XmlNode>(node);
+        const char *      name = nullptr, *value = nullptr;
+        CHECK(std::string(Said(node, "mixin")) == "M" && !Said(node, "absent"));
+        CHECK(std::string(api->NodeAttribute(raw, "MIXIN")) == "M" && std::string(api->NodeName(raw)) == "Frame");
+        CHECK(api->NodeAttributeAt(raw, 1, &name, &value) && std::string(name) == "Mixin" && std::string(value) == "M");
+        CHECK(api->NodeAttributeAt(raw, 2, &name, &value) && !api->NodeAttributeAt(raw, 3, &name, &value) && !name);
+        CHECK(std::string(api->NodeName(api->NodeNext(api->NodeFirstChild(raw)))) == "Frames" &&
+              api->NodeParent(api->NodeFirstChild(raw)) == raw && !api->NodeText(raw));
+    }
+
+    Node* const texture = El("Texture");
+    Node* const plain   = El("Frame", { { "inherits", "CostTemplate" } },
+                             { El("Layers", {}, { El("Layer", {}, { El("Texture"), El("Texture"), El("Texture") }) }) });
+    g_templates["CostTemplate"] = Template{ El("Frame", { { "hidden", "false" } }), nullptr, false };
+    (void)texture;
+
+    // ---- the cost with no word at all: the detours pass ----------------------------------------------------------
+    CHECK(xml::Idle() && xml::Words() == 0);
+    const double idle = Cost(plain);
+
+    owners::Run(owner, "start", [] { DeclareWords(); });
+    CHECK(xml::Words() == 9 && !xml::Idle());
+
+    // ---- the cost with words that no node says, then with words on every object ------------------------------------
+    const double unsaid = Cost(plain);
+    CHECK(xml::OpenLevels() == 0 && xml::Waiting() == 0 && g_order.empty());
+    {
+        Node* said = El("Frame", { { "inherits", "CostTemplate" }, { "mixin", "M" } },
+                        { El("KeyValues", {}, { El("KeyValue", { { "key", "a" }, { "value", "b" } }) }),
+                          El("Layers", {}, { El("Layer", {}, { El("Texture", { { "parentArray", "Parts" } }),
+                                                                El("Texture", { { "parentArray", "Parts" } }),
+                                                                El("Texture", { { "parentArray", "Parts" } }) }) }) });
+        const double used = Cost(said);
+        std::printf("cost of 10,000 objects through the loader that stands in, ns per object: no word declared %.0f; nine words "
+                    "declared, none said %.0f (+%.0f); mixin, KeyValues and three parentArray said on each frame %.0f (+%.0f)\n",
+                    idle, unsaid, unsaid - idle, used, used - idle);
+        CHECK(Field(g_widgets.back().parent ? *g_widgets.back().parent : g_widgets.back(), "kind") == "mixed");
+        g_order.clear();
+    }
+
+    // ---- the moments, in order: templates first, After, Whole, an early try, OnLoad, Done ------------------------
+    {
+        g_templates["Base"] = Template{ El("Frame", { { "mixin", "M" }, { "radius", "3" } },
+                                           { El("KeyValues", {}, { El("KeyValue", { { "key", "from" }, { "value", "base" } }) }) }),
+                                        nullptr, false };
+        Node* file = El("Frame", { { "inherits", "Base" }, { "radius", "5" }, { "settled", "yes" }, { "onLoad", "T_Mark('onload')" } },
+                        { El("KeyValues", {}, { El("KeyValue", { { "key", "from" }, { "value", "element" } }),
+                                                El("KeyValue", { { "key", "count" }, { "value", "4" }, { "type", "number" } }),
+                                                El("KeyValue", { { "key", "deep" }, { "value", "Inner.deep" }, { "type", "global" } }),
+                                                El("KeyValue", { { "key", "other" }, { "value", "Other" }, { "type", "global" } }) }),
+                          El("Layers", {}, { El("Layer", {},
+                                                { El("Texture", { { "parentKey", "Glow" }, { "parentArray", "Parts" } },
+                                                     { El("Anchors", {}, { El("Anchor", { { "point", "LEFT" }, { "relativeKey", "$parent.Icon" } }) }) }),
+                                                  El("Texture", { { "parentKey", "Icon" }, { "parentArray", "Parts" } }) }) }) });
+        g_tries = g_last = g_radius = 0;
+        Widget& frame = Create(file);
+        // The template's level, then the element's; in each, mixin before KeyValues. The texture that names a region
+        // declared after it is not anchored at its level, is at the try before OnLoad, and is not asked again.
+        CHECK(g_order == "mixin;keys;keys;radius;anchor;onload;settled:clean;");
+        CHECK(g_radius == 1 && g_radiusSaid == "5/secure" && g_tries == 2 && g_last == 0);
+        CHECK(Field(frame, "from") == "element" && Field(frame, "count") == "4" && Field(frame, "kind") == "mixed" &&
+              Field(frame, "Hello") == "function" && Field(frame, "deep") == "scoped" && Field(frame, "other") == "other");
+        Widget& glow = g_widgets[g_widgets.size() - 2];
+        CHECK(Field(glow, "anchoredTo") == "widget" && Field(glow, "anchorPoint") == "LEFT" && Field(frame, "Parts") == "table");
+        CHECK(xml::OpenLevels() == 0 && xml::Waiting() == 0);
+        const taint::State now = taint::Now();
+        CHECK(now.tainted == nullptr && now.expected == 0 && now.closure == 0 && gs::ArgCount(g_state) == 0);
+
+        // A key that never resolves: asked at its level, before each OnLoad, and a last time when the element is made.
+        g_tries = g_last = 0;
+        g_order.clear();
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" },
+                                                                                               { "relativeKey", "$parent.Nowhere" } }) }) }) }) }) }));
+        CHECK(g_tries == 3 && g_last == 1 && g_order.empty() && xml::Waiting() == 0);
+
+        // Whole when only the template says the word: once, with its value.
+        g_radius = 0;
+        Create(El("Frame", { { "inherits", "Base" } }));
+        CHECK(g_radius == 1 && g_radiusSaid == "3/secure");
+
+        // A child frame is made, and its OnLoad has run, before the parent's Done; a parentArray said twice adds once.
+        g_templates["Row"] = Template{ El("Frame", { { "parentArray", "Rows" } }), nullptr, false };
+        g_order.clear();
+        Widget& list = Create(El("Frame", { { "settled", "yes" }, { "onLoad", "T_Mark('list')" } },
+                                 { El("Frames", {}, { El("Frame", { { "inherits", "Row" }, { "parentArray", "Rows" }, { "settled", "yes" },
+                                                                     { "onLoad", "T_Mark('row')" } }) }) }));
+        CHECK(g_order == "row;list;settled:clean;settled:clean;");
+        gs::PushString(g_state, "Checked");
+        wxl::script::PushWidgetTable(g_state, wxl::script::WidgetOf(&list));
+        gs::RawSet(g_state, gs::kGlobalsIndex);
+        CHECK(Run("T_Is(#Checked.Rows == n1)") == "ok" && g_is);
+    }
+
+    // ---- security ------------------------------------------------------------------------------------------------
+    {
+        const taint::State addonFile{ "AddonA", 0, 0 };
+        Node* const        keys = El("KeyValues", {}, { El("KeyValue", { { "key", "own" }, { "value", "x" } }) });
+
+        // An addon's file: what its words write is the addon's.
+        Widget& mine = Create(El("Frame", { { "mixin", "M" } }, { keys }), addonFile);
+        CHECK(TaintOf(mine, "own") == "AddonA" && TaintOf(mine, "kind") == "AddonA" && taint::Now().tainted == addonFile.tainted);
+        taint::Set(kClean);
+
+        // An addon's template inherited by a file of the client: the template's level is the addon's, the element's
+        // own is clean, and the taint in place afterwards is the one found. The same for a texture's template, which
+        // the client itself reads with the taint in place.
+        g_templates["Theirs"] = Template{ El("Frame", { { "radius", "7" }, { "settled", "yes" } },
+                                             { El("KeyValues", {}, { El("KeyValue", { { "key", "theirs" }, { "value", "x" } }) }) }),
+                                          "AddonA", false };
+        g_templates["TheirArt"] = Template{ El("Texture", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "art" }, { "value", "x" } }) }) }),
+                                            "AddonA", false };
+        g_order.clear();
+        Widget& ours = Create(El("Frame", { { "inherits", "Theirs" } },
+                                 { keys, El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "TheirArt" } }, { keys }) }) }) }));
+        CHECK(TaintOf(ours, "theirs") == "AddonA" && TaintOf(ours, "own") == "clean");
+        CHECK(TaintOf(g_widgets.back(), "art") == "AddonA" && TaintOf(g_widgets.back(), "own") == "clean");
+        // Whole and Done run later, with the taint of the level that said the word.
+        CHECK(g_radiusSaid == "7/tainted" && g_order.find("settled:AddonA;") != std::string::npos);
+        CHECK(taint::Now().tainted == nullptr && taint::Now().expected == 0);
+
+        // A template of the client inherited by an addon's file: the client reads that level as its own, and so do
+        // the words; made by an addon's script (a tainted closure being called), everything is the addon's.
+        g_templates["Stock"] = Template{ El("Frame", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "stock" }, { "value", "x" } }) }) }),
+                                         nullptr, false };
+        Widget& theirs = Create(El("Frame", { { "inherits", "Stock" } }, { keys }), addonFile);
+        CHECK(TaintOf(theirs, "stock") == "clean" && TaintOf(theirs, "own") == "AddonA");
+        Widget& scripted = Create(El("Frame", { { "inherits", "Stock" } }, { keys }), taint::State{ "AddonA", 1, 1 });
+        CHECK(TaintOf(scripted, "stock") == "AddonA" && TaintOf(scripted, "own") == "AddonA");
+        taint::Set(kClean);
+
+        // A mixin an addon changed: its function is the addon's on the widget, what the word writes after reading it
+        // is the addon's, the next word starts from the level's taint again, and nothing stays in place afterwards...
+        CHECK(Run("Mixed = { A = function() end } ") == "ok" && Run("Mixed.Extra = function() end", "AddonA") == "ok");
+        Widget& mixed = Create(El("Frame", { { "mixin", "Mixed" } }, { keys }));
+        CHECK(TaintOf(mixed, "Extra") == "AddonA" && TaintOf(mixed, "afterMixin") == "AddonA" && TaintOf(mixed, "own") == "clean");
+        CHECK(taint::Now().tainted == nullptr);
+        // ...unless a script made the element: the client's own read of an addon's value would leave the rest of that
+        // script the addon's, and so does the word's.
+        Create(El("Frame", { { "mixin", "Mixed" } }), taint::State{ nullptr, 1, 0 });
+        CHECK(taint::Now().tainted != nullptr && std::string(taint::Now().tainted) == "AddonA" && taint::Now().expected == 1);
+        taint::Set(kClean);
+
+        // An addon's template puts a field over a method; a file of the client inherits it; a word at Done calls the
+        // method: the addon's function runs as the addon's, and the taint in place is put back.
+        CHECK(Run("function Hooked(self, point, target) self.hookedTo = target T_Note() end", "AddonA") == "ok");
+        g_templates["Hooking"] = Template{ El("Texture", {}, { El("KeyValues", {}, { El("KeyValue", { { "key", "SetPoint" }, { "value", "Hooked" },
+                                                                                                      { "type", "global" } }) }) }),
+                                           "AddonA", false };
+        g_ranAs.clear();
+        g_doneAs.clear();
+        Widget& host = Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {},
+                                                   { El("Texture", { { "inherits", "Hooking" } },
+                                                        { El("Anchors", {}, { El("Anchor", { { "point", "LEFT" }, { "relativeKey", "$parent.Late" } }) }) }) }) }),
+                                                El("Frames", {}, { El("Frame", { { "parentKey", "Late" } }) }) }));
+        Widget& hooked = g_widgets[g_widgets.size() - 2];
+        (void)host;
+        // The level that said relativeKey is the client's: the word starts clean, and the read of the field is what
+        // makes the call the addon's.
+        CHECK(g_doneAs == "clean" && g_ranAs == "AddonA" && Field(hooked, "hookedTo") == "widget" && Field(hooked, "anchoredTo") == "nil");
+        const taint::State after = taint::Now();
+        CHECK(after.tainted == nullptr && after.expected == 0 && after.closure == 0);
+        // Said by the addon's template instead, the type's own method runs as the addon's too.
+        g_templates["Anchoring"] = Template{ El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" }, { "relativeKey", "$parent" } }) }) }),
+                                             "AddonA", false };
+        g_ranAs.clear();
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", { { "inherits", "Anchoring" } }) }) }) }));
+        CHECK(g_doneAs == "AddonA" && g_ranAs == "AddonA" && Field(g_widgets.back(), "anchoredTo") == "widget" &&
+              taint::Now().tainted == nullptr);
+    }
+
+    // ---- a script error in a method goes to the client's handler; nothing crosses the word ---------------------
+    {
+        CHECK(Run("Methods.SetPoint = function() T_Fail() end") == "ok");
+        const int handled = g_handled;
+        g_order.clear();
+        Create(El("Frame", {}, { El("Layers", {}, { El("Layer", {}, { El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" },
+                                                                                               { "relativeKey", "$parent" } }) }) }) }) }) }));
+        CHECK(g_handled == handled + 1 && g_order == "anchor;" && owners::Running(owner) && gs::ArgCount(g_state) == 0);
+    }
+
+    // ---- a fault in a word disables its extension alone, and its words go with it --------------------------------
+    {
+        owners::Run(faulty, "start", [] {
+            CHECK(g_xml.Attribute("Frame", "broken", [](XmlCall&, std::string_view) {
+                volatile int* nowhere = nullptr;
+                *nowhere              = 1;
+            }).HasValue());
+            CHECK(g_xml.Attribute("Frame", "thrown", [](XmlCall&, std::string_view) { throw 7; }).HasValue());
+        });
+        const uint32_t words = xml::Words();
+        g_order.clear();
+        Widget& frame = Create(El("Frame", { { "broken", "x" }, { "thrown", "x" }, { "mixin", "M" } }));
+        CHECK(!owners::Running(faulty) && owners::Running(owner) && xml::Words() == words - 2 && g_order == "mixin;" &&
+              Field(frame, "kind") == "mixed" && owners::Current() == owners::kCore);
+        // The name is free again.
+        owners::Run(owner, "start", [] { CHECK(g_xml.Attribute("Frame", "broken", [](XmlCall&, std::string_view) {}).HasValue()); });
+    }
+
+    // ---- a reload keeps the declarations and drops what waited ----------------------------------------------------
+    {
+        const uint32_t words = xml::Words();
+        xml::ScopeBegan();
+        Widget& frame = New("Frame", nullptr);
+        MakeTexture(El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" }, { "relativeKey", "Nowhere" } }) }) }), &frame);
+        CHECK(xml::Waiting() == 1);
+        Native<off::FrameScript_DestroyFn>(reinterpret_cast<uintptr_t>(g_hooks["FrameScript_Destroy"].detour))();
+        CHECK(xml::Waiting() == 0 && xml::OpenLevels() == 0 && xml::Words() == words);
+        g_widgets.clear();
+        OpenState();
+        LoadInterface();
+        Prepare();
+        g_order.clear();
+        Widget& again = Create(El("Frame", { { "mixin", "M" } }));
+        CHECK(g_order == "mixin;" && Field(again, "kind") == "mixed");
+    }
+
+    std::printf("%s\n", stock::Result() ? "FAILED" : "ok");
+    return stock::Result();
+}

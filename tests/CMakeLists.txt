@@ -352,6 +352,24 @@ target_include_directories(script-stock PRIVATE "${PROJECT_SOURCE_DIR}/src" "${P
 target_compile_definitions(script-stock PRIVATE ${WXL_DEFS})
 set_tests_properties(script-stock PROPERTIES TIMEOUT 120)
 
+# --- wxl.xml over the client's own Lua and the client's own code read where it stands: the registry of words, the
+# script registry and their seams linked in, and a loader that makes the client's calls in the client's order.
+# Skipped without a Wow.exe (WXL_WOW_EXE).
+wxl_add_stock_test(xml-stock
+    SOURCES XmlStockTest.cpp
+            "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
+            "${PROJECT_SOURCE_DIR}/src/engine/script/ScriptSeams.cpp"
+            "${PROJECT_SOURCE_DIR}/src/engine/script/XmlSeams.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/xml/Xml.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"
+    LINK wxl_common WarcraftXL::game)
+target_include_directories(xml-stock PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
+target_compile_definitions(xml-stock PRIVATE ${WXL_DEFS})
+set_tests_properties(xml-stock PROPERTIES TIMEOUT 120)
+
 # --- the seams: lifetimes, damage, death, names, chat, the script registry's taint and the interface service over
 # fake hook points and object manager ---
 add_executable(wxl-seams-test
