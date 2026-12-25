@@ -110,7 +110,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
              COMMAND wxl-host-test "${host_built}" "${CMAKE_CURRENT_BINARY_DIR}/built/current"
                      "${CMAKE_CURRENT_BINARY_DIR}/scratch-host")
 
-    # --- the 64-bit WarcraftXL.dll itself, loaded by a stand-in for the client: its tables, a script state
+    # --- WarcraftXL64.dll itself, loaded by a stand-in for the client: its tables, a script state
     # whose errors are jumps, and the stages, frames and messages a client tells. One process for each start.
     if(WXL_ARCH STREQUAL "x64")
         set(client_built "${CMAKE_CURRENT_BINARY_DIR}/built-client")

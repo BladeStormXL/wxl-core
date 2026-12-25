@@ -43,11 +43,11 @@ target_include_directories(wxl_core_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(wxl_core_common PUBLIC WarcraftXL::sdk)
 target_compile_definitions(wxl_core_common PRIVATE ${WXL_DEFS})
 
-# The 64-bit WarcraftXL.dll: the common part behind the tables a 64-bit client gives the DLL it loads (host/).
+# WarcraftXL64.dll: the common part behind the tables a 64-bit client gives the DLL it loads (host/).
 if(WXL_ARCH STREQUAL "x64")
     file(GLOB WXL_HOST_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/*.cpp")
     add_library(WarcraftXL SHARED ${WXL_HOST_SRC})
-    set_target_properties(WarcraftXL PROPERTIES OUTPUT_NAME "WarcraftXL" PREFIX "")
+    set_target_properties(WarcraftXL PROPERTIES OUTPUT_NAME "WarcraftXL64" PREFIX "")
     target_link_libraries(WarcraftXL PRIVATE wxl_core_common)
     target_compile_definitions(WarcraftXL PRIVATE ${WXL_DEFS})
 endif()

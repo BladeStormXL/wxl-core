@@ -22,8 +22,8 @@ With clang for mingw-w64 (llvm-mingw) and Ninja, from Linux (tests under wine) o
 ```
 
 The part of the core that holds no client address (the log, the event bus, the guard, the loader, the services, the
-settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test` builds it with another
-`WarcraftXL.dll`, the core for a 64-bit client that loads that DLL by itself and gives it its tables (`src/host`): the
+settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test` builds it with
+`WarcraftXL64.dll`, the core for a 64-bit client that loads that DLL by itself and gives it its tables (`src/host`): the
 extensions load at the same stages and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
 `OnWorldLeave`, through `wxl.ecs` a table each of the client's world of entities, and through `wxl.storage` redirects
 and providers of the files the client opens, without transforms, and through `wxl.progress` the progress window of

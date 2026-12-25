@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// wxl-client-stand-in <mode> <WarcraftXL.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
+// wxl-client-stand-in <mode> <WarcraftXL64.dll> <built> <current> <scratch> [extension.dll]: stands in for a 64-bit
 // client. It loads the real DLL, gives it the table of ext_host_start and the tables behind `get`, and tells it
 // stages, frames, interface loads, messages and the events of its world. Its script state is the stand-in of FakeLua.hpp with a protected call
 // whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension. It looks for a
@@ -78,7 +78,7 @@ namespace
         s << f.rdbuf();
         return s.str();
     }
-    std::string Log() { return ReadFile(g_root + "\\Logs\\wxl-core.log"); }
+    std::string Log() { return ReadFile(g_root + "\\Logs\\wxl-core64.log"); }
     bool        Logged(const std::string& text) { return Log().find(text) != std::string::npos; }
     /// Whether `first` comes before `second` in the log, both present.
     bool LoggedInOrder(const std::string& first, const std::string& second)
@@ -2141,11 +2141,11 @@ namespace
         CHECK(g_start(nullptr) == 0);
         // Nothing was asked of the client, nothing loaded, no file opened, no thread left: the DLL goes at once.
         CHECK(g_setCalls == 0 && g_opened == 0 && !g_stage && !g_frame && !g_log);
-        CHECK(!GetModuleHandleA("scripted-a.dll") && GetFileAttributesA("Logs\\wxl-core.log") == INVALID_FILE_ATTRIBUTES);
+        CHECK(!GetModuleHandleA("scripted-a.dll") && GetFileAttributesA("Logs\\wxl-core64.log") == INVALID_FILE_ATTRIBUTES);
         g_stop(); // a stop that no start came before
-        CHECK(FreeLibrary(g_dll) && !GetModuleHandleA("WarcraftXL.dll"));
+        CHECK(FreeLibrary(g_dll) && !GetModuleHandleA("WarcraftXL64.dll"));
         // A longer table of the same abi is taken.
-        g_dll   = LoadLibraryA("WarcraftXL.dll");
+        g_dll   = LoadLibraryA("WarcraftXL64.dll");
         g_start = reinterpret_cast<int32_t (*)(const ext_host_api*)>(GetProcAddress(g_dll, "ext_host_start"));
         g_stop  = reinterpret_cast<void (*)(void)>(GetProcAddress(g_dll, "ext_host_stop"));
         struct Longer
@@ -4120,7 +4120,7 @@ int main(int argc, char** argv)
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
                     "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|unload-fault|client-fault|given> "
-                    "<WarcraftXL.dll> <built> <current> <scratch> "
+                    "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
     }
@@ -4136,7 +4136,7 @@ int main(int argc, char** argv)
     // The client's folder, made anew: its executable's DLL, Extensions\ and Logs\ under it.
     for (const char* sub : { "", "\\Extensions", "\\Logs" }) CreateDirectoryA((g_root + sub).c_str(), nullptr);
     CHECK(SetCurrentDirectoryA(g_root.c_str()));
-    DeleteFileA("Logs\\wxl-core.log");
+    DeleteFileA("Logs\\wxl-core64.log");
     WIN32_FIND_DATAA entry{};
     for (HANDLE search = FindFirstFileA("Extensions\\*", &entry); search != INVALID_HANDLE_VALUE;)
     {
@@ -4153,10 +4153,10 @@ int main(int argc, char** argv)
             break;
         }
     }
-    CHECK(CopyFileA(dll.c_str(), "WarcraftXL.dll", FALSE));
+    CHECK(CopyFileA(dll.c_str(), "WarcraftXL64.dll", FALSE));
     g.tainted = &g_taint;
 
-    g_dll   = LoadLibraryA("WarcraftXL.dll");
+    g_dll   = LoadLibraryA("WarcraftXL64.dll");
     g_start = g_dll ? reinterpret_cast<int32_t (*)(const ext_host_api*)>(GetProcAddress(g_dll, "ext_host_start")) : nullptr;
     g_stop  = g_dll ? reinterpret_cast<void (*)(void)>(GetProcAddress(g_dll, "ext_host_stop")) : nullptr;
     if (!g_start || !g_stop)
@@ -4187,7 +4187,7 @@ int main(int argc, char** argv)
         // Nothing catches the fault: the child ends on it, and its log holds no extension disabled for it.
         const DWORD code = RunChild("entities-client-fault-child", dll, g_root + "\\child");
         std::printf("the child ended with 0x%08lX\n", code);
-        const std::string log = ReadFile(g_root + "\\child\\Logs\\wxl-core.log");
+        const std::string log = ReadFile(g_root + "\\child\\Logs\\wxl-core64.log");
         CHECK(code == 0xC0000005);
         CHECK(log.find("entities-a: life 3, 1 entities") != std::string::npos &&
               log.find("is disabled") == std::string::npos);
@@ -4209,7 +4209,7 @@ int main(int argc, char** argv)
         {
             const DWORD code = RunChild(child, dll, g_root + "\\" + child);
             std::printf("%s ended with 0x%08lX\n", child, code);
-            const std::string log = ReadFile(g_root + "\\" + child + "\\Logs\\wxl-core.log");
+            const std::string log = ReadFile(g_root + "\\" + child + "\\Logs\\wxl-core64.log");
             CHECK(code == 0xC0000005);
             CHECK(log.find("extensions: 'scripted-b' is disabled") != std::string::npos &&
                   log.find("extensions: 'scripted-a' is disabled") == std::string::npos);

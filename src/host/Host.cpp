@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The 64-bit WarcraftXL.dll: the core for a 64-bit client that loads it by itself and gives it its tables. The
+// WarcraftXL64.dll: the core for a 64-bit client that loads it by itself and gives it its tables. The
 // client calls ext_host_start once, early in its start, then tells its stages and each frame; the extensions of
 // Extensions\ load at the three stages of the loader, get OnUpdate each frame, and are unloaded when the client says
 // it is closing.
@@ -118,7 +118,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     // Refused before anything is opened or started: nothing to stop, nothing to give back.
     if (g_ran || !client::Accepts(api)) return 0;
     g_ran = g_started = true;
-    wxl::log::Open("Logs\\wxl-core.log");
+    wxl::log::Open("Logs\\wxl-core64.log");
     WLOG_INFO("wxl-core starting as the extension host of a 64-bit client (build %s %s)", __DATE__, __TIME__);
 
     client::Bind(api);

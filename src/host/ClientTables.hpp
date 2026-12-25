@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// What a 64-bit client gives the DLL it loads as WarcraftXL.dll: the table of ext_host_start, and the tables it
+// What a 64-bit client gives the DLL it loads as WarcraftXL64.dll: the table of ext_host_start, and the tables it
 // answers by name behind `get`. The layouts are declared here, not included from the client: this file is the only
 // one that names a member of them, and the rest of the host calls the functions of wxl::host::client below. A member
 // the client renames is then renamed here alone; a layout that moves stops the build at the sizes.

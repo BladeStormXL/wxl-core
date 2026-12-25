@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds WarcraftXL.dll and wxl-patcher.exe for the 32-bit client, or with --arch x64 the WarcraftXL.dll of a 64-bit
+# Builds WarcraftXL.dll and wxl-patcher.exe for the 32-bit client, or with --arch x64 the WarcraftXL64.dll of a 64-bit
 # client that loads it by itself, with clang for mingw-w64, from Linux or from Git for Windows bash;
 # ./build.sh --help.
 set -euo pipefail
@@ -9,7 +9,7 @@ usage() {
     cat <<'TEXT'
 ./build.sh [--arch x86|x64] [--client <dir>] [--sdk <dir>] [--config Release|Debug] [--clean] [--test] [--autopatch]
 
-  --arch       the target: x86 (default), the whole core for the 32-bit client, or x64, WarcraftXL.dll
+  --arch       the target: x86 (default), the whole core for the 32-bit client, or x64, WarcraftXL64.dll
                for a 64-bit client: the common part of the core (wxl-core-common) behind that client's tables; each
                has its tree, build/<arch>
   --client     client folder the DLL and the patcher are copied into after each build (kept in the cache)
