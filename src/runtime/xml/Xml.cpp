@@ -495,7 +495,7 @@ namespace wxl::runtime::xml
             g_whole.erase(found);
             std::stable_sort(kept.begin(), kept.end(), [](const Kept& a, const Kept& b) { return a.word->rank < b.word->rank; });
             for (const Kept& one : kept)
-                if (g_host->WidgetAlive(one.widget)) Run(one, 0);
+                if (g_host && g_host->WidgetAlive(one.widget)) Run(one, 0);
         }
 
         void RunDone()
@@ -900,6 +900,7 @@ namespace wxl::runtime::xml
         for (Kept& one : waiting)
         {
             const bool early = (one.word->flags & WXL_XML_EARLY) != 0;
+            if (!g_host) return;
             if (early && (!g_host->WidgetAlive(one.widget) || Run(one, 0) != WXL_XML_NOT_YET)) continue;
             still.push_back(std::move(one));
         }
