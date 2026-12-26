@@ -1942,6 +1942,31 @@ int main(int argc, char** argv)
         }
         // An addon's function the client's own code keeps: its read told, so it is kept as the addon's.
         CHECK(Run("return X_Keep(Written)") == "true" && Run("return X_Own('given')") == "true" && g_noted == "Writer/tainted/0" && left(nullptr));
+        // A table that can be called, kept from the client's own code, its `__call` changed by an addon afterwards: whatever
+        // function that addon chose, one of the client's own too, runs as the addon's. It is so when the client's own code
+        // calls the table itself, and what is written there has the same security both ways.
+        Run("Called = {__call = function() X_Note() Wrote = 'mine' end} Callable = setmetatable({}, Called) "
+            "Chosen = function(self, text) X_Note() Wrote = text WroteToo = 'chosen' end");
+        CHECK(Run("return X_Keep(Callable)") == "true" && Run("return X_Own('given')", "Other") == "true" && g_noted == "clean/secure/0" &&
+              taintOf({ "Wrote" }) == "clean" && left("Other"));
+        for (const char* change : { "Called.__call = Chosen", "Called.__call = function() X_Note() Wrote, WroteToo = 'theirs', 'theirs' end" })
+        {
+            Run(change, "Changer");
+            g_noted.clear();
+            Run("local none = Callable('given')");
+            const std::string wrote = taintOf({ "Wrote" }), too = taintOf({ "WroteToo" });
+            CHECK(g_noted == "Changer/tainted/0" && too == "Changer");
+            for (const char* caller : { static_cast<const char*>(nullptr), "Other" })
+            {
+                g_noted.clear();
+                Run("Wrote, WroteToo = nil, nil");
+                CHECK(Run("return X_Own('given')", caller) == "true" && g_noted == "Changer/tainted/0" && taintOf({ "Wrote" }) == wrote &&
+                      taintOf({ "WroteToo" }) == too && left(caller));
+            }
+        }
+        Run("Called.__call = L_Probe", "Changer");
+        g_probed.clear();
+        CHECK(Run("return X_Own('given')", "Other") == "true" && g_probed == "clean,clean,clean,clean,clean,under Changer" && left("Other"));
         // A script error: to the error handler, and the security of the caller is back.
         CHECK(Run("return X_Keep(function() X_Fail() end)") == "true");
         for (const char* caller : { static_cast<const char*>(nullptr), "Other" })
