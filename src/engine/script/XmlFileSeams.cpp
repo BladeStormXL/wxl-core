@@ -238,7 +238,7 @@ namespace
     int __cdecl BufferDetour(const char* text, size_t size, const char* name, void* status, void* wrapper)
     {
         const char here = 0;
-        if (!Expected<Compile>::Take(&here) || !text || !name || *name != '@') return g_origBuffer(text, size, name, status, wrapper);
+        if (!Expected<Compile>::Take(&here) || !name || *name != '@') return g_origBuffer(text, size, name, status, wrapper);
         size_t      otherSize = 0;
         char* const other     = Given(text, size, name, &otherSize);
         if (!other) return g_origBuffer(text, size, name, status, wrapper);

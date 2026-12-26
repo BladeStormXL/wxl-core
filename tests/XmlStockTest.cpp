@@ -1203,13 +1203,13 @@ namespace
     int __cdecl OrigFile(const char* file, void* wrapper, void*, void* status)
     {
         const std::string       name = std::string("@") + file;
+        // No byte after them may be read; none for an empty file.
         const std::vector<char> bytes(g_disk[file].begin(), g_disk[file].end());
-        static const char       none = 0;
-        return Chain<BufferFn>("FrameScript_ExecuteBuffer", &OrigBuffer)(bytes.empty() ? &none : bytes.data(), bytes.size(), name.c_str(), status, wrapper);
+        return Chain<BufferFn>("FrameScript_ExecuteBuffer", &OrigBuffer)(bytes.empty() ? nullptr : bytes.data(), bytes.size(), name.c_str(), status, wrapper);
     }
     int __cdecl OrigBuffer(const char* text, size_t size, const char*, void*, void* wrapper)
     {
-        g_compiled.assign(text, size);
+        g_compiled.assign(text ? text : "", size);
         // Its place on the stack is what the client goes by.
         if (wrapper) CHECK(gs::Type(g_state, -1) == 3 && gs::ToNumber(g_state, -1) == *static_cast<int*>(wrapper));
         if (g_during) g_during();
