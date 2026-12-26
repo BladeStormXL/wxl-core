@@ -86,6 +86,12 @@ namespace xmlrules
         /// What the functions of each extension call, null for nothing. Their `user` is the address of the slot.
         WXL_XmlFileFn*   onFile[kExtensions]   = {};
         WXL_XmlSourceFn* onSource[kExtensions] = {};
+        /// What the word of the first extension runs, null for nothing.
+        void (**onWord)(WXL_XmlCall* call) = nullptr;
+        /// The client makes a frame whose element says that word.
+        void (*element)() = nullptr;
+        /// Runs the function in a protected call of the client's: a script error raised under it leaves there. Its text, "" for none.
+        std::string (*guarded)(void (*fn)()) = nullptr;
         /// The client loads an interface file: its tree as the client goes on with it.
         std::function<std::string(const char* file, const std::string& text)> load;
         /// The client loads a script file: the text it compiles.
@@ -134,6 +140,7 @@ namespace xmlrules
             *g_bench->onFile[i]   = nullptr;
             *g_bench->onSource[i] = nullptr;
         }
+        *g_bench->onWord = nullptr;
         g_heard.clear();
     }
 
@@ -380,6 +387,88 @@ namespace xmlrules
         Quiet();
     }
 
+    /// Whether the word may act through its call: only while its own function runs, innermost.
+    inline bool Acts(WXL_XmlCall* call)
+    {
+        WXL_ScriptValue key{}, value{};
+        key.type    = 4;
+        key.bytes   = "acted";
+        key.size    = 5;
+        value.type  = 1;
+        value.boolean = 1;
+        return X->SetField(call, call->widget, &key, &value, nullptr) != 0;
+    }
+    inline WXL_XmlCall* g_keptCall = nullptr;
+
+    /// The words of an element made while a file is told, and files told while a word runs.
+    inline void CheckWords()
+    {
+        Bench& b = *g_bench;
+        // In the word nothing of the file that waits may be changed; after it, all of it again.
+        *b.onFile[0] = [](WXL_XmlFile* file) {
+            g_kept[0]          = file->root;
+            *g_bench->onWord = [](WXL_XmlCall* call) {
+                const WXL_XmlNode root = g_kept[0], a = First(root);
+                RULE(Acts(call) && Text(X->NodeName(call->node)) == "Frame");
+                RULE(!X->NodeSetName(a, "Z") && !X->NodeSetText(a, "z") && !X->NodeSetAttribute(a, "z", "z") && !X->NodeAdd(root, nullptr, "Z") &&
+                     !X->NodeCopy(a, root, nullptr) && !X->NodeMove(a, root, nullptr) && !X->NodeRemove(a));
+                g_heard += "word;";
+            };
+            g_bench->element();
+            RULE(g_heard == "word;" && X->NodeSetAttribute(First(file->root), "after", "1") && X->NodeAdd(file->root, nullptr, "Added"));
+        };
+        RULE(b.load("Interface\\Test\\Word.xml", "<Ui><A/></Ui>") == "<Ui><A after='1'/><Added/></Ui>");
+        Quiet();
+        *b.onSource[0] = [](WXL_XmlSource* source) {
+            g_keptSource     = source;
+            *g_bench->onWord = [](WXL_XmlCall*) { RULE(!X->SourceSetText(g_keptSource, "x", 1)); };
+            g_bench->element();
+            RULE(X->SourceSetText(source, "after", 5));
+        };
+        RULE(b.run("Interface\\Test\\Word.lua", "o") == "after");
+        Quiet();
+
+        // A file and a script told from inside a word: its call does nothing in their functions, and goes on after them.
+        *b.onWord = [](WXL_XmlCall* call) {
+            g_keptCall = call;
+            RULE(Acts(call));
+            RULE(g_bench->load("Interface\\Test\\InWord.xml", "<Ui><A/></Ui>") == "<Ui><B/></Ui>" && g_bench->run("Interface\\Test\\InWord.lua", "o") == "in");
+            RULE(Acts(call) && Text(X->NodeName(call->node)) == "Frame" && !X->NodeSetName(g_kept[0], "Z"));
+            g_heard += "word;";
+        };
+        *b.onFile[0] = [](WXL_XmlFile* file) {
+            g_kept[0] = file->root;
+            RULE(!Acts(g_keptCall) && !X->Secure(g_keptCall) && !X->NodeName(g_keptCall->node) && X->NodeSetName(First(file->root), "B"));
+        };
+        *b.onSource[0] = [](WXL_XmlSource* source) { RULE(!Acts(g_keptCall) && !X->NodeName(g_keptCall->node) && X->SourceSetText(source, "in", 2)); };
+        b.element();
+        RULE(g_heard == "word;");
+        Quiet();
+
+        // A word that raises a script error by hand, caught further out: outside every call nothing is good after it.
+        *b.onWord = [](WXL_XmlCall* call) {
+            g_kept[2] = call->node;
+            g_keptCall = call;
+            RULE(Text(X->NodeName(call->node)) == "Frame");
+            g_bench->raise("raised by hand in a word");
+        };
+        RULE(b.guarded([] { g_bench->element(); }).find("raised by hand in a word") != std::string::npos);
+        RULE(!X->NodeName(g_kept[2]) && !X->NodeFirstChild(g_kept[2]) && !Acts(g_keptCall) && b.running(0));
+        // Caught inside a function of a file, or of a script: that one goes on with all it had.
+        *b.onFile[1] = [](WXL_XmlFile* file) {
+            const WXL_XmlNode a = First(file->root);
+            RULE(X->NodeSetAttribute(a, "before", "1"));
+            for (int i = 0; i < 2; ++i) RULE(!g_bench->guarded([] { g_bench->element(); }).empty());
+            RULE(Text(X->NodeName(a)) == "A" && X->NodeSetAttribute(a, "after", "1") && X->NodeAdd(file->root, nullptr, "Added"));
+        };
+        RULE(b.load("Interface\\Test\\RaisedUnder.xml", "<Ui><A/></Ui>") == "<Ui><A before='1' after='1'/><Added/></Ui>");
+        *b.onSource[1] = [](WXL_XmlSource* source) {
+            RULE(!g_bench->guarded([] { g_bench->element(); }).empty() && X->SourceSetText(source, "after", 5));
+        };
+        RULE(b.run("Interface\\Test\\RaisedUnder.lua", "o") == "after" && !X->NodeName(g_kept[2]) && !X->SourceSetText(g_keptSource, "x", 1));
+        Quiet();
+    }
+
     /// Last: the third extension is disabled, then the second.
     inline void CheckFaults()
     {
@@ -415,6 +504,7 @@ namespace xmlrules
         X       = bench.xml;
         CheckFiles();
         CheckSources();
+        CheckWords();
         CheckFaults();
     }
 #undef RULE

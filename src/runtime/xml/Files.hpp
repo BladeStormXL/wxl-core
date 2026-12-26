@@ -38,19 +38,32 @@ namespace wxl::runtime::xml::files
     bool UnderWtf(const char* file);
 
     // ---- the call that runs -------------------------------------------------------------------------------------------
-    /// What an extension may name while its function runs: a file's elements, or a script's text, or neither in a word.
+    /// What an extension may name while its function runs: a file's elements, or a script's text, or, in a word, what its call
+    /// was given. One of the three; none outside every call.
     struct Told
     {
         struct File*   file   = nullptr;
         struct Source* source = nullptr;
+        void*          word   = nullptr; ///< the registry of the words' own record of the call
     };
-    /// Makes `told` the call that runs and answers the one before, to be put back after it.
-    Told Enter(Told told);
-    /// A file or a script is being told.
-    bool Telling();
-    /// Whether a function of OnFile runs, innermost: an element it names is asked with CanRead.
-    bool TellingFile();
-    /// Whether the function that runs may read the element.
+    /// Stands on the stack around one call of an extension's function. A script error that jumps over it ends nothing: the
+    /// one that stands no more is told by its place and by the number written there, and is dropped when the innermost is
+    /// asked for, so what ran around it runs again and nothing names a frame that is gone.
+    class Standing
+    {
+    public:
+        explicit Standing(Told told);
+        ~Standing();
+        Standing(const Standing&)            = delete;
+        Standing& operator=(const Standing&) = delete;
+
+    private:
+        friend Told Now();
+        volatile uint64_t m_number;
+    };
+    /// What the innermost call that stands may name.
+    Told Now();
+    /// Whether the function that runs is one of OnFile and may read the element.
     bool CanRead(void* node);
     /// Whether the element was taken out by itself: it has no parent and no next.
     bool TakenOut(void* node);

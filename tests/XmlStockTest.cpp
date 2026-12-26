@@ -1200,6 +1200,7 @@ namespace
 
     WXL_XmlFileFn   g_onFile[3];
     WXL_XmlSourceFn g_onSource[3];
+    void (*g_onWord)(WXL_XmlCall* call) = nullptr;
     owners::Id      g_hearers[3];
 
     void CheckFiles()
@@ -1240,12 +1241,36 @@ namespace
                 CHECK(api->OnFile(onFile, &g_onFile[i]) == WXL_OK && owners::Current() == self);
                 CHECK(g_hooks.count("FrameXML_LoadXML") && (i || !g_hooks.count("FrameScript_ExecuteBuffer")) && g_enabled == (i ? 2 : 1));
                 CHECK(api->OnSource(onSource, &g_onSource[i]) == WXL_OK && g_hooks.count("FrameScript_ExecuteBuffer") && g_enabled == 2);
+                if (i) return;
+                WXL_XmlWord word{};
+                word.structSize = sizeof word;
+                word.kind       = WXL_XML_ATTRIBUTE;
+                word.type       = "Frame";
+                word.name       = "filed";
+                word.when       = WXL_XML_AFTER;
+                word.fn         = [](WXL_XmlCall* call) {
+                    if (g_onWord) g_onWord(call);
+                    return WXL_XML_HANDLED;
+                };
+                CHECK(api->Declare(&word) == WXL_OK);
             });
 
         // What each core promises, as an addon's code that has the files loaded: a scope open, a closure marked.
         static const taint::State kLoads{ "Loads", 1, 1 };
         xmlrules::Bench bench;
-        bench.xml = api;
+        bench.xml     = api;
+        bench.onWord  = &g_onWord;
+        bench.element = [] {
+            const taint::State found = taint::Now();
+            Create(El("Frame", { { "filed", "x" } }));
+            taint::Set(found);
+        };
+        bench.guarded = [](void (*fn)()) {
+            const taint::State found = taint::Now();
+            const std::string  text  = Protected(fn);
+            taint::Set(found);
+            return text;
+        };
         for (int i = 0; i < 3; ++i) bench.onFile[i] = &g_onFile[i], bench.onSource[i] = &g_onSource[i];
         bench.load = [](const char* file, const std::string& text) {
             LoadFile(file, text, kLoads);
@@ -1270,6 +1295,8 @@ namespace
         CHECK(Held() == 0 && FreeNodes() == MadeNodes() && g_wrongFrees == 0);
         xmlrules::CheckSources();
         CHECK(Held() == 0 && g_wrongFrees == 0);
+        xmlrules::CheckWords();
+        CHECK(Held() == 0 && FreeNodes() == MadeNodes() && g_wrongFrees == 0 && xml::OpenLevels() == 0 && xml::Waiting() == 0);
 
         // The key bindings are parsed by the same function and are not told, from a script an interface file runs either.
         static int heard = 0;

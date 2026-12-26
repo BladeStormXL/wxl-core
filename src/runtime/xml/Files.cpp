@@ -57,7 +57,14 @@ namespace wxl::runtime::xml::files
         bool                     g_registered = false;
         Hearers<WXL_XmlFileFn>   g_files;
         Hearers<WXL_XmlSourceFn> g_sources;
-        Told                     g_told;
+        struct Entered
+        {
+            const Standing* at;
+            uint64_t        number;
+            Told            told;
+        };
+        std::vector<Entered>     g_calls;      ///< the innermost last
+        uint64_t                 g_number = 0; ///< the last one given to a Standing
 
         bool Serving() { return g_host && iface::IsMainThread(); }
 
@@ -107,7 +114,7 @@ namespace wxl::runtime::xml::files
             using This = Calling<Fn, Head>;
             This             calling{ &hearer, head, what };
             const owners::Id before = owners::Current();
-            const Told       outer  = Enter(told);
+            const Standing   standing(told);
             char             error[256];
             const bool       returned = g_host->Aside(
                 [](void* context) {
@@ -121,7 +128,6 @@ namespace wxl::runtime::xml::files
                         context);
                 },
                 &calling, error, sizeof error);
-            Enter(outer);
             if (returned) return;
             owners::Resume(before);
             WLOG_WARN("xml: the function '%s' has for %s '%s' was stopped by a script error: %s", owners::Name(hearer.owner),
@@ -156,9 +162,10 @@ namespace wxl::runtime::xml::files
         /// The file whose tree may be changed now, when the element is in it.
         File* FileOf(void* node)
         {
-            if (!Serving() || !g_told.file || !node) return nullptr;
-            Know(*g_told.file);
-            return g_told.file->nodes.count(node) ? g_told.file : nullptr;
+            File* const file = Serving() && node ? Now().file : nullptr;
+            if (!file) return nullptr;
+            Know(*file);
+            return file->nodes.count(node) ? file : nullptr;
         }
 
         bool Place(void* parent, void* before)
@@ -276,19 +283,36 @@ namespace wxl::runtime::xml::files
         return !folders.empty() && isWtf(folders.front());
     }
 
-    Told Enter(Told told)
+    Standing::Standing(Told told) : m_number(++g_number) { g_calls.push_back(Entered{ this, m_number, told }); }
+    Standing::~Standing()
     {
-        const Told before = g_told;
-        g_told            = told;
-        return before;
+        while (!g_calls.empty() && g_calls.back().number >= m_number) g_calls.pop_back();
+        m_number = 0;
     }
-    bool Telling() { return g_told.file || g_told.source; }
-    bool TellingFile() { return g_told.file != nullptr; }
-    bool CanRead(void* node) { return FileOf(node) || (g_told.file && g_told.file->gone.count(node)); }
+
+    WXL_NOINLINE Told Now()
+    {
+        // The stack grows down: what stands lies above this, and holds the number it wrote.
+        const char here = 0;
+        while (!g_calls.empty())
+        {
+            const Entered& last = g_calls.back();
+            if (static_cast<const void*>(last.at) > static_cast<const void*>(&here) && last.at->m_number == last.number) return last.told;
+            g_calls.pop_back();
+        }
+        return {};
+    }
+    bool CanRead(void* node)
+    {
+        if (FileOf(node)) return true;
+        const File* const file = Now().file;
+        return file && file->gone.count(node);
+    }
     bool TakenOut(void* node)
     {
-        if (!g_told.file) return false;
-        for (void* const taken : g_told.file->taken)
+        const File* const file = Now().file;
+        if (!file) return false;
+        for (void* const taken : file->taken)
             if (taken == node) return true;
         return false;
     }
@@ -315,14 +339,14 @@ namespace wxl::runtime::xml::files
     {
         if (!name || !*name || !Place(Raw(parent), Raw(before))) return nullptr;
         void* const made = g_host->NodeAdd(Raw(parent), Raw(before), name);
-        if (made) g_told.file->nodes.insert(made);
+        if (made) Now().file->nodes.insert(made);
         return static_cast<WXL_XmlNode>(made);
     }
     WXL_XmlNode __cdecl NodeCopy(WXL_XmlNode node, WXL_XmlNode parent, WXL_XmlNode before)
     {
         if (!FileOf(Raw(node)) || !Place(Raw(parent), Raw(before))) return nullptr;
         void* const made = g_host->NodeCopy(Raw(node), Raw(parent), Raw(before));
-        if (made) Walk(made, [](void* one) { g_told.file->nodes.insert(one); });
+        if (made) Walk(made, [file = Now().file](void* one) { file->nodes.insert(one); });
         return static_cast<WXL_XmlNode>(made);
     }
     int __cdecl NodeMove(WXL_XmlNode node, WXL_XmlNode parent, WXL_XmlNode before)
@@ -349,7 +373,7 @@ namespace wxl::runtime::xml::files
 
     int __cdecl SourceSetText(WXL_XmlSource* source, const char* text, uint32_t size)
     {
-        Source* const told = g_told.source;
+        Source* const told = Now().source;
         if (!Serving() || !told || source != &told->head || !text) return 0;
         // It may be a part of the text given before.
         std::string copy(text, size);
@@ -365,6 +389,6 @@ namespace wxl::runtime::xml::files
         g_host    = nullptr;
         g_files   = {};
         g_sources = {};
-        g_told    = {};
+        g_calls.clear();
     }
 }

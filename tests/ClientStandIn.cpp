@@ -5781,7 +5781,7 @@ namespace
         g_stage(1);
         g_stage(2);
         LoadGame();
-        CHECK(g_onParsed && g_onSource && !g_onElement && !Logged("wrong:"));
+        CHECK(g_onParsed && g_onSource && g_onElement && !Logged("wrong:"));
 
         xmlrules::Bench bench;
         const char* const names[] = { "files-a", "files-b", "files-c" };
@@ -5791,7 +5791,9 @@ namespace
             CHECK(module != nullptr);
             bench.onFile[i]   = reinterpret_cast<WXL_XmlFileFn*>(GetProcAddress(module, "Test_File"));
             bench.onSource[i] = reinterpret_cast<WXL_XmlSourceFn*>(GetProcAddress(module, "Test_Source"));
-            if (!i) bench.xml = reinterpret_cast<const WXL_XmlApi* (*)()>(GetProcAddress(module, "Test_Xml"))();
+            if (i) continue;
+            bench.xml    = reinterpret_cast<const WXL_XmlApi* (*)()>(GetProcAddress(module, "Test_Xml"))();
+            bench.onWord = reinterpret_cast<void (**)(WXL_XmlCall*)>(GetProcAddress(module, "Test_Word"));
         }
         bench.load = [](const char* file, const std::string& text) {
             ext_xml_node* const root = TreeOf(xmlrules::Parse(text));
@@ -5826,6 +5828,24 @@ namespace
             }
             return compiled;
         };
+        bench.element = [] { Create(El("Frame", { { "files-a", "x" } })); };
+        // What the stand-in counts on its way in is put back as the client does after an error.
+        bench.guarded = [](void (*fn)()) {
+            const int    inside = g_xmlInside, under = g_xmlUnder, depth = g_xmlDepth;
+            const size_t parsing = g_xmlParsing.size(), told = g_xmlTold.size(), size = g.stack.size();
+            const int    status = Protect(&g_state, 0, [](void*, void* user) { return (*static_cast<void (**)()>(user))(), 0; }, &fn);
+            std::string  text;
+            if (status < 0)
+            {
+                text        = *g.stack.back().text;
+                g_xmlInside = inside, g_xmlUnder = under, g_xmlDepth = depth;
+                g_xmlParsing.resize(parsing);
+                g_xmlTold.resize(told);
+                g_xmlHeld.clear();
+            }
+            g.stack.resize(size);
+            return text;
+        };
         bench.raise   = [](const char* text) { Error(&g_state, text); };
         bench.taint   = [] { return std::string(g_taint ? g_taint : ""); };
         bench.logged  = [](const std::string& text) { return static_cast<int>(Count(text)); };
@@ -5840,6 +5860,7 @@ namespace
         xmlrules::X       = bench.xml;
         xmlrules::CheckFiles();
         xmlrules::CheckSources();
+        xmlrules::CheckWords();
         // A reload keeps what was declared.
         g_taint = nullptr;
         LoadGame();

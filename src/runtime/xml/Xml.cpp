@@ -105,7 +105,6 @@ namespace wxl::runtime::xml
         {
             WXL_XmlCall head{};
             const Word* word  = nullptr;
-            Call*       outer = nullptr;
             void*       object = nullptr; ///< at Base and After: the object of the level
             uint64_t    taint  = 0;       ///< the security of the level
             int         answer = WXL_XML_HANDLED;
@@ -130,7 +129,6 @@ namespace wxl::runtime::xml
         };
         std::vector<Standing>                           g_marks;       ///< those on the stack, the innermost last
         uint64_t                                        g_number = 0; ///< the last one given to a Mark
-        Call*                                           g_running = nullptr;
         void*                                           g_extra   = nullptr; ///< the object the client reads one more template into, for a word
         std::unordered_set<std::string>                 g_told;
 
@@ -366,13 +364,9 @@ namespace wxl::runtime::xml
         /// Inside the host's Run: the function, as its extension's code under the owners' guard.
         void Enter(void* context)
         {
-            auto*             call = static_cast<Call*>(context);
-            const files::Told told = files::Enter({});
-            call->outer            = g_running;
-            g_running              = call;
+            auto* const           call = static_cast<Call*>(context);
+            const files::Standing standing(files::Told{ nullptr, nullptr, call });
             if (!owners::Call(call->word->owner, call->word->name.c_str(), &Invoke, call)) call->answer = WXL_XML_HANDLED;
-            g_running = call->outer;
-            files::Enter(told);
         }
 
         /// Runs a word once; what it answered.
@@ -609,7 +603,8 @@ namespace wxl::runtime::xml
         bool Readable(WXL_XmlNode node)
         {
             if (!node || !Serving()) return false;
-            return files::Telling() ? files::CanRead(Raw(node)) : g_running != nullptr;
+            const files::Told now = files::Now();
+            return now.word || (now.file && files::CanRead(Raw(node)));
         }
 
         const char* __cdecl ApiNodeName(WXL_XmlNode node)
@@ -672,7 +667,8 @@ namespace wxl::runtime::xml
         /// The call whose function runs now, innermost: the only one a word may act through.
         bool Running(WXL_XmlCall* call)
         {
-            return call && g_running && &g_running->head == call && !files::Telling() && Serving();
+            const Call* const running = call && Serving() ? static_cast<const Call*>(files::Now().word) : nullptr;
+            return running && &running->head == call;
         }
 
         /// A key or a value a word may give: not a table, not an object.
@@ -745,8 +741,9 @@ namespace wxl::runtime::xml
         int __cdecl ApiTemplate(WXL_XmlCall* call, const char* name)
         {
             if (!Running(call) || !name || !*name || std::strlen(name) > WXL_XML_MAX_NAME) return 0;
-            void* const object = g_running->object;
-            if (!object || g_running->word->when > WXL_XML_AFTER || !g_host->WidgetAlive(call->widget)) return 0;
+            const Call* const running = static_cast<const Call*>(files::Now().word);
+            void* const       object  = running->object;
+            if (!object || running->word->when > WXL_XML_AFTER || !g_host->WidgetAlive(call->widget)) return 0;
             if (g_host->ObjectIs(object, "Frame")) return 0;
             if (g_host->TemplateLoad)
             {
@@ -756,7 +753,7 @@ namespace wxl::runtime::xml
                 g_extra           = outer;
                 return loaded ? 1 : 0;
             }
-            return ExtraLevel(object, call->widget, name, g_running->taint, 0) ? 1 : 0;
+            return ExtraLevel(object, call->widget, name, running->taint, 0) ? 1 : 0;
         }
 
         const WXL_XmlApi g_api = {
@@ -995,7 +992,6 @@ namespace wxl::runtime::xml
         g_whole.clear();
         g_done.clear();
         g_marks.clear();
-        g_running = nullptr;
         g_extra   = nullptr;
         g_told.clear();
         files::Forget();
