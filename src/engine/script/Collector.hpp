@@ -71,4 +71,29 @@ namespace wxl::script::collector
     private:
         bool m_ended = false;
     };
+
+    /// The same around code that runs scripts and ends in a protected call: no step runs by itself until the scope ends, so
+    /// no finalizer that came due before is run by that code. A script that asks for a collection has it (lua_gc writes a
+    /// threshold of its own), and the scope then leaves the threshold as it is. The record is the object's own: Settle, which
+    /// each call of the core from such a script makes, does not end it.
+    class Stopped
+    {
+    public:
+        explicit Stopped(void* state)
+            : m_threshold(reinterpret_cast<uint32_t*>(
+                  wxl::game::Read<uintptr_t>(reinterpret_cast<uintptr_t>(state) + kGlobalState) + kGcThreshold)),
+              m_found(*m_threshold)
+        {
+            *m_threshold = kOutOfReach;
+        }
+        /// `alive`: the state is still the one the scope began in; else nothing of it is touched.
+        void End(bool alive)
+        {
+            if (alive && *m_threshold == kOutOfReach) *m_threshold = m_found;
+        }
+
+    private:
+        uint32_t* m_threshold;
+        uint32_t  m_found;
+    };
 }

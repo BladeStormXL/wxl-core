@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace wxl::script
@@ -27,4 +28,9 @@ namespace wxl::script
     /// One listener of each; null for none.
     void OnObjectGone(void (*gone)(void* object));
     void OnStateEnded(void (*ended)());
+
+    /// Runs fn(context), code of an extension that hears a load, as the client's own: the taint in place set aside, no
+    /// collection step due, inside lua_pcall. False when a script error left it, its text then in `error`. The taint, the
+    /// stack and the pace of the collector are as found after it. Without a script state only the taint is set aside.
+    bool RunAside(void (*fn)(void* context), void* context, char* error, size_t size);
 }

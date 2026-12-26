@@ -43,6 +43,11 @@
 // carries its closure's taint besides, which luaV_execute (0x00857CA0) sets while a scope is open. The three taint
 // globals are put back exactly as found. Kept functions and handles end before the state closes.
 //
+// A kept function called as the client's own (FunctionCallOwn) has no taint in place instead of the caller's: the
+// function without a taint and the values pushed for it are then clean. One scope is open and the mark is cleared as for
+// any call, so what the function reads of an addon still sets lua_tainted, and a closure of an addon has its own. The
+// collector is stopped until it returns: a finalizer of an addon that came due before does not run in it.
+//
 // A value that can be called is kept as a function is: a table or a userdata whose metatable holds a function under
 // "__call". lua_getmetatable (0x0084E730) answers the metatable itself, whatever its __metatable field says, and
 // reads no taint; the read of the field (lua_rawget 0x0084E600) tells the taint of what it finds, so lua_tainted is
@@ -114,8 +119,10 @@
 #include "wxl/offsets/free/lua.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -296,6 +303,7 @@ namespace
     int __cdecl Dispatch(void* state);
     int __cdecl Collected(void* state);
     int __cdecl CreateTrampoline(void* state);
+    int __cdecl AsideTrampoline(void* state);
 
     /// Made once per script state, with no taint, and kept in the registry: the two functions lua_pcall runs, so a
     /// call makes no closure, and the table of the objects by number, whose values are weak.
@@ -305,6 +313,7 @@ namespace
     int      g_forwardTramp = 0;
     int      g_weak        = 0;
     int      g_createTramp = 0;
+    int      g_asideTramp  = 0;
 
     struct ObjectType
     {
@@ -353,6 +362,7 @@ namespace
             PushFunction(state, &KeptTrampoline);
             PushFunction(state, &ForwardTrampoline);
             PushFunction(state, &CreateTrampoline);
+            PushFunction(state, &AsideTrampoline);
             Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 0);
             Native<off::lua_createtableFn>(off::lua_createtable)(state, 0, 1);
             gs::PushString(state, "__mode");
@@ -361,6 +371,7 @@ namespace
             Native<SetMetaFn>(off::lua_setmetatable)(state, -2);
             // luaL_ref (0x0084F6C0) sets the taint globals aside itself: the values keep the taint they were pushed with.
             g_weak       = gs::Ref(state, gs::kRegistryIndex);
+            g_asideTramp = gs::Ref(state, gs::kRegistryIndex);
             g_createTramp = gs::Ref(state, gs::kRegistryIndex);
             g_forwardTramp = gs::Ref(state, gs::kRegistryIndex);
             g_keptTramp  = gs::Ref(state, gs::kRegistryIndex);
@@ -666,7 +677,7 @@ namespace
         return 0;
     }
 
-    int CallKept(uint64_t kept, int (*push)(void* state, void* user), void* user)
+    int CallKept(uint64_t kept, int (*push)(void* state, void* user), void* user, bool own)
     {
         collector::Settle();
         const KeptFn* held  = KeptOf(kept);
@@ -677,19 +688,41 @@ namespace
         const int          base  = gs::ArgCount(state);
         // The error handler is only found here: its read does not taint the call.
         gs::RawGetI(state, gs::kRegistryIndex, Native<HandlerRefFn>(off::FrameScript_GetErrorHandlerReference)());
-        taint::Set(taint::State{ fn.taint ? fn.taint : found.tainted, found.expected + 1, 0 });
+        taint::Set(taint::State{ fn.taint ? fn.taint : own ? nullptr : found.tainted, found.expected + 1, 0 });
         // The function lua_pcall runs is the one kept in the registry: it is clean, so the read leaves lua_tainted
         // alone (lua_rawgeti 0x0084E670), and no closure is made.
         gs::RawGetI(state, gs::kRegistryIndex, g_keptTramp);
+        std::optional<collector::Stopped> quiet;
+        if (own) quiet.emplace(state);
         KeptCall        call{ fn.ref, push, user, false };
         KeptCall* const outer = g_keptCall;
         g_keptCall            = &call;
         const int status      = gs::PCall(state, 0, 0, base + 1);
         g_keptCall            = outer;
         // The function may have closed the state: the stack is then another one's.
-        if (gs::Context() == state && static_cast<uint32_t>(kept >> 32) == g_state) gs::SetTop(state, base);
+        const bool alive = gs::Context() == state && static_cast<uint32_t>(kept >> 32) == g_state;
+        if (alive) gs::SetTop(state, base);
+        if (quiet) quiet->End(alive);
         taint::Set(found);
         return status == 0 && !call.refused ? 1 : 0;
+    }
+    int CallKeptAsFound(uint64_t kept, int (*push)(void* state, void* user), void* user) { return CallKept(kept, push, user, false); }
+    int CallKeptOwn(uint64_t kept, int (*push)(void* state, void* user), void* user) { return CallKept(kept, push, user, true); }
+
+    /// One function called aside in progress; one made from inside another has its own.
+    struct AsideCall
+    {
+        void (*fn)(void* context);
+        void* context;
+    };
+    AsideCall* g_aside = nullptr;
+
+    /// What lua_pcall calls for it. A script error leaves it by a jump: no object with a destructor here.
+    int __cdecl AsideTrampoline(void*)
+    {
+        AsideCall* const call = g_aside;
+        call->fn(call->context);
+        return 0;
     }
 
     /// Whether the value at `index` is the one kept. The reference is read only to be compared.
@@ -1060,9 +1093,9 @@ namespace
     const script::Host g_host = {
         &Register,    &Top,          &Type,         &Number,      &Boolean,     &Text,       &WidgetAt,    &Keep,        &Secure,
         &PushNil,     &PushBoolean,  &PushNumber,   &PushText,    &PushWidget,  &WidgetAlive, &WidgetType, &WidgetIs,    &WidgetName,
-        &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect, &WidgetScale, &WidgetAlpha, &CallKept,   &Drop,
+        &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect, &WidgetScale, &WidgetAlpha, &CallKeptAsFound, &Drop,
         &TakesTables, &TypeAdd,     &ObjectCreate, &ObjectAt,    &ObjectPush,  &ObjectAlive, &ObjectHold, &ObjectRelease,
-        &Is,          &Forward,     &Room,         &Global,
+        &Is,          &Forward,     &Room,         &Global,      &CallKeptOwn,
     };
 
     template <class Detour, class Original>
@@ -1095,6 +1128,42 @@ namespace wxl::script
     void OnObjectGone(void (*gone)(void* object)) { g_objectGone = gone; }
     void OnStateEnded(void (*ended)()) { g_stateEnded = ended; }
 
+    bool RunAside(void (*fn)(void* context), void* context, char* error, size_t size)
+    {
+        collector::Settle();
+        void* const        state = gs::Context();
+        const taint::State found = taint::Now();
+        if (!state || !Native<CheckStackFn>(off::lua_checkstack)(state, 1) || !Prepare(state))
+        {
+            taint::Set(taint::State{ nullptr, found.expected + 1, 0 });
+            fn(context);
+            taint::Set(found);
+            return true;
+        }
+        const uint32_t made = g_state;
+        const int      base = gs::ArgCount(state);
+        // One scope open, as in any function of the client: what the code reads of an addon by hand tells its taint, so
+        // nothing an addon wrote is run as the client's own from here.
+        taint::Set(taint::State{ nullptr, found.expected + 1, 0 });
+        gs::RawGetI(state, gs::kRegistryIndex, g_asideTramp);
+        collector::Stopped quiet(state);
+        AsideCall          call{ fn, context };
+        AsideCall* const   outer  = g_aside;
+        g_aside                   = &call;
+        const int          status = gs::PCall(state, 0, 0, 0);
+        g_aside                   = outer;
+        const bool alive          = gs::Context() == state && made == g_state;
+        if (status != 0 && size)
+        {
+            const char* const text = alive && gs::Type(state, -1) == kTypeString ? gs::ToString(state, -1) : nullptr;
+            std::snprintf(error, size, "%s", text ? text : "?");
+        }
+        if (alive) gs::SetTop(state, base);
+        quiet.End(alive);
+        taint::Set(found);
+        return status == 0;
+    }
+
     bool InstallScriptSeams()
     {
         static_assert(off::FrameScript_Object::RegisterScriptObject == 0x00819880 &&
@@ -1106,7 +1175,8 @@ namespace wxl::script
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&KeptTrampoline)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&ForwardTrampoline)) &&
                              AllowCallback(reinterpret_cast<WXL_LuaFunction>(&Collected)) &&
-                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&CreateTrampoline));
+                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&CreateTrampoline)) &&
+                             AllowCallback(reinterpret_cast<WXL_LuaFunction>(&AsideTrampoline));
         const bool hooked =
             allowed &&
             Hook("FrameScript_Object::RegisterScriptObject", off::FrameScript_Object::RegisterScriptObject, &RegisterDetour,

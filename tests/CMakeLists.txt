@@ -388,6 +388,7 @@ wxl_add_stock_test(xml-stock
     SOURCES XmlStockTest.cpp
             "${PROJECT_SOURCE_DIR}/src/engine/script/LuaRegistry.cpp"
             "${PROJECT_SOURCE_DIR}/src/engine/script/ScriptSeams.cpp"
+            "${PROJECT_SOURCE_DIR}/src/engine/script/XmlFileSeams.cpp"
             "${PROJECT_SOURCE_DIR}/src/engine/script/XmlSeams.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"

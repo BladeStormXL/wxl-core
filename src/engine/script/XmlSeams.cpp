@@ -54,6 +54,7 @@
 #include "engine/script/Collector.hpp"
 #include "engine/script/ScriptSeams.hpp"
 #include "engine/script/Taint.hpp"
+#include "engine/script/XmlFileSeams.hpp"
 
 #include "common/Log.hpp"
 #include "engine/hook/Hook.hpp"
@@ -85,6 +86,7 @@ namespace
     namespace taint     = wxl::script::taint;
     namespace collector = wxl::script::collector;
     namespace xml       = wxl::runtime::xml;
+    namespace xmlfiles  = wxl::script::xmlfiles;
     using wxl::game::Native;
     using wxl::game::Read;
 
@@ -488,6 +490,9 @@ namespace
         &xml::names::TypeIs, &ObjectIs, &xml::names::ClientReads, &WidgetOf, &WidgetAlive, &LevelTaint, &Run,
         &Secure,   &SetField, &Mixin,         &Append,          &FieldWidget, &CallMethod,    &TemplateTake,
         &TemplateGive, &ClassNumber, nullptr, nullptr, false,
+        &xmlfiles::ListenFiles, &xmlfiles::ListenSources, &wxl::script::RunAside,
+        &xmlfiles::NodeSetName, &xmlfiles::NodeSetText, &xmlfiles::NodeSetAttribute, &xmlfiles::NodeAdd,
+        &xmlfiles::NodeCopy,    &xmlfiles::NodeMove,    &xmlfiles::NodeRemove,       &xmlfiles::NodeFree,
     };
 
     // ---- the loader -----------------------------------------------------------------------------------------------

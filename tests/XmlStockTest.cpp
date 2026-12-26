@@ -9,9 +9,13 @@
 // test makes the same calls in the same order through the core's detours, on script objects that stand in (a block
 // with the client's layout of FrameScript_Object, registered by the client's own RegisterScriptObject): frames,
 // textures, templates, child frames, OnLoad. No frame of the client is made here: its classes need a screen.
+//
+// The files are parsed, changed and freed by the client's own code: XMLTree_Load (0x00814D90) with the parser and the pool of
+// nodes behind it, XMLTree_Free (0x00814D60). What it reads a file with, and the two functions around it, stand in.
 // Skipped without a Wow.exe.
 
 #include "StockImage.hpp"
+#include "tests/XmlFileRules.hpp"
 
 #include "engine/hook/Hook.hpp"
 #include "engine/script/LuaRegistry.hpp"
@@ -38,6 +42,8 @@
 #include "wxl/offsets/FrameScript_Object.hpp"
 #include "wxl/offsets/XMLNode.hpp"
 #include "wxl/offsets/free/F.hpp"
+#include "wxl/offsets/free/S.hpp"
+#include "wxl/offsets/free/X.hpp"
 #include "wxl/offsets/free/FrameScript.hpp"
 #include "wxl/offsets/free/L.hpp"
 #include "wxl/offsets/free/O.hpp"
@@ -163,6 +169,13 @@ namespace
     void* __cdecl    OrigAcquire(const char* name, const char** tainted, char* locked);
     void __cdecl     OrigRelease(const char* name);
     void* __cdecl    OrigCreate(void* node, void* parent, void* status);
+    void __cdecl     OrigProcess(const char* file, void* wrapper, void* checksum, void* status);
+    void* __cdecl    OrigLoad(const char* file, void* checksum, void* status);
+    int __cdecl      OrigFile(const char* file, void* wrapper, void* checksum, void* status);
+    int __cdecl      OrigBuffer(const char* text, size_t size, const char* name, void* status, void* wrapper);
+
+    std::string g_refusedHook; ///< the hook of this name is refused
+    int         g_enabled = 0;
 }
 
 namespace wxl::hook
@@ -171,6 +184,7 @@ namespace wxl::hook
     {
         const auto        address = reinterpret_cast<uintptr_t>(target);
         const std::string point   = name;
+        if (point == g_refusedHook) return false;
         g_hooks[point]            = Hooked{ address, detour, original };
         if (point == "FrameScript_Object::RegisterScriptObject") *original = reinterpret_cast<void*>(&OrigRegister);
         else if (point == "FrameScript_Object::UnregisterScriptObject") *original = reinterpret_cast<void*>(&OrigUnregister);
@@ -185,9 +199,18 @@ namespace wxl::hook
         else if (point == "CSimpleAnimGroup::LoadXML") *original = reinterpret_cast<void*>(&OrigGroupLoad);
         else if (point == "CSimpleAnim::LoadXML") *original = reinterpret_cast<void*>(&OrigAnimLoad);
         else if (point == "CSimpleAnimGroup::PostLoadXML") *original = reinterpret_cast<void*>(&OrigGroupPost);
+        else if (point == "FrameXML_ProcessFile") *original = reinterpret_cast<void*>(&OrigProcess);
+        else if (point == "FrameXML_LoadXML") *original = reinterpret_cast<void*>(&OrigLoad);
+        else if (point == "FrameScript_ExecuteFile") *original = reinterpret_cast<void*>(&OrigFile);
+        else if (point == "FrameScript_ExecuteBuffer") *original = reinterpret_cast<void*>(&OrigBuffer);
         else if (point.find("LoadXML") != std::string::npos) *original = reinterpret_cast<void*>(&OrigNothing);
         else return false;
         if (point.find("egisterScriptObject") != std::string::npos) stock::Stub(address, detour);
+        return true;
+    }
+    bool EnableAll()
+    {
+        ++g_enabled;
         return true;
     }
 }
@@ -1030,6 +1053,323 @@ namespace
         return count;
     }
 
+    // ---- the files ------------------------------------------------------------------------------------------------
+
+    /// The blocks of the client's allocator and of its C runtime, which is not started here, taken from this process.
+    struct Block
+    {
+        size_t      size;
+        std::string file;
+    };
+    std::map<void*, Block> g_blocks;
+    int                    g_wrongFrees = 0;
+    void* __stdcall StormAlloc(size_t size, const char* file, int, uint32_t flags)
+    {
+        void* const block = std::malloc(size + 16);
+        std::memset(block, flags & 8 ? 0 : 0xCD, size + 16); // SMEM_FLAG_ZEROMEMORY
+        g_blocks[block] = Block{ size, file ? file : "" };
+        return block;
+    }
+    int __stdcall StormFree(void* block, const char*, int, uint32_t)
+    {
+        const auto found = g_blocks.find(block);
+        if (found == g_blocks.end()) return ++g_wrongFrees, 0;
+        std::memset(block, 0xDD, found->second.size);
+        g_blocks.erase(found);
+        std::free(block);
+        return 1;
+    }
+    void* __stdcall StormReAlloc(void* block, size_t size, const char* file, int line, uint32_t flags)
+    {
+        if (flags & 0x10) return nullptr; // SMEM_FLAG_REALLOC_IN_PLACE_ONLY: the caller moves by itself
+        void* const made = StormAlloc(size, file, line, flags);
+        if (block)
+        {
+            std::memcpy(made, block, std::min(size, g_blocks[block].size));
+            StormFree(block, nullptr, 0, 0);
+        }
+        return made;
+    }
+    /// The blocks a file leaves behind: its tree, its texts and its attributes, and not the pool of nodes nor the kept names.
+    size_t Held()
+    {
+        size_t count = 0;
+        for (const auto& [block, one] : g_blocks)
+            if (one.file != ".?AVXMLNode@@" && one.file.find("RCString") == std::string::npos && one.file != ".PAX") ++count;
+        return count;
+    }
+    /// The nodes the client's pool gave out and the ones waiting in its list.
+    size_t FreeNodes()
+    {
+        size_t count = 0;
+        for (void* node = wxl::game::Read<void*>(0x00D3F714); node; node = static_cast<Node*>(node)->next) ++count;
+        return count;
+    }
+    size_t MadeNodes() { return wxl::game::Read<uint32_t>(0x00D3F718 + 8); }
+
+    using ProcessFn = void(__cdecl*)(const char* file, void* wrapper, void* checksum, void* status);
+    using LoadXmlFn = void*(__cdecl*)(const char* file, void* checksum, void* status);
+    using FileFn    = int(__cdecl*)(const char* file, void* wrapper, void* checksum, void* status);
+    using BufferFn  = int(__cdecl*)(const char* text, size_t size, const char* name, void* status, void* wrapper);
+    template <class Fn>
+    Fn Chain(const char* name, Fn original) { return g_hooks.count(name) ? Detour<Fn>(name) : original; }
+
+    std::map<std::string, std::string> g_disk;     ///< the files, by name
+    std::string                        g_loaded;   ///< the tree FrameXML_ProcessFile went on with
+    std::string                        g_compiled; ///< the text FrameScript_ExecuteBuffer compiled
+    std::function<void()>              g_during;   ///< what the client's function does meanwhile: a script that runs
+    bool                               g_jumps = false; ///< a script error leaves FrameXML_ProcessFile before the file is read
+    int                                g_marker = 0;    ///< the wrapper: a value on the script stack, found by its place
+
+    xmlrules::Element Written(Node* node)
+    {
+        xmlrules::Element one{ node->name, node->text ? node->text : "", {}, {} };
+        CHECK(node->text ? std::strlen(node->text) == node->textSize : node->textSize == 0);
+        for (uint32_t i = 0; i < node->count; ++i) one.attributes.emplace_back(node->attributes[i].name, node->attributes[i].value);
+        for (Node* child = node->child; child; child = child->next)
+        {
+            CHECK(child->parent == node);
+            one.children.push_back(Written(child));
+        }
+        return one;
+    }
+
+    void __cdecl OrigProcess(const char* file, void* wrapper, void* checksum, void* status)
+    {
+        const char* const dot = std::strrchr(file, '.');
+        if (g_jumps)
+        {
+            gs::PushString(g_state, "jumped");
+            Native<int(__cdecl*)(void*)>(off::lua_error)(g_state);
+        }
+        if (dot && !_stricmp(dot, ".lua"))
+        {
+            Chain<FileFn>("FrameScript_ExecuteFile", &OrigFile)(file, wrapper, checksum, status);
+            return;
+        }
+        void* const tree = Chain<LoadXmlFn>("FrameXML_LoadXML", &OrigLoad)(file, checksum, status);
+        if (!tree) return;
+        Node* const root = *static_cast<Node**>(tree);
+        CHECK(!root->parent && !root->next);
+        g_loaded = xmlrules::Written(Written(root));
+        if (g_during) g_during();
+        Native<void(__cdecl*)(void*)>(off::XMLTree_Free)(tree);
+    }
+    void* __cdecl OrigLoad(const char* file, void*, void*)
+    {
+        const auto found = g_disk.find(file);
+        if (found == g_disk.end()) return nullptr;
+        return Native<void*(__cdecl*)(const char*, size_t)>(off::XMLTree_Load)(found->second.data(), found->second.size());
+    }
+    int __cdecl OrigFile(const char* file, void* wrapper, void*, void* status)
+    {
+        const std::string       name = std::string("@") + file;
+        const std::vector<char> bytes(g_disk[file].begin(), g_disk[file].end());
+        static const char       none = 0;
+        return Chain<BufferFn>("FrameScript_ExecuteBuffer", &OrigBuffer)(bytes.empty() ? &none : bytes.data(), bytes.size(), name.c_str(), status, wrapper);
+    }
+    int __cdecl OrigBuffer(const char* text, size_t size, const char*, void*, void* wrapper)
+    {
+        g_compiled.assign(text, size);
+        // Its place on the stack is what the client goes by.
+        if (wrapper) CHECK(gs::Type(g_state, -1) == 3 && gs::ToNumber(g_state, -1) == *static_cast<int*>(wrapper));
+        if (g_during) g_during();
+        return 1;
+    }
+
+    /// The client loads a file that a table of contents names, as `in`: the globals of the taint, the script stack and the
+    /// threshold of the collector are as found after it.
+    void LoadFile(const char* file, const std::string& text, const taint::State& in)
+    {
+        g_disk[file] = text;
+        const taint::State found = taint::Now();
+        const owners::Id   owner = owners::Current(); // an extension, when its function has the file loaded
+        int                marker = ++g_marker;
+        gs::PushNumber(g_state, marker);
+        const int      top       = gs::ArgCount(g_state);
+        const auto     threshold = [] { return wxl::game::Read<uint32_t>(wxl::game::Read<uintptr_t>(reinterpret_cast<uintptr_t>(g_state) + 0x14) + 0x40); };
+        const uint32_t pace      = threshold();
+        taint::Set(in);
+        Chain<ProcessFn>("FrameXML_ProcessFile", &OrigProcess)(file, &marker, nullptr, nullptr);
+        const taint::State left = taint::Now();
+        CHECK(left.tainted == in.tainted && left.expected == in.expected && left.closure == in.closure);
+        CHECK(gs::ArgCount(g_state) == top && threshold() == pace && owners::Current() == owner);
+        gs::SetTop(g_state, top - 1);
+        taint::Set(found);
+    }
+
+    WXL_XmlFileFn   g_onFile[3];
+    WXL_XmlSourceFn g_onSource[3];
+    owners::Id      g_hearers[3];
+
+    void CheckFiles()
+    {
+        const WXL_XmlApi* const    api = xml::Api();
+        const WXL_ScriptApi* const scripts = wxl::runtime::script::Api();
+        // The client: who parses a file and who compiles one.
+        CHECK(Calls(off::FrameXML_LoadXML, { 0x00813FEC, 0x0084D27A }) && Calls(off::FrameScript_ExecuteBuffer, { 0x008190A4 }) &&
+              CallTarget(0x00813FD5) == off::FrameScript_ExecuteFile);
+
+        stock::Stub(off::SMemAlloc, reinterpret_cast<const void*>(&StormAlloc));
+        stock::Stub(off::SMemFree, reinterpret_cast<const void*>(&StormFree));
+        stock::Stub(0x0076E5E0, reinterpret_cast<const void*>(&StormReAlloc)); // SMemReAlloc
+        stock::Stub(0x00415074, reinterpret_cast<const void*>(static_cast<void*(__cdecl*)(size_t)>(&std::malloc)));
+        stock::Stub(0x00416A95, reinterpret_cast<const void*>(static_cast<void*(__cdecl*)(void*, size_t)>(&std::realloc)));
+        stock::Stub(0x00412FC7, reinterpret_cast<const void*>(static_cast<void(__cdecl*)(void*)>(&std::free)));
+        // What the constructor of the pool of nodes writes at the start of the client: the size of one, how many a block.
+        wxl::game::Write<uint32_t>(off::XMLNode::s_allocator, sizeof(Node));
+        wxl::game::Write<uint32_t>(off::XMLNode::s_allocator + 4, 32);
+
+        // Nobody hears: nothing of the loader is hooked, and a file is loaded as it is.
+        const char* const kHooks[] = { "FrameXML_ProcessFile", "FrameXML_LoadXML", "FrameScript_ExecuteFile", "FrameScript_ExecuteBuffer" };
+        for (const char* hook : kHooks) CHECK(!g_hooks.count(hook));
+        LoadFile("Plain.xml", "<Ui>\n<Frame name='A'/></Ui>", kClean);
+        CHECK(g_loaded == "<Ui><Frame name='A'/></Ui>" && g_enabled == 0 && Held() == 0 && FreeNodes() == MadeNodes() && FreeNodes() == 2);
+
+        for (int i = 0; i < 3; ++i) g_hearers[i] = owners::Add(("hears-" + std::to_string(i)).c_str());
+        CHECK(api->OnFile(nullptr, nullptr) == WXL_E_INVALID_ARGUMENT && api->OnSource(nullptr, nullptr) == WXL_E_INVALID_ARGUMENT && g_enabled == 0);
+        for (int i = 0; i < 3; ++i)
+            owners::Run(g_hearers[i], "start", [api, i] {
+                static const WXL_XmlFileFn onFile = [](WXL_XmlFile* file) {
+                    if (const auto fn = *static_cast<WXL_XmlFileFn*>(file->user)) fn(file);
+                };
+                static const WXL_XmlSourceFn onSource = [](WXL_XmlSource* source) {
+                    if (const auto fn = *static_cast<WXL_XmlSourceFn*>(source->user)) fn(source);
+                };
+                const owners::Id self = owners::Current();
+                CHECK(api->OnFile(onFile, &g_onFile[i]) == WXL_OK && owners::Current() == self);
+                CHECK(g_hooks.count("FrameXML_LoadXML") && (i || !g_hooks.count("FrameScript_ExecuteBuffer")) && g_enabled == (i ? 2 : 1));
+                CHECK(api->OnSource(onSource, &g_onSource[i]) == WXL_OK && g_hooks.count("FrameScript_ExecuteBuffer") && g_enabled == 2);
+            });
+
+        // What each core promises, as an addon's code that has the files loaded: a scope open, a closure marked.
+        static const taint::State kLoads{ "Loads", 1, 1 };
+        xmlrules::Bench bench;
+        bench.xml = api;
+        for (int i = 0; i < 3; ++i) bench.onFile[i] = &g_onFile[i], bench.onSource[i] = &g_onSource[i];
+        bench.load = [](const char* file, const std::string& text) {
+            LoadFile(file, text, kLoads);
+            return g_loaded;
+        };
+        bench.run = [](const char* file, const std::string& text) {
+            LoadFile(file, text, kLoads);
+            return g_compiled;
+        };
+        bench.raise = [](const char* text) {
+            gs::PushString(g_state, text);
+            Native<int(__cdecl*)(void*)>(off::lua_error)(g_state);
+        };
+        bench.taint   = [] { return std::string(taint::Now().tainted ? taint::Now().tainted : ""); };
+        bench.logged  = [](const std::string& text) { return Times(text.c_str()); };
+        bench.running = [](int i) { return owners::Running(g_hearers[i]); };
+        bench.check   = [](bool passed, const char* what) { stock::Check(passed, what); };
+        xmlrules::g_bench = &bench;
+        xmlrules::X       = api;
+        xmlrules::CheckFiles();
+        // Nothing of a file outlives it: what was added and copied, what was taken out, what an error or a nested file left.
+        CHECK(Held() == 0 && FreeNodes() == MadeNodes() && g_wrongFrees == 0);
+        xmlrules::CheckSources();
+        CHECK(Held() == 0 && g_wrongFrees == 0);
+
+        // The key bindings are parsed by the same function and are not told, from a script an interface file runs either.
+        static int heard = 0;
+        g_onFile[0]   = [](WXL_XmlFile*) { ++heard; };
+        g_onSource[0] = [](WXL_XmlSource*) { ++heard; };
+        const auto bindings = [] {
+            g_disk["Bindings.xml"] = "<Bindings/>";
+            void* const tree = Detour<LoadXmlFn>("FrameXML_LoadXML")("Bindings.xml", nullptr, nullptr);
+            CHECK(tree != nullptr);
+            Native<void(__cdecl*)(void*)>(off::XMLTree_Free)(tree);
+            // Nor is a text an extension or the core runs.
+            CHECK(Detour<BufferFn>("FrameScript_ExecuteBuffer")("return", 6, "@A.lua", nullptr, nullptr) == 1);
+        };
+        bindings();
+        CHECK(heard == 0);
+        g_during = [&] {
+            const auto once = std::exchange(g_during, nullptr);
+            bindings();
+        };
+        LoadFile("Loads.xml", "<Ui/>", kClean);
+        CHECK(heard == 1 && !g_during);
+        g_during = [&] {
+            const auto once = std::exchange(g_during, nullptr);
+            bindings();
+        };
+        LoadFile("Loads.LUA", "x", kClean);
+        CHECK(heard == 2);
+        // A load a script error left before the file was read, then another one: nothing takes it for the first.
+        g_jumps = true;
+        CHECK(Protected([] { Detour<ProcessFn>("FrameXML_ProcessFile")("Jumps.xml", nullptr, nullptr, nullptr); }) == "jumped");
+        g_jumps = false;
+        taint::Set(kClean);
+        bindings();
+        Deeper(bindings);
+        CHECK(heard == 2);
+        LoadFile("Loads.xml", "<Ui/>", kClean);
+        CHECK(heard == 3);
+        // One that is absent, and one the parser refuses.
+        g_disk.erase("Absent.xml");
+        Detour<ProcessFn>("FrameXML_ProcessFile")("Absent.xml", nullptr, nullptr, nullptr);
+        LoadFile("Broken.xml", "<Ui><A></Ui>", kClean);
+        CHECK(heard == 3 && Held() == 0);
+
+        // ---- the security of a function: a script it runs is its own, and no finalizer of an addon runs in it --------
+        CHECK(Run("function Theirs() T_Note() end", "AnAddon") == "ok" && Run("function Ours() T_Note() end") == "ok");
+        static wxl::ScriptFunction theirs, ours;
+        owners::Run(g_hearers[0], "keep", [&] {
+            CHECK(scripts->AddFunction("T_Hold", [](WXL_ScriptCall* call) {
+                (theirs ? ours : theirs) = wxl::ScriptCall(wxl::runtime::script::Api(), call).Function(1);
+            }) == WXL_OK);
+        });
+        // One run each: what follows the read of an addon's function in a run is that addon's.
+        CHECK(Run("T_Hold(Theirs)") == "ok" && Run("T_Hold(Ours)") == "ok");
+        static std::string ran;
+        ran.clear();
+        g_onFile[0] = [](WXL_XmlFile*) {
+            for (const wxl::ScriptFunction* one : { &theirs, &ours })
+            {
+                CHECK(one->Call());
+                ran += g_ranAs + ";" + (taint::Now().tainted ? "tainted" : "clean") + ";";
+            }
+            CHECK(wxl::game::Read<uint32_t>(wxl::game::Read<uintptr_t>(reinterpret_cast<uintptr_t>(g_state) + 0x14) + 0x40) == 0xFFFFFFFD);
+        };
+        LoadFile("Secure.xml", "<Ui/>", kLoads);
+        CHECK(ran == "AnAddon;clean;clean;clean;");
+        // What it reads by hand of an addon goes on as that addon's, to its end only.
+        ran.clear();
+        g_onFile[0] = [](WXL_XmlFile*) {
+            gs::PushString(g_state, "Theirs");
+            gs::RawGet(g_state, gs::kGlobalsIndex);
+            ran += std::string(taint::Now().tainted ? taint::Now().tainted : "clean") + ";";
+        };
+        g_onFile[1] = [](WXL_XmlFile*) { ran += std::string(taint::Now().tainted ? taint::Now().tainted : "clean") + ";"; };
+        LoadFile("Secure.xml", "<Ui/>", kLoads);
+        CHECK(ran == "AnAddon;clean;");
+        for (auto& fn : g_onFile) fn = nullptr;
+
+        // A reload keeps the functions, and one is called without a script state too.
+        Native<off::FrameScript_DestroyFn>(reinterpret_cast<uintptr_t>(g_hooks["FrameScript_Destroy"].detour))();
+        g_widgets.clear();
+        g_onFile[1] = [](WXL_XmlFile* file) { xmlrules::X->NodeSetName(file->root, "Told"); };
+        g_disk["Stateless.xml"] = "<Ui/>";
+        Detour<ProcessFn>("FrameXML_ProcessFile")("Stateless.xml", nullptr, nullptr, nullptr);
+        CHECK(g_loaded == "<Told/>");
+        OpenState();
+        LoadInterface();
+        Prepare();
+        LoadFile("Again.xml", "<Ui/>", kLoads);
+        CHECK(g_loaded == "<Told/>");
+        g_onFile[1] = nullptr;
+
+        xmlrules::CheckFaults();
+        // Nobody left: the hooks pass.
+        owners::Disable(g_hearers[0], "the test");
+        LoadFile("Nobody.xml", "<Ui/>", kLoads);
+        CHECK(g_loaded == "<Ui/>" && Held() == 0 && FreeNodes() == MadeNodes() && g_wrongFrees == 0);
+        for (const uintptr_t at : { off::SMemAlloc, off::SMemFree }) stock::Unstub(at);
+        g_order.clear();
+    }
+
     double Seconds(std::chrono::steady_clock::time_point from)
     {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
@@ -1588,6 +1928,8 @@ int main(int argc, char** argv)
 
     // Whole and Done are given a level without a parent and without a next element, on a child frame too.
     CHECK(g_linked == 0);
+
+    CheckFiles();
 
     // ---- a word whose call ends the service: nothing of the client is asked after it ------------------------------
     {

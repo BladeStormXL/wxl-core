@@ -381,6 +381,8 @@ namespace
         api->Return(call, v, 2);
     }
     void __cdecl XDrop(WXL_ScriptCall*) { api->FunctionDrop(g_kept); }
+    WXL_KeptFunction g_keptInner = 0;
+    void __cdecl     XKeepInner(WXL_ScriptCall* call) { g_keptInner = api->Function(call, 1); }
     /// Says under which taint it runs, and what it was given.
     void __cdecl XNote(WXL_ScriptCall* call)
     {
@@ -583,6 +585,20 @@ namespace
         const WXL_ScriptValue given[] = { Tab(list), Num(5) };
         const WXL_ScriptValue v[]     = { Bool(api->FunctionCall(g_heard, given, 2) != 0), Bool(api->FunctionForward(g_heard, given, 2, call, 1) != 0) };
         api->Return(call, v, 2);
+    }
+    /// X_Own(text), X_OwnInner(text): the function kept, the caller's security set aside, with the text, a number, the
+    /// widget and a table; the lists are gone before it returns.
+    template <WXL_KeptFunction* Kept>
+    void __cdecl XOwn(WXL_ScriptCall* call)
+    {
+        const Counted counted;
+        wxl::LuaList  list;
+        Nested(list);
+        uint32_t              size    = 0;
+        const char* const     text    = api->Text(call, 1, &size);
+        const WXL_ScriptValue given[] = { Str(text ? text : "-"), Num(5), Wid(g_widget), Tab(list) };
+        const WXL_ScriptValue v       = Bool(api->FunctionCallOwn(*Kept, given, 4) != 0);
+        api->Return(call, &v, 1);
     }
     void __cdecl XEndTable(WXL_ScriptCall* call)
     {
@@ -1375,6 +1391,34 @@ int main(int argc, char** argv)
             }
             CHECK(g_noted != "none");
             taint::Set(kClean);
+
+            // Steps due in a function called with the caller's security set aside, which makes values of its own: none
+            // runs before it returns, and the threshold is as it was found. In a plain call they do run.
+            ready("X_Note()", false);
+            Run("X_Keep(function() for i = n1, rounds do local t = {} end end)");
+            const auto steps = [&](int (*call)(WXL_KeptFunction, const WXL_ScriptValue*, uint32_t)) {
+                Run("Armed = true", "Addon");
+                g_noted = "none";
+                gc(1);
+                const uint32_t found = threshold();
+                CHECK(call(g_kept, nullptr, 0) == 1 && Same(taint::Now(), kClean));
+                return g_noted == "none" && threshold() == found;
+            };
+            wrong = 0;
+            for (int i = 0; i < 20; ++i)
+                if (!steps(api->FunctionCallOwn)) ++wrong;
+            CHECK(wrong == 0);
+            CHECK(!steps(api->FunctionCall) && g_noted != "none");
+            // After an error too; a collection it asks for is run, and the threshold is then the collector's.
+            Run("X_Keep(function() local t = {} X_Fail() end)");
+            g_noted = "none";
+            gc(1);
+            {
+                const uint32_t found = threshold();
+                CHECK(api->FunctionCallOwn(g_kept, nullptr, 0) == 0 && threshold() == found && g_noted == "none" && Same(taint::Now(), kClean));
+            }
+            Run("X_Keep(function() collectgarbage() end)");
+            CHECK(api->FunctionCallOwn(g_kept, nullptr, 0) == 1 && threshold() < 0x80000000u && Same(taint::Now(), kClean));
             Run("Armed = false");
         }
 
@@ -1691,6 +1735,9 @@ int main(int argc, char** argv)
             add("X_Text", &XText);
             add("X_TextFail", &XTextFail);
             add("X_TextOuter", &XTextOuter);
+            add("X_KeepInner", &XKeepInner);
+            add("X_Own", &XOwn<&g_kept>);
+            add("X_OwnInner", &XOwn<&g_keptInner>);
         });
         gs::PushString(g_state, "Zero");
         gs::PushLString(g_state, "a\0b", 3);
@@ -1801,6 +1848,107 @@ int main(int argc, char** argv)
         CHECK(g_refused == 0 && owners::Current() == owners::kCore && owners::Running(g_owner) && gs::ArgCount(g_state) == 0);
         std::printf("cost per call, ns: the text of a global %.0f; a table of three tables %.0f\n",
                     Nanoseconds("X_Text('Ours')", 200000), Nanoseconds("X_Tables()", 50000));
+
+        // ---- a kept function called with the security of the caller set aside --------------------------------------
+        static Widget ours, theirs;
+        for (Widget* widget : { &ours, &theirs })
+            Make(*widget, widget == &ours ? "OurFrame" : "TheirFrame", "Frame",
+                 { off::CScriptObject::s_objectType, off::CScriptRegion::s_objectType, off::CSimpleFrame::s_objectType });
+        Register(ours);
+        taint::Set(taint::State{ "Maker", 1, 0 }); // a frame an addon makes
+        Register(theirs);
+        taint::Set(kClean);
+        Run("TheirFrame.text = 'theirs'", "Maker");
+        CHECK(Run("return X_Widget(OurFrame)") == "true");
+        const auto as = [](const char* addon) { return addon ? taint::State{ addon, 1, 0 } : taint::State{ nullptr, 1, 0 }; };
+        const auto left = [&as](const char* addon) {
+            const taint::State expected = as(addon);
+            return g_left.expected == expected.expected && g_left.closure == expected.closure &&
+                   std::string(g_left.tainted ? g_left.tainted : "clean") == (addon ? addon : "clean");
+        };
+        // Kept from the client's own code: clean whoever calls, and so is each value, the text an addon gave included.
+        // The caller goes on under its own security.
+        CHECK(Run("return X_Keep(L_Probe)") == "true");
+        for (const char* caller : { static_cast<const char*>(nullptr), "Addon", "Other" })
+        {
+            const std::string code = "local a = X_Own('given') After = 'x' return a";
+            g_probed.clear();
+            CHECK(Run(code, caller) == "true" && g_probed == "clean,clean,clean,clean,under clean" && left(caller) &&
+                  taintOf({ "After" }) == (caller ? caller : "clean"));
+        }
+        // A plain call beside it: the addon's.
+        CHECK(Run("return X_Call()", "Addon") == "true,true" && g_probed == "Addon,Addon,Addon,under Addon" && left("Addon"));
+        // What it writes is the client's own: a global, the values given, the table and what it holds.
+        Run("X_Keep(function(text, number, frame, t) OwnText, OwnNumber, OwnFrame, OwnTable = text, number, frame, t OwnNew = {'x'} X_Note() end)");
+        CHECK(Run("return X_Own('given')", "Addon") == "true" && g_noted == "clean/secure/0" && left("Addon"));
+        for (const char* name : { "OwnText", "OwnNumber", "OwnFrame", "OwnTable", "OwnNew" }) CHECK(taintOf({ name }) == "clean");
+        CHECK(taintOf({ "OwnTable", "name" }) == "clean" && taintOf({ "OwnTable", "in", "deep", "x" }) == "clean");
+        CHECK(Run("local t = OwnTable return OwnText, OwnNumber, OwnFrame == OurFrame, " + nested) == "given,5,true,true,2,4,8,true" && left(nullptr));
+        // A frame is passed as itself, one an addon made too, and the client makes the table of any frame its own: only what
+        // an addon wrote on it has the function go on as that addon's, from where it reads it.
+        CHECK(Run("return X_Widget(TheirFrame)") == "true" && Run("return X_Keep(L_Probe)") == "true");
+        CHECK(Run("return X_Own('given')", "Other") == "true" && g_probed == "clean,clean,clean,clean,under clean" && left("Other"));
+        CHECK(Run("return X_Keep(function(text, number, frame) First = 'x' Read = frame.text Second = 'x' end)") == "true");
+        CHECK(Run("return X_Own('given')", "Other") == "true" && taintOf({ "First" }) == "clean" && taintOf({ "Read" }) == "Maker" &&
+              taintOf({ "Second" }) == "Maker" && left("Other"));
+        CHECK(Run("return X_Widget(OurFrame)") == "true");
+        // One an addon wrote, and a clean one an addon handed over: that addon's, from clean code and from another's.
+        Run("Clean = function() X_Note() end Theirs = nil");
+        Run("function Written() X_Note() end", "Writer");
+        for (const auto& [code, keeper] : { std::pair{ "return X_Keep(Written)", "Writer" }, std::pair{ "return X_Keep(Clean)", "Handing" } })
+        {
+            CHECK(Run(code, keeper) == "true");
+            for (const char* caller : { static_cast<const char*>(nullptr), "Other" })
+            {
+                g_noted.clear();
+                CHECK(Run("return X_Own('given')", caller) == "true" && g_noted == std::string(keeper) + "/tainted/0" && left(caller));
+            }
+        }
+        // An addon's function the client's own code keeps: its read told, so it is kept as the addon's.
+        CHECK(Run("return X_Keep(Written)") == "true" && Run("return X_Own('given')") == "true" && g_noted == "Writer/tainted/0" && left(nullptr));
+        // A script error: to the error handler, and the security of the caller is back.
+        CHECK(Run("return X_Keep(function() X_Fail() end)") == "true");
+        for (const char* caller : { static_cast<const char*>(nullptr), "Other" })
+        {
+            const int handled = g_handled;
+            CHECK(Run("local a = X_Own('given') return a", caller) == "false" && g_handled == handled + 1 && g_alive == 0 && left(caller));
+        }
+        CHECK(Run("return X_Keep(function() error('boom') end)") == "true" && Run("return X_Own('given')", "Other") == "false" && left("Other"));
+        // One inside another. The outer reads an addon's global and goes on as that addon's; the inner is clean all the
+        // same, reads another's; the outer goes on as before, and so does whoever called it.
+        Run("FromA = 'a'", "AddonA");
+        Run("FromB = 'b'", "AddonB");
+        Run("X_KeepInner(function() In1 = 'x' local b = FromB In2 = 'x' end)");
+        Run("X_Keep(function() Out1 = 'x' local a = FromA Out2 = 'x' X_OwnInner('x') Out3 = 'x' end)");
+        CHECK(Run("X_Own('given') After = 'x'", "Other").empty() && left("Other") && taintOf({ "After" }) == "Other");
+        CHECK(taintOf({ "Out1" }) == "clean" && taintOf({ "Out2" }) == "AddonA" && taintOf({ "In1" }) == "clean" &&
+              taintOf({ "In2" }) == "AddonB" && taintOf({ "Out3" }) == "AddonA");
+        // The inner one raises: the same.
+        Run("X_KeepInner(function() In1 = 'x' local b = FromB X_Fail() end)");
+        CHECK(Run("X_Own('given') After = 'x'", "Other").empty() && left("Other") && taintOf({ "Out3" }) == "AddonA");
+        // The error of the outer after the inner returned.
+        Run("X_KeepInner(function() In1 = 'x' end)");
+        Run("X_Keep(function() X_OwnInner('x') Out3 = 'x' X_Fail() end)");
+        CHECK(Run("return X_Own('given')", "Other") == "false" && left("Other") && taintOf({ "Out3" }) == "clean");
+        // From a coroutine of an addon's.
+        Run("X_Keep(Clean)");
+        CHECK(Run("return coroutine.resume(coroutine.create(function() return X_Own('given') end))", "Other") == "true,true" &&
+              g_noted == "clean/secure/0" && left("Other"));
+        // From outside any script; dropped, unknown, and asked by another extension.
+        taint::Set(kClean);
+        g_noted.clear();
+        CHECK(api->FunctionCallOwn(g_kept, nullptr, 0) == 1 && g_noted == "clean/secure/0" && Same(taint::Now(), kClean));
+        {
+            const owners::Id other  = owners::Add("another caller");
+            int              answer = -1;
+            g_noted.clear();
+            owners::Run(other, "ask", [&answer] { answer = api->FunctionCallOwn(g_kept, nullptr, 0); });
+            CHECK(answer == 0 && g_noted.empty() && api->FunctionAlive(g_kept) == 1);
+        }
+        const WXL_KeptFunction dropped = g_kept;
+        api->FunctionDrop(g_kept);
+        CHECK(api->FunctionCallOwn(dropped, nullptr, 0) == 0 && api->FunctionCallOwn(0, nullptr, 0) == 0 && g_noted.empty());
+        CHECK(g_refused == 0 && owners::Current() == owners::kCore && owners::Running(g_owner) && gs::ArgCount(g_state) == 0);
         Run("X_Hear(F)");
     }
 
