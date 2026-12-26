@@ -64,9 +64,11 @@ namespace wxl::runtime::owners
     };
     /// For a host whose client keeps a state its own functions put back as they return, the script state and the security
     /// of the code that runs: a fault unwinds their frames, and none of them puts anything back. `note` is called as each
-    /// Call of an extension begins, `putBack` with what it noted when a fault ended that Call, before the owner is
-    /// disabled. On the thread of the Call; null: none.
-    void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place));
+    /// Call of an extension begins, `putBack` with what it noted when a fault ended that Call, once the log has the fault and
+    /// before the owner is disabled. A fault in `putBack` itself is told in the log, and it is called once more with
+    /// `damaged`: it then puts back what needs nothing of the client's state. The owner is disabled all the same. On the
+    /// thread of the Call; null: none.
+    void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place, bool damaged));
 
     template <class F>
     bool Run(Id owner, const char* what, F&& f)

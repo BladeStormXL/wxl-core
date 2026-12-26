@@ -761,7 +761,8 @@ namespace
         std::memcpy(place.words, &noted, sizeof noted);
     }
 
-    void PutPlaceBack(const wxl::runtime::owners::Place& place)
+    /// `damaged`: the state could not be read or written; the security and the core's own record are all that is put back.
+    void PutPlaceBack(const wxl::runtime::owners::Place& place, bool damaged)
     {
         using wxl::game::Write;
         Noted noted;
@@ -769,15 +770,14 @@ namespace
         if (!noted.taken) return;
         taint::Set(noted.security);
         // Another state was made meanwhile: nothing of the one noted is left.
-        if (!noted.state || gs::Context() != noted.state || noted.made != g_state) return;
+        if (damaged && noted.state && noted.made == g_state) collector::g_open = noted.open;
+        if (damaged || !noted.state || gs::Context() != noted.state || noted.made != g_state) return;
         const auto at = reinterpret_cast<uintptr_t>(noted.state);
         // Out of reach now and not then: a scope that stopped the collector is gone. Any other value is the collector's own.
         uint32_t* const threshold = collector::ThresholdOf(noted.state);
         if (*threshold == collector::kOutOfReach) *threshold = noted.threshold;
         collector::g_open = noted.open;
-        // The variables that functions of the scripts share live on after the frames they were in.
-        void* const top = reinterpret_cast<void*>(Read<uintptr_t>(at + kStack) + noted.top);
-        Native<CloseFn>(off::luaF_close)(noted.state, top);
+        void* const     top  = reinterpret_cast<void*>(Read<uintptr_t>(at + kStack) + noted.top);
         const uintptr_t call = Read<uintptr_t>(at + kBaseCall) + noted.call;
         Write<void*>(at + kTop, top);
         Write<uintptr_t>(at + kCall, call);
@@ -786,6 +786,12 @@ namespace
         Write<uint32_t>(at + kCcalls, noted.counts);
         Write<uintptr_t>(at + kErrorJump, noted.errorJump);
         Write<uintptr_t>(at + kErrorFunction, noted.errorFunction);
+        // The variables that functions of the scripts share live on after the frames they were in. The copy of one an addon
+        // wrote makes the code that runs that addon's (0x0085CF1C): with no scope open it does not, and the security noted
+        // comes last.
+        taint::Set(taint::State{ nullptr, 0, 0 });
+        Native<CloseFn>(off::luaF_close)(noted.state, top);
+        taint::Set(noted.security);
     }
 
     /// One function called aside in progress; one made from inside another has its own.

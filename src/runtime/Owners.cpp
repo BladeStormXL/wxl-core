@@ -47,8 +47,8 @@ namespace wxl::runtime::owners
 
         thread_local Id g_current = kCore;
 
-        void (*g_note)(Place& place)          = nullptr;
-        void (*g_putBack)(const Place& place) = nullptr;
+        void (*g_note)(Place& place)                        = nullptr;
+        void (*g_putBack)(const Place& place, bool damaged) = nullptr;
 
         std::atomic<DWORD> g_mainThread{ 0 }; ///< 0: any thread takes back
         std::atomic<bool>  g_late{ false };   ///< an owner waits for TakeBackLate
@@ -192,7 +192,7 @@ namespace wxl::runtime::owners
 
     void Resume(Id owner) { g_current = owner; }
 
-    void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place))
+    void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place, bool damaged))
     {
         g_note    = note;
         g_putBack = putBack;
@@ -219,6 +219,26 @@ namespace wxl::runtime::owners
 
     namespace
     {
+        /// The state a fault left may be damaged: a second fault, here, would end the process.
+        void PutBack(const Place& place, const char* name)
+        {
+            struct Step
+            {
+                const Place& place;
+                bool         damaged;
+            };
+            for (const bool damaged : { false, true })
+            {
+                Step       step{ place, damaged };
+                seh::Fault fault;
+                if (Guarded([](void* p) { g_putBack(static_cast<Step*>(p)->place, static_cast<Step*>(p)->damaged); }, &step, &fault)) return;
+                if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+                char described[256];
+                Describe(fault, described, sizeof described);
+                WLOG_ERROR("extensions: after the fault of '%s', the client's state could not be put back%s: %s", name, damaged ? " at all" : " whole", described);
+            }
+        }
+
         bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last)
         {
             const Id previous = g_current;
@@ -243,11 +263,15 @@ namespace wxl::runtime::owners
             if (returned) return true;
 
             if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
-            if (g_putBack) g_putBack(place);
             char described[256];
             Describe(fault, described, sizeof described);
             char reason[320];
             std::snprintf(reason, sizeof reason, "%s in %s", described, what ? what : "a call");
+            if (g_putBack)
+            {
+                WLOG_ERROR("extensions: '%s' faulted: %s", Name(owner), reason);
+                PutBack(place, Name(owner));
+            }
             Disable(owner, reason);
             return false;
         }

@@ -601,7 +601,7 @@ namespace
         api->Return(call, &v, 1);
     }
     // ---- a fault in a kept function: each extension has one, which the fault disables -----------------------------
-    WXL_KeptFunction g_faulting[5] = {};
+    WXL_KeptFunction g_faulting[10] = {};
     /// Q<N>_Keep(function), Q<N>_Own(), Q<N>_Plain(): kept and called as that extension.
     template <int N>
     void AddFaulting()
@@ -2057,6 +2057,45 @@ int main(int argc, char** argv)
             CHECK(g_thresholds == "runs;stopped;stopped;stopped;runs;" && taintOf({ "Out1" }) == "AddonA" && taintOf({ "Out2" }) == "AddonA" &&
                   taintOf({ "Out3" }) == "clean" && taintOf({ "After" }) == "Other" && !owners::Running(q[3]) && !owners::Running(q[4]));
             CHECK(owners::Running(g_owner) && owners::Current() == owners::kCore && gs::ArgCount(g_state) == 0 && Frames() == outside);
+
+            // With a local an addon wrote, that a function which lives on shares: it is copied out of the frame that is gone, and
+            // whoever called is still who it was, the client's own code or another addon's. The value is the addon's as before.
+            owners::Id r[5];
+            for (int i = 0; i < 5; ++i) r[i] = owners::Add(("sharing" + std::to_string(i)).c_str());
+            owners::Run(r[0], "start", [] { AddFaulting<5>(); });
+            owners::Run(r[1], "start", [] { AddFaulting<6>(); });
+            owners::Run(r[2], "start", [] { AddFaulting<7>(); });
+            owners::Run(r[3], "start", [] { AddFaulting<8>(); });
+            owners::Run(r[4], "start", [] { AddFaulting<9>(); });
+            Run("function Shares() local held = FromA Shared = function() return held end L_Crash() end");
+            for (int i = 5; i < 10; ++i) CHECK(Run("Q" + std::to_string(i) + "_Keep(Shares)").empty());
+            int next = 5;
+            for (const char* caller : { static_cast<const char*>(nullptr), "Other" })
+            {
+                const taint::State in = as(caller);
+                taint::Set(in);
+                CHECK(fault(r[next - 5], api->FunctionCallOwn, g_faulting[next]) && Same(taint::Now(), in) && Frames() == outside);
+                taint::Set(kClean);
+                CHECK(Run("return Shared()") == "a" && g_left.tainted && std::string(g_left.tainted) == "AddonA");
+                ++next;
+                CHECK(Run("pcall(Q" + std::to_string(next) + "_Own) After = 'x'", caller).empty() && left(caller) &&
+                      taintOf({ "After" }) == (caller ? caller : "clean") && !owners::Running(r[next - 5]));
+                ++next;
+            }
+            // The list of the shared variables damaged by whoever faulted: the rest is put back all the same, and the extension
+            // is disabled as any other.
+            static uint32_t shared = 0;
+            CHECK(wxl::script::AddFunction("L_Damage", +[](void* state) -> int {
+                uint32_t& list = *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(state) + 0x68);
+                shared         = std::exchange(list, 0x10u);
+                return Crash(state);
+            }));
+            Run("function Shares() L_Damage() end Q9_Keep(Shares)");
+            taint::Set(around);
+            CHECK(fault(r[4], api->FunctionCallOwn, g_faulting[9]) && !owners::Running(r[4]) && Same(taint::Now(), around) && Threshold() != 0xFFFFFFFD);
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(g_state) + 0x68) = shared;
+            CHECK(Frames() == outside);
+            taint::Set(kClean);
         }
         Run("X_Hear(F)");
     }
