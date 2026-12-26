@@ -14,6 +14,11 @@
 // host only passes the arguments, pushed inside that protected call. A value that can be called is kept as a function
 // is, an argument is compared with the value kept, and the arguments of a call are passed on, all by the client.
 //
+// A kept function called as the client's own (FunctionCallOwn) is that same call inside AsOwn: no taint is in place, so one
+// kept without runs clean and its arguments are clean; the client still gives one kept with a taint its own, and lets a
+// taint rise for what the function reads. AsOwn puts back what it found when the call has returned, and the call raises
+// nothing. It keeps the collector stopped.
+//
 // An object is the client's too: it makes the userdata, checks a method's argument 1 by type, and says the end of each
 // object, from a collection or while the old script state closes. The host notes that number and nothing else there;
 // the extensions hear it from the frame. The objects are not ended at an interface load: the client has said every
@@ -140,6 +145,24 @@ namespace
         const Passing passing{ push, user };
         return lua::CallKept(kept, &Pass, const_cast<Passing*>(&passing));
     }
+    struct OwnCall
+    {
+        uint64_t kept;
+        int (*push)(void*, void*);
+        void* user;
+        int   returned;
+    };
+    int CallKeptOwn(uint64_t kept, int (*push)(void*, void*), void* user)
+    {
+        OwnCall call{ kept, push, user, 0 };
+        lua::AsOwn(
+            [](void* context) {
+                auto* const c = static_cast<OwnCall*>(context);
+                c->returned   = CallKept(c->kept, c->push, c->user);
+            },
+            &call);
+        return call.returned;
+    }
     int Forward(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
     {
         const Passing passing{ push, user };
@@ -166,7 +189,7 @@ namespace
         &widgets::Parent, &widgets::Shown,  &widgets::Visible, &widgets::Rect,     &widgets::Scale,   &widgets::Alpha,
         &CallKept,        &lua::Drop,       &TakesTables,     &TypeAdd,          &objects::Create, &objects::FromScript,
         &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release, &lua::IsKept,     &Forward,
-        &Room,            &Global,
+        &Room,            &Global,          &CallKeptOwn,
     };
 }
 

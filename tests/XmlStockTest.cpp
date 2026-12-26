@@ -1096,20 +1096,6 @@ int main(int argc, char** argv)
     });
     Prepare();
 
-    // ---- a node: the client's own read of an attribute and the core's walk agree ---------------------------------
-    {
-        Node* node = El("Frame", { { "name", "A" }, { "Mixin", "M" }, { "hidden", "true" } }, { El("Layers"), El("Frames") });
-        const WXL_XmlApi* api = xml::Api();
-        const auto        raw = reinterpret_cast<WXL_XmlNode>(node);
-        const char *      name = nullptr, *value = nullptr;
-        CHECK(std::string(Said(node, "mixin")) == "M" && !Said(node, "absent"));
-        CHECK(std::string(api->NodeAttribute(raw, "MIXIN")) == "M" && std::string(api->NodeName(raw)) == "Frame");
-        CHECK(api->NodeAttributeAt(raw, 1, &name, &value) && std::string(name) == "Mixin" && std::string(value) == "M");
-        CHECK(api->NodeAttributeAt(raw, 2, &name, &value) && !api->NodeAttributeAt(raw, 3, &name, &value) && !name);
-        CHECK(std::string(api->NodeName(api->NodeNext(api->NodeFirstChild(raw)))) == "Frames" &&
-              api->NodeParent(api->NodeFirstChild(raw)) == raw && !api->NodeText(raw));
-    }
-
     Node* const texture = El("Texture");
     Node* const plain   = El("Frame", { { "inherits", "CostTemplate" } },
                              { El("Layers", {}, { El("Layer", {}, { El("Texture"), El("Texture"), El("Texture") }) }) });
@@ -1123,6 +1109,32 @@ int main(int argc, char** argv)
     owners::Run(owner, "start", [] { DeclareWords(); });
     const uint32_t declared = xml::Words();
     CHECK(declared == 17 && !xml::Idle());
+
+    // ---- a node: the client's own read of an attribute and the core's walk agree, and no node is read after its call --
+    {
+        static int walked = 0;
+        owners::Run(owner, "start", [] {
+            CHECK(g_xml.Attribute("Frame", "walked", [](XmlCall& call, std::string_view) {
+                const WXL_XmlApi* api = xml::Api();
+                const auto        raw = call.Level().Raw();
+                Node* const       node = reinterpret_cast<Node*>(const_cast<WXL_XmlNodeData*>(raw));
+                const char *      name = nullptr, *value = nullptr;
+                CHECK(std::string(Said(node, "mixin")) == "M" && !Said(node, "absent"));
+                CHECK(std::string(api->NodeAttribute(raw, "MIXIN")) == "M" && std::string(api->NodeName(raw)) == "Frame");
+                CHECK(api->NodeAttributeAt(raw, 1, &name, &value) && std::string(name) == "Mixin" && std::string(value) == "M");
+                CHECK(api->NodeAttributeAt(raw, 2, &name, &value) && !api->NodeAttributeAt(raw, 3, &name, &value) && !name);
+                CHECK(std::string(api->NodeName(api->NodeNext(api->NodeFirstChild(raw)))) == "Frames" &&
+                      api->NodeParent(api->NodeFirstChild(raw)) == raw && !api->NodeText(raw));
+                CHECK(!api->NodeSetName(raw, "X") && !api->NodeAdd(raw, nullptr, "X") && !api->NodeRemove(api->NodeFirstChild(raw)));
+                ++walked;
+            }).HasValue());
+        });
+        Node* const node = El("Frame", { { "walked", "A" }, { "Mixin", "M" }, { "hidden", "true" } }, { El("Layers"), El("Frames") });
+        Create(node);
+        const WXL_XmlApi* api = xml::Api();
+        CHECK(walked == 1 && !api->NodeName(reinterpret_cast<WXL_XmlNode>(node)) && !api->NodeFirstChild(reinterpret_cast<WXL_XmlNode>(node)));
+        g_order.clear();
+    }
 
     // ---- the cost with words that no node says, then with words on every object ------------------------------------
     const double unsaid = Cost(plain);

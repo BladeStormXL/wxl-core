@@ -108,6 +108,11 @@ namespace wxl::runtime::script
         /// value has is told to the code that runs, as when a script reads it: what the call's script does next is an
         /// addon's when the value is. Valid until anything else is asked of the script state.
         const char* (*Global)(void* state, const char* name, size_t nameSize, size_t* size);
+
+        /// CallKept with the security in place set aside: a function kept without one runs as the client's own, as do the
+        /// values `push` pushes, one kept with a security runs with that. What was in place is put back when the function
+        /// returned or raised. No collection step is due meanwhile. Null member for a client that cannot.
+        int (*CallKeptOwn)(uint64_t kept, int (*push)(void* state, void* user), void* user);
     };
 
     /// Names the host, null for none: the service then answers nothing. Registers what a disabled extension gives

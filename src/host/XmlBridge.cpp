@@ -15,6 +15,9 @@
 // clean, they run with the taint in place and never lower it. Their answer comes back in a table made for the call, and
 // the word's code reads it there: what an addon's value told the step, it tells the word.
 //
+// The files. The client tells each interface file once parsed and each script file once read, as its own code, and is given
+// a function for either only while an extension hears it. The function of each extension runs in a protected call of its own.
+//
 // Errors. Each thing a word does runs in a protected call of its own (Do), so no script error crosses a frame of the
 // registry or of an extension. What runs inside holds no object with a destructor. The collector is stopped while the
 // client calls us: no finalizer of an addon runs in a word, unless a script the word calls asks for a collection.
@@ -25,10 +28,13 @@
 #include "host/ClientTables.hpp"
 #include "host/XmlSteps.hpp"
 #include "runtime/extensions/Services.hpp"
+#include "runtime/xml/Files.hpp"
 #include "runtime/xml/Names.hpp"
 #include "runtime/xml/Xml.hpp"
 
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace
 {
@@ -423,11 +429,83 @@ namespace
         files::SetDone(words ? &OnDone : nullptr);
     }
 
+    // ---- the files -------------------------------------------------------------------------------------------------
+
+    void OnParsed(const char* file, ext_xml_node* root) { xml::files::Parsed(file, root); }
+
+    int OnSource(const char* file, const char* text, size_t size, const char** other, size_t* otherSize)
+    {
+        // The client copies it once this has returned, and before it tells another file.
+        static std::string given;
+        std::string        told;
+        if (!xml::files::Read(file, text, static_cast<uint32_t>(size), &told)) return 0;
+        given.swap(told);
+        *other     = given.c_str();
+        *otherSize = given.size();
+        return 1;
+    }
+
+    bool ListenFiles(bool heard)
+    {
+        files::SetParsed(heard ? &OnParsed : nullptr);
+        return true;
+    }
+    bool ListenSources(bool heard)
+    {
+        files::SetSource(heard ? &OnSource : nullptr);
+        return true;
+    }
+
+    struct Shielded
+    {
+        void (*fn)(void*);
+        void* context;
+    };
+    int AsideBody(void*, void* user)
+    {
+        const auto* const work = static_cast<const Shielded*>(user);
+        work->fn(work->context);
+        return 0;
+    }
+    /// The client called us as its own code, the collector stopped: what is left is to hold a script error.
+    bool Aside(void (*fn)(void*), void* context, char* error, size_t size)
+    {
+        void* const state = lua::State();
+        if (!state)
+        {
+            fn(context);
+            return true;
+        }
+        Shielded     work{ fn, context };
+        const int top     = lua::Top(state);
+        const int results = lua::Protect(state, 0, &AsideBody, &work);
+        if (lua::State() != state) return true;
+        if (results < 0)
+        {
+            const char* const message = lua::Type(state, -1) == kString ? lua::ToLString(state, -1, nullptr) : nullptr;
+            std::snprintf(error, size, "%s", message ? message : "?");
+        }
+        lua::SetTop(state, top);
+        return results >= 0;
+    }
+
+    ext_xml_node* Mine(void* node) { return static_cast<ext_xml_node*>(node); }
+
+    int   NodeSetName(void* node, const char* name) { return files::SetName(Mine(node), name); }
+    int   NodeSetText(void* node, const char* text) { return files::SetText(Mine(node), text); }
+    int   NodeSetAttribute(void* node, const char* name, const char* value) { return files::SetAttribute(Mine(node), name, value); }
+    void* NodeAdd(void* parent, void* before, const char* name) { return files::Add(Mine(parent), Mine(before), name); }
+    void* NodeCopy(void* node, void* parent, void* before) { return files::Copy(Mine(node), Mine(parent), Mine(before)); }
+    int   NodeMove(void* node, void* parent, void* before) { return files::Move(Mine(node), Mine(parent), Mine(before)); }
+    int   NodeRemove(void* node) { return files::Remove(Mine(node)); }
+
     const xml::Host g_host = {
         &NodeName,    &NodeText,       &NodeAttribute,       &NodeAttributeAt, &NodeParent, &NodeFirstChild, &NodeNext,
         &xml::names::TypeIs, &ObjectIs, &xml::names::ClientReads, &WidgetOf,   &WidgetAlive, &LevelTaint,    &Run,
         &Secure,      &SetField,       &Mixin,               &Append,          &FieldWidget, &CallMethod,    nullptr,
         nullptr,      &ClassOf,        &TemplateLoad,        &Listen,          true,
+        &ListenFiles, &ListenSources,  &Aside,               &NodeSetName,     &NodeSetText, &NodeSetAttribute, &NodeAdd,
+        &NodeCopy,    &NodeMove,       &NodeRemove,          nullptr,
     };
 
     bool g_published = false;
@@ -456,6 +534,8 @@ namespace wxl::host
         if (!g_published) return;
         g_published = false;
         Listen(false);
+        ListenFiles(false);
+        ListenSources(false);
         xml::Bind(nullptr);
     }
 }

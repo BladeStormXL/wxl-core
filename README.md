@@ -27,8 +27,8 @@ settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test`
 extensions load at the same stages and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
 `OnWorldLeave`, through `wxl.ecs` a table each of the client's world of entities, and through `wxl.storage` redirects
 and providers of the files the client opens, without transforms, through `wxl.progress` the progress window of
-the client, through `wxl.xml` the words of the interface files, when the client tells each level it loads, and through
-`wxl.character-look` the retail choices of the characters when the client draws them. The hooks, the patches and
+the client, through `wxl.xml` the words of the interface files, when the client tells each level it loads, and the files
+themselves before they are loaded, when it tells each one it reads, and through `wxl.character-look` the retail choices of the characters when the client draws them. The hooks, the patches and
 everything under `src/client` stay the 32-bit client's.
 
 Documentation: wxl_docs/core

@@ -161,6 +161,10 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-test-worded
             SOURCES extensions/host/Worded.cpp
             OUTPUT_DIRECTORY "${client_built}/wxl-test-worded")
+        # The files of wxl.xml: an extension over the C table, told by the test what to do.
+        wxl_add_extension(wxl-test-filed
+            SOURCES extensions/host/Filed.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-filed")
         # wxl.progress: an extension over the C table.
         wxl_add_extension(wxl-test-windowed
             SOURCES extensions/host/Windowed.cpp
@@ -174,7 +178,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
-                         wxl-storage wxl-test-worded wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
+                         wxl-storage wxl-test-worded wxl-test-filed wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
                          wxl-test-looked wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
@@ -182,7 +186,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
                      entities-client-fault refused missing older settings storage storage-end storage-older
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
-                     progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-short
+                     progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
                      xml-moments given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
@@ -388,6 +392,7 @@ wxl_add_stock_test(xml-stock
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Script.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/LuaValues.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/script/Interface.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/xml/Files.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/xml/Names.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/xml/Xml.cpp"
             "${PROJECT_SOURCE_DIR}/src/runtime/Owners.cpp"

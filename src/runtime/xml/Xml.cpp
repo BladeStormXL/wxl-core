@@ -5,6 +5,7 @@
 #include "common/Log.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
+#include "runtime/xml/Files.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -365,11 +366,13 @@ namespace wxl::runtime::xml
         /// Inside the host's Run: the function, as its extension's code under the owners' guard.
         void Enter(void* context)
         {
-            auto* call  = static_cast<Call*>(context);
-            call->outer = g_running;
-            g_running   = call;
+            auto*             call = static_cast<Call*>(context);
+            const files::Told told = files::Enter({});
+            call->outer            = g_running;
+            g_running              = call;
             if (!owners::Call(call->word->owner, call->word->name.c_str(), &Invoke, call)) call->answer = WXL_XML_HANDLED;
             g_running = call->outer;
+            files::Enter(told);
         }
 
         /// Runs a word once; what it answered.
@@ -601,21 +604,29 @@ namespace wxl::runtime::xml
 
         void* Raw(WXL_XmlNode node) { return const_cast<void*>(static_cast<const void*>(node)); }
 
+        /// Whether the element is one the call that runs may read: in a word any it was led to, in a function of OnFile
+        /// those of its file, outside every call none.
+        bool Readable(WXL_XmlNode node)
+        {
+            if (!node || !Serving()) return false;
+            return files::Telling() ? files::CanRead(Raw(node)) : g_running != nullptr;
+        }
+
         const char* __cdecl ApiNodeName(WXL_XmlNode node)
         {
-            if (!Serving() || !node) return nullptr;
+            if (!Readable(node)) return nullptr;
             const Copy* const copy = Copied(node);
             return copy ? copy->name.c_str() : g_host->NodeName(Raw(node));
         }
         const char* __cdecl ApiNodeText(WXL_XmlNode node)
         {
-            if (!Serving() || !node) return nullptr;
+            if (!Readable(node)) return nullptr;
             if (const Copy* const copy = Copied(node)) return copy->text.empty() ? nullptr : copy->text.c_str();
             return g_host->NodeText(Raw(node));
         }
         const char* __cdecl ApiNodeAttribute(WXL_XmlNode node, const char* name)
         {
-            if (!Serving() || !node || !name) return nullptr;
+            if (!name || !Readable(node)) return nullptr;
             const Copy* const copy = Copied(node);
             if (!copy) return g_host->NodeAttribute(Raw(node), name);
             for (const auto& [key, value] : copy->attributes)
@@ -627,7 +638,7 @@ namespace wxl::runtime::xml
             const char *      n = nullptr, *v = nullptr;
             int               has  = 0;
             const Copy* const copy = Copied(node);
-            if (!Serving() || !node) has = 0;
+            if (!Readable(node)) has = 0;
             else if (!copy) has = g_host->NodeAttributeAt(Raw(node), index, &n, &v);
             else if (index < copy->attributes.size())
             {
@@ -641,19 +652,19 @@ namespace wxl::runtime::xml
         }
         WXL_XmlNode __cdecl ApiNodeParent(WXL_XmlNode node)
         {
-            if (!Serving() || !node) return nullptr;
+            if (!Readable(node) || files::TakenOut(Raw(node))) return nullptr;
             const Copy* const copy = Copied(node);
             return static_cast<WXL_XmlNode>(copy ? Name(copy->parent) : g_host->NodeParent(Raw(node)));
         }
         WXL_XmlNode __cdecl ApiNodeFirstChild(WXL_XmlNode node)
         {
-            if (!Serving() || !node) return nullptr;
+            if (!Readable(node)) return nullptr;
             const Copy* const copy = Copied(node);
             return static_cast<WXL_XmlNode>(copy ? Name(copy->first) : g_host->NodeFirstChild(Raw(node)));
         }
         WXL_XmlNode __cdecl ApiNodeNext(WXL_XmlNode node)
         {
-            if (!Serving() || !node) return nullptr;
+            if (!Readable(node) || files::TakenOut(Raw(node))) return nullptr;
             const Copy* const copy = Copied(node);
             return static_cast<WXL_XmlNode>(copy ? Name(copy->next) : g_host->NodeNext(Raw(node)));
         }
@@ -661,7 +672,7 @@ namespace wxl::runtime::xml
         /// The call whose function runs now, innermost: the only one a word may act through.
         bool Running(WXL_XmlCall* call)
         {
-            return call && g_running && &g_running->head == call && Serving();
+            return call && g_running && &g_running->head == call && !files::Telling() && Serving();
         }
 
         /// A key or a value a word may give: not a table, not an object.
@@ -752,7 +763,9 @@ namespace wxl::runtime::xml
             sizeof(WXL_XmlApi), WXL_XML_API_VERSION, &ApiDeclare,        &ApiNodeName,   &ApiNodeText,
             &ApiNodeAttribute,  &ApiNodeAttributeAt, &ApiNodeParent,     &ApiNodeFirstChild, &ApiNodeNext,
             &ApiSecure,         &ApiSetField,        &ApiMixin,          &ApiAppend,     &ApiFieldWidget,
-            &ApiCallMethod,     &ApiTemplate,
+            &ApiCallMethod,     &ApiTemplate,        &files::OnFile,     &files::NodeSetName, &files::NodeSetText,
+            &files::NodeSetAttribute, &files::NodeAdd, &files::NodeCopy, &files::NodeMove, &files::NodeRemove,
+            &files::OnSource,   &files::SourceSetText,
         };
 
         /// A disabled extension's words are gone: they run no more, and their names are free again.
@@ -789,6 +802,7 @@ namespace wxl::runtime::xml
             g_registered = true;
             owners::OnDisable("words of the interface files", &TakeBack);
         }
+        files::Bind(host);
     }
 
     const WXL_XmlApi* Api() { return &g_api; }
@@ -984,5 +998,6 @@ namespace wxl::runtime::xml
         g_running = nullptr;
         g_extra   = nullptr;
         g_told.clear();
+        files::Forget();
     }
 }

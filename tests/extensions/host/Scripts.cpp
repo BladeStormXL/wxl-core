@@ -234,6 +234,11 @@ class Scripts : public Extension
             const Counted counted;
             return call.Return(kept.Call(1, "two", widget), kept.Alive());
         });
+        add("TS_Own", [](ScriptCall& call) {
+            const Counted counted;
+            return call.Return(kept.CallOwn(call.Text(1), 5, widget, Nested()));
+        });
+        add("TS_CanOwn", [](ScriptCall& call) { return call.Return(ScriptFunction::CanCallOwn()); });
         add("TS_Hear", [](ScriptCall& call) {
             heard = call.Function(1);
             return call.Return(heard.Alive(), heard.Is(call, 1), ScriptFunction::CanForward());

@@ -45,11 +45,14 @@
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
 //   xml      wxl.xml: the words of extensions through a loader in the order of the client: security, moments, templates,
 //            the end of a load, faults, a reload, the cost with and without words
+//   xml-files  the files of wxl.xml: the rules of XmlFileRules.hpp through three extensions; the client is given a function while
+//            one hears, and none before the first and after the last
 //   xml-short, xml-moments  a client whose "xml" table ends before `moments`, one that tells no Base: no service
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
 #include "tests/FakeLua.hpp"
+#include "tests/XmlFileRules.hpp"
 #include "wxl/abi/CharacterLook.h"
 #include "wxl/abi/Ecs.h"
 #include "wxl/abi/Plugin.h"
@@ -410,7 +413,11 @@ namespace
             }
         }
         if (found->second.taint) g_taint = found->second.taint;
+        // What the function reads can tell its taint, inside as_own too.
+        const int untold = g_untold;
+        g_untold         = 0;
         const int answer = Protect(&g_state, 0, &KeptBody, &call);
+        g_untold         = untold;
         if (answer < 0) g_handled.push_back(g.stack.back().type == 4 ? *g.stack.back().text : "?");
         g.stack.resize(size);
         g_taint = before;
@@ -842,8 +849,107 @@ namespace
         return loaded;
     }
 
-    ext_xml_api g_xmlApi = { sizeof(ext_xml_api), 1, nullptr, &XmlSetElement, nullptr, &XmlName, &XmlText, &XmlAttribute,
-                             &XmlAttributeAt, &XmlParent, &XmlFirst, &XmlNext, {}, &XmlLoadTemplate, &XmlLevelTaint, &XmlRunWith,
+    // ---- the files: a tree is changed in the innermost call of set_parsed that runs, and the core asks nothing wrong ----
+
+    void (*g_onParsed)(const char*, ext_xml_node*)                                    = nullptr;
+    int (*g_onSource)(const char*, const char*, size_t, const char**, size_t*)        = nullptr;
+    struct XmlParsing
+    {
+        ext_xml_node*              root;
+        std::vector<ext_xml_node*> removed;
+    };
+    std::vector<XmlParsing*> g_xmlParsing; ///< null for a script file
+
+    bool XmlUnder(const ext_xml_node* node, const ext_xml_node* top)
+    {
+        while (node && node != top) node = node->parent;
+        return node != nullptr;
+    }
+    /// The element is in the tree being told. Anything else is for the core to refuse before it asks.
+    bool XmlMine(const ext_xml_node* node)
+    {
+        const bool mine = !g_xmlParsing.empty() && g_xmlParsing.back() && node && XmlUnder(node, g_xmlParsing.back()->root);
+        CHECK(mine);
+        return mine;
+    }
+    void XmlDetach(ext_xml_node* node)
+    {
+        ext_xml_node** slot = &node->parent->first;
+        while (*slot != node) slot = &(*slot)->next;
+        *slot        = node->next;
+        node->next   = nullptr;
+        node->parent = nullptr;
+    }
+    void XmlInsert(ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before)
+    {
+        ext_xml_node** slot = &parent->first;
+        while (*slot && *slot != before) slot = &(*slot)->next;
+        CHECK(*slot == before);
+        node->parent = parent;
+        node->next   = before;
+        *slot        = node;
+    }
+    ext_xml_node* XmlClone(const ext_xml_node* node)
+    {
+        ext_xml_node* const made = El(node->name.c_str(), node->attributes, {}, node->text.c_str());
+        for (const ext_xml_node* child = node->first; child; child = child->next) XmlInsert(XmlClone(child), made, nullptr);
+        return made;
+    }
+    int XmlSetName(ext_xml_node* node, const char* name) { return XmlMine(node) && name && *name ? (node->name = name, 1) : 0; }
+    int XmlSetText(ext_xml_node* node, const char* text)
+    {
+        if (!XmlMine(node)) return 0;
+        node->text = std::string(text ? text : "");
+        return 1;
+    }
+    int XmlSetAttribute(ext_xml_node* node, const char* key, const char* value)
+    {
+        if (!XmlMine(node) || !key || !*key) return 0;
+        if (!value) std::erase_if(node->attributes, [&](const auto& one) { return !_stricmp(one.first.c_str(), key); });
+        else
+        {
+            for (auto& [name, held] : node->attributes)
+                if (!_stricmp(name.c_str(), key)) return held = value, 1;
+            node->attributes.emplace_back(key, value);
+        }
+        return 1;
+    }
+    ext_xml_node* XmlAdd(ext_xml_node* parent, ext_xml_node* before, const char* name)
+    {
+        if (!XmlMine(parent) || !name || !*name) return nullptr;
+        ext_xml_node* const made = El(name);
+        XmlInsert(made, parent, before);
+        return made;
+    }
+    ext_xml_node* XmlCopy(const ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before)
+    {
+        if (!XmlMine(node) || !XmlMine(parent)) return nullptr;
+        ext_xml_node* const made = XmlClone(node);
+        XmlInsert(made, parent, before);
+        return made;
+    }
+    int XmlMove(ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before)
+    {
+        if (!XmlMine(node) || !XmlMine(parent)) return 0;
+        CHECK(!XmlUnder(parent, node) && node != before);
+        XmlDetach(node);
+        XmlInsert(node, parent, before);
+        return 1;
+    }
+    int XmlRemove(ext_xml_node* node)
+    {
+        if (!XmlMine(node)) return 0;
+        CHECK(node != g_xmlParsing.back()->root);
+        XmlDetach(node);
+        g_xmlParsing.back()->removed.push_back(node);
+        return 1;
+    }
+    void XmlSetParsed(void (*fn)(const char*, ext_xml_node*)) { g_onParsed = fn; }
+    void XmlSetSource(int (*fn)(const char*, const char*, size_t, const char**, size_t*)) { g_onSource = fn; }
+
+    ext_xml_api g_xmlApi = { sizeof(ext_xml_api), 1, &XmlSetParsed, &XmlSetElement, &XmlSetSource, &XmlName, &XmlText, &XmlAttribute,
+                             &XmlAttributeAt, &XmlParent, &XmlFirst, &XmlNext, &XmlSetName, &XmlSetText, &XmlSetAttribute, &XmlAdd,
+                             &XmlCopy, &XmlMove, &XmlRemove, &XmlLoadTemplate, &XmlLevelTaint, &XmlRunWith,
                              &XmlSetDone, 0x1E };
 
     // ---- the script functions the core makes for the words: what the text it runs says, done here ----
@@ -3049,7 +3155,7 @@ namespace
         g_stage(2);
         // A client without "objects" takes no function in a table: the four of TS are refused by the core, with one line.
         CHECK(!Logged("host: wxl.script is not published") &&
-              Logged(older ? "wxl-test-scripts: loaded: 630 functions added" : "wxl-test-scripts: loaded: 634 functions added"));
+              Logged(older ? "wxl-test-scripts: loaded: 632 functions added" : "wxl-test-scripts: loaded: 636 functions added"));
         CHECK(Count("script: this client takes no function in a table") == (older ? 1u : 0u) &&
               Count("script: this client has no script objects") == (older ? 1u : 0u));
         CHECK(Logged("wxl-script: #1 start: five functions and one type added"));
@@ -3148,6 +3254,68 @@ namespace
             CHECK(g_taint && std::string(g_taint) == "Other" && g_ranAs && std::string(g_ranAs) == "Addon");
             g_taint = nullptr;
             CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+            // The caller's security set aside: a function kept clean runs clean from an addon's code, and what the addon
+            // gave the extension reaches it as the client's own. The addon's taint is there again after it.
+            {
+                const std::string values = "'mine',5.0,nil,{'name'='" + std::string("a\0b", 3) + "','in'={1.0=4.0,2.0=8.0,'deep'={'x'=true,},},}";
+                const auto        own = [&](const char* as) {
+                    const char* const before = g_taint;
+                    const int         ran    = g_ranFns;
+                    const Outcome     called = Call("TS_Own", { WrittenBy(g_taint, S("mine")) });
+                    return called.results.size() == 1 && called.results[0].boolean && g_ranFns == ran + 1 && g_ranWith == values &&
+                           std::string(g_ranAs ? g_ranAs : "clean") == as && g_taint == before;
+                };
+                CHECK(Call("TS_Keep", { Noting() }).Printed() == "true");
+                CHECK(own("clean"));
+                g_taint = "Other";
+                CHECK(own("clean") && own("clean"));
+                g_taint = nullptr;
+                // One the addon wrote, one it handed over, and one that raises.
+                CHECK(Call("TS_Keep", { Noting("Addon") }).Printed() == "true");
+                g_taint = "Other";
+                CHECK(Call("TS_Own", { S("mine") }).results[0].boolean && std::string(g_ranAs) == "Addon" && std::string(g_taint) == "Other");
+                CHECK(Call("TS_Keep", { Noting() }).results.size() == 1 && Call("TS_Own", { S("mine") }).results[0].boolean &&
+                      std::string(g_ranAs) == "Other" && std::string(g_taint) == "Other");
+                g_taint = nullptr;
+                CHECK(Call("TS_Keep", { Noting(nullptr, true) }).Printed() == "true");
+                g_taint             = "Other";
+                const size_t handled = g_handled.size();
+                CHECK(!Call("TS_Own", { S("mine") }).results[0].boolean && !g_ranAs && std::string(g_taint) == "Other" &&
+                      g_handled.size() == handled + 1);
+                g_taint = nullptr;
+                // Inside one another: a plain call has the taint in place, one inside it has none, and each puts back its own.
+                static std::string order;
+                order.clear();
+                CHECK(Call("TS_Keep", { FunctionValue([](const std::vector<Value>&) {
+                                           static int depth = 0;
+                                           const auto here  = [] { return std::string(g_taint ? g_taint : "clean"); };
+                                           order += here() + ">";
+                                           if (++depth < 4)
+                                           {
+                                               const char* const before = g_taint;
+                                               g_taint = depth == 1 ? "Second" : before;
+                                               Call(depth == 2 ? "TS_Call" : "TS_Own", { S("mine") });
+                                               CHECK(g_taint == (depth == 1 ? "Second" : before) || depth != 1);
+                                               g_taint = before;
+                                           }
+                                           order += here() + ";";
+                                           return true;
+                                       }) }).Printed() == "true");
+                g_taint = "Other";
+                CHECK(Call("TS_Own", { S("mine") }).results.size() == 1 && order == "clean>clean>clean>clean>clean;clean;clean;clean;" &&
+                      std::string(g_taint) == "Other");
+                // What the function reads of an addon makes it that addon's from there, and only it.
+                CHECK((g_taint = nullptr, Call("TS_Keep", { FunctionValue([](const std::vector<Value>&) {
+                                                  CHECK(!g_taint);
+                                                  Tell(WrittenBy("Writer", N(1)));
+                                                  g_ranAs = g_taint;
+                                                  return true;
+                                              }) }).Printed() == "true"));
+                g_taint = "Other";
+                CHECK(Call("TS_Own", { S("mine") }).results[0].boolean && std::string(g_ranAs) == "Writer" && std::string(g_taint) == "Other");
+                g_taint = nullptr;
+                CHECK(Call("TS_Alive").Printed() == "0.0" && g.stack.empty() && g.base == 0 && !g_jump);
+            }
             // Called from outside any call of the core (a window procedure, a hook of the extension's own): the core
             // is the current owner there, and the function is called all the same.
             {
@@ -3518,10 +3686,11 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 634 functions added"));
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 636 functions added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         g_ranFns = 0;
-        CHECK(Call("TS_Hear", { Noting() }).Printed() == "false,false,false" && Call("TS_Keep", { Noting() }).Printed() == "false");
+        CHECK(Call("TS_Hear", { Noting() }).Printed() == "false,false,false" && Call("TS_Keep", { Noting() }).Printed() == "false" &&
+              Call("TS_Own", { S("mine") }).Printed() == "false" && Call("TS_CanOwn").Printed() == "false");
         CHECK(Call("TS_Tell", { S("word"), N(1) }).Printed() == "false,false,2.0" && Call("TS_Call").Printed() == "false,false");
         CHECK(Kept() == 0 && g_ranFns == 0 && Count("script: this client keeps no script function") == 1);
         CHECK(Call("TS_Many0", { N(4) }).Printed() == "8.0");
@@ -3535,7 +3704,7 @@ namespace
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
-        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 634 functions added"));
+        CHECK(!Logged("host: wxl.script is not published") && Logged("wxl-test-scripts: loaded: 636 functions added"));
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         Tables();
         TablesTo();
@@ -5578,6 +5747,120 @@ namespace
         CHECK(g_trapped == 0);
     }
 
+    // ---- the files of wxl.xml ----
+
+    ext_xml_node* TreeOf(const xmlrules::Element& one)
+    {
+        std::vector<ext_xml_node*> children;
+        for (const xmlrules::Element& child : one.children) children.push_back(TreeOf(child));
+        return El(one.name.c_str(), one.attributes, children, one.text.c_str());
+    }
+    xmlrules::Element TreeFrom(const ext_xml_node* node)
+    {
+        xmlrules::Element one{ node->name, node->text, node->attributes, {} };
+        for (const ext_xml_node* child = node->first; child; child = child->next)
+        {
+            CHECK(child->parent == node);
+            one.children.push_back(TreeFrom(child));
+        }
+        return one;
+    }
+
+    void Files()
+    {
+        // An addon's code asked for the loads: its taint is in place outside the functions, and still there after each.
+        static const char* const kLoads = "Loads";
+        for (const char* name : { "files-idle", "files-a", "files-b", "files-c" })
+        {
+            std::string manifest = ManifestOf(g_built + "\\wxl-test-filed\\wxl.json");
+            for (size_t at; (at = manifest.find("wxl-test-filed")) != std::string::npos;) manifest.replace(at, 14, name);
+            Stage(name, g_built + "\\wxl-test-filed\\wxl-test-filed.dll", manifest);
+        }
+        CHECK(!g_onParsed && !g_onSource);
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        LoadGame();
+        CHECK(g_onParsed && g_onSource && !g_onElement && !Logged("wrong:"));
+
+        xmlrules::Bench bench;
+        const char* const names[] = { "files-a", "files-b", "files-c" };
+        for (int i = 0; i < 3; ++i)
+        {
+            const HMODULE module = GetModuleHandleA((std::string(names[i]) + ".dll").c_str());
+            CHECK(module != nullptr);
+            bench.onFile[i]   = reinterpret_cast<WXL_XmlFileFn*>(GetProcAddress(module, "Test_File"));
+            bench.onSource[i] = reinterpret_cast<WXL_XmlSourceFn*>(GetProcAddress(module, "Test_Source"));
+            if (!i) bench.xml = reinterpret_cast<const WXL_XmlApi* (*)()>(GetProcAddress(module, "Test_Xml"))();
+        }
+        bench.load = [](const char* file, const std::string& text) {
+            ext_xml_node* const root = TreeOf(xmlrules::Parse(text));
+            XmlParsing          parsing{ root, {} };
+            const char* const   taint = g_taint;
+            if (g_onParsed)
+            {
+                g_xmlParsing.push_back(&parsing);
+                AsClient([&] { g_onParsed(file, root); });
+                g_xmlParsing.pop_back();
+            }
+            CHECK(g_taint == taint && !root->parent && !root->next);
+            // What was taken out goes back to the client: no use of it after this is right.
+            for (ext_xml_node* node : parsing.removed) node->name = "POISON", node->first = nullptr, node->attributes.clear();
+            return xmlrules::Written(TreeFrom(root));
+        };
+        bench.run = [](const char* file, const std::string& text) {
+            // The file's bytes with none after them that may be read.
+            const std::vector<char> bytes(text.begin(), text.end());
+            std::string             compiled = text;
+            const char*             other    = nullptr;
+            size_t                  size     = 0;
+            int                     given    = 0;
+            if (g_onSource)
+            {
+                g_xmlParsing.push_back(nullptr);
+                AsClient([&] {
+                    given = g_onSource(file, bytes.data(), bytes.size(), &other, &size);
+                    if (given && other) compiled.assign(other, size);
+                });
+                g_xmlParsing.pop_back();
+            }
+            return compiled;
+        };
+        bench.raise   = [](const char* text) { Error(&g_state, text); };
+        bench.taint   = [] { return std::string(g_taint ? g_taint : ""); };
+        bench.logged  = [](const std::string& text) { return static_cast<int>(Count(text)); };
+        bench.running = [&](int i) { return !Logged("extensions: '" + std::string(names[i]) + "' is disabled"); };
+        bench.check   = [](bool passed, const char* what) {
+            if (passed) return;
+            ++g_failures;
+            std::printf("FAIL %s\n", what);
+        };
+        g_taint = kLoads;
+        xmlrules::g_bench = &bench;
+        xmlrules::X       = bench.xml;
+        xmlrules::CheckFiles();
+        xmlrules::CheckSources();
+        // A reload keeps what was declared.
+        g_taint = nullptr;
+        LoadGame();
+        g_taint = kLoads;
+        *bench.onFile[0] = [](WXL_XmlFile* file) { xmlrules::X->NodeSetName(xmlrules::First(file->root), "Again"); };
+        CHECK(bench.load("Interface\\Test\\Again.xml", "<Ui><A/></Ui>") == "<Ui><Again/></Ui>");
+        // While no script state is in place too.
+        bench.taint = [] { return std::string(); };
+        xmlrules::CheckFaults();
+        // The last one that hears is gone: the client is given no function any more.
+        CHECK(g_onParsed && g_onSource);
+        *bench.onFile[0] = [](WXL_XmlFile*) { throw 7; };
+        CHECK(bench.load("Interface\\Test\\Again.xml", "<Ui><A/></Ui>") == "<Ui><A/></Ui>" && !g_onParsed && !g_onSource);
+        CHECK(!Logged("extensions: 'files-idle' is disabled"));
+        g_taint = nullptr;
+        g_stage(3);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && g_wrongUses == 0 && g.stack.empty() && !g_jump);
+    }
+
     /// A client whose "xml" table ends before `moments`, or tells no Base: no service, one line, and the rest goes on.
     void WordsOlder(bool shorter)
     {
@@ -5645,7 +5928,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-short|xml-moments|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -5748,6 +6031,7 @@ int main(int argc, char** argv)
     else if (mode == "client-fault-read-child") ClientFaultChild(false);
     else if (mode == "client-fault-push-child") ClientFaultChild(true);
     else if (mode == "xml") Words();
+    else if (mode == "xml-files") Files();
     else if (mode == "xml-short") WordsOlder(true);
     else if (mode == "xml-moments") WordsOlder(false);
     else if (mode == "given") skipped = Given(given);

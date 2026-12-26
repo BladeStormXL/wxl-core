@@ -22,6 +22,7 @@
 #include "runtime/Owners.hpp"
 #include "wxl/abi/Xml.h"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace wxl::runtime::xml
@@ -82,6 +83,24 @@ namespace wxl::runtime::xml
         /// The host says the end of each level (LevelEnded): a level still open when its object is loaded was stopped by a
         /// script error. Else ObjectLoaded ends the levels of the object.
         bool tellsEnds;
+
+        // ---- the files (Files.hpp): what the registry asks was checked by it --------------------------------------
+        /// Told when the first function of OnFile (of OnSource) is given and when the last one is gone. False when the client
+        /// tells no file. Null: the same.
+        bool (*ListenFiles)(bool heard);
+        bool (*ListenSources)(bool heard);
+        /// Runs fn(context) as the client's own code, the security in place set aside and put back, no collection step
+        /// due meanwhile. False when a script error left it, whose text is written into `error`.
+        bool (*Aside)(void (*fn)(void* context), void* context, char* error, size_t size);
+        int (*NodeSetName)(void* node, const char* name);
+        int (*NodeSetText)(void* node, const char* text); ///< "" for none
+        int (*NodeSetAttribute)(void* node, const char* name, const char* value);
+        void* (*NodeAdd)(void* parent, void* before, const char* name);
+        void* (*NodeCopy)(void* node, void* parent, void* before);
+        int (*NodeMove)(void* node, void* parent, void* before);
+        int (*NodeRemove)(void* node);
+        /// Gives back a removed element with all under it; null for a client that does it by itself at the end of the call.
+        void (*NodeFree)(void* node);
     };
 
     /// Names the host, null for none: Declare then answers WXL_E_UNSUPPORTED. Registers what a disabled extension

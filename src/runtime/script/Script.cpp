@@ -365,8 +365,10 @@ namespace wxl::runtime::script
             return static_cast<int>(p->count);
         }
 
-        /// Calls a kept function with `values`, then the arguments of `from` from `first` on when there is a `from`.
-        int CallKept(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count, const Call* from, int first)
+        /// Calls a kept function with `values`, then the arguments of `from` from `first` on when there is a `from`. `own`:
+        /// the security in place is set aside, and there is no `from`.
+        int CallKept(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count, const Call* from, int first,
+                     bool own = false)
         {
             Kept* kept = FindKept(function);
             if (!kept || !kept->host || kept->dropped || !owners::Running(kept->owner)) return 0;
@@ -388,8 +390,9 @@ namespace wxl::runtime::script
             // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
             // table of kept functions is held over it; the records of arguments never move.
             ++g_kept[function].running;
-            const int returned = from ? g_host->Forward(host, &PushArguments, pushing, from->head.state, first)
-                                      : g_host->CallKept(host, &PushArguments, pushing);
+            const int returned = from  ? g_host->Forward(host, &PushArguments, pushing, from->head.state, first)
+                                 : own ? g_host->CallKeptOwn(host, &PushArguments, pushing)
+                                       : g_host->CallKept(host, &PushArguments, pushing);
             pushing->busy      = false;
             const auto found   = g_kept.find(function);
             if (found != g_kept.end() && --found->second.running == 0 && found->second.dropped)
@@ -404,6 +407,13 @@ namespace wxl::runtime::script
         int __cdecl ApiFunctionCall(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count)
         {
             return CallKept(function, values, count, nullptr, 0);
+        }
+
+        int __cdecl ApiFunctionCallOwn(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count)
+        {
+            // FindKept answers for a host only.
+            if (!FindKept(function) || !g_host->CallKeptOwn) return 0;
+            return CallKept(function, values, count, nullptr, 0, true);
         }
 
         int __cdecl ApiFunctionIs(WXL_KeptFunction function, WXL_ScriptCall* call, int index)
@@ -579,7 +589,7 @@ namespace wxl::runtime::script
             &ApiWidgetVisible,     &ApiWidgetRect,         &ApiWidgetScale,   &ApiWidgetAlpha, &ApiFunctionAlive,
             &ApiFunctionCall,      &ApiFunctionDrop,       &ApiObjectType,    &ApiObjectNew,   &ApiObject,
             &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease, &ApiFunctionIs,
-            &ApiFunctionForward,  &ApiGlobalText,
+            &ApiFunctionForward,  &ApiGlobalText,          &ApiFunctionCallOwn,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.

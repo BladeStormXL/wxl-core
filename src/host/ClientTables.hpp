@@ -175,17 +175,19 @@ extern "C"
     struct ext_xml_node;
 
     /// The interface files while the client loads them. The functions given to set_element and set_done run as the
-    /// client's own code, the taint of an addon set aside and the collector stopped, and must return. The changes of
-    /// a file and its scripts (set_parsed, set_source, set_name to remove) are slots here.
+    /// client's own code, the taint of an addon set aside and the collector stopped, and must return. Those given to
+    /// set_parsed and set_source run the same way, and a script error that leaves one is a line in the client's log.
     struct ext_xml_api
     {
         uint32_t struct_size;
         uint32_t version;
-        void*    set_parsed;
+        /* Told of each file once parsed: the only call in which its tree may be changed. */
+        void (*set_parsed)(void (*fn)(const char* file, ext_xml_node* root));
         /* Told of each level loaded into a frame, a region, an animation group or an animation, and once the object is
            whole. A moment that is not known is to be ignored. */
         void (*set_element)(void (*fn)(uint32_t moment, uint64_t widget, const ext_xml_node* node));
-        void*    set_source;
+        /* Told of each script file once read. Nonzero: `other` is the text to run in its place, copied then. */
+        void (*set_source)(int (*fn)(const char* file, const char* text, size_t size, const char** other, size_t* other_size));
         const char* (*name)(const ext_xml_node* node);
         const char* (*text)(const ext_xml_node* node);
         const char* (*attribute)(const ext_xml_node* node, const char* key);
@@ -193,7 +195,14 @@ extern "C"
         ext_xml_node* (*parent)(const ext_xml_node* node);
         ext_xml_node* (*first_child)(const ext_xml_node* node);
         ext_xml_node* (*next)(const ext_xml_node* node);
-        void*    changes[7]; ///< set_name, set_text, set_attribute, add, copy, move, remove
+        /* The changes, in the call of set_parsed that runs: 0 or null for any other element. */
+        int (*set_name)(ext_xml_node* node, const char* name);
+        int (*set_text)(ext_xml_node* node, const char* text);
+        int (*set_attribute)(ext_xml_node* node, const char* key, const char* value);
+        ext_xml_node* (*add)(ext_xml_node* parent, ext_xml_node* before, const char* name);
+        ext_xml_node* (*copy)(const ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before);
+        int (*move)(ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before);
+        int (*remove)(ext_xml_node* node);
         int (*load_template)(uint64_t widget, const char* name);
         /* These three came after the others: a table of 152 bytes ends before them. */
         uint64_t (*level_taint)(uint64_t widget);
@@ -1058,11 +1067,26 @@ namespace wxl::host::client
 
         using Element = void (*)(uint32_t moment, uint64_t widget, const ext_xml_node* node);
         using Done    = void (*)(uint64_t widget, int complete);
+        using Parsed  = void (*)(const char* file, ext_xml_node* root);
+        using Source  = int (*)(const char* file, const char* text, size_t size, const char** other, size_t* otherSize);
 
         namespace detail
         {
             inline Element g_element = nullptr;
             inline Done    g_done    = nullptr;
+            inline Parsed  g_parsed  = nullptr;
+            inline Source  g_source  = nullptr;
+
+            inline void OnParsed(const char* file, ext_xml_node* root)
+            {
+                const Back back;
+                if (g_parsed) g_parsed(file, root);
+            }
+            inline int OnSource(const char* file, const char* text, size_t size, const char** other, size_t* otherSize)
+            {
+                const Back back;
+                return g_source ? g_source(file, text, size, other, otherSize) : 0;
+            }
 
             inline void OnElement(uint32_t moment, uint64_t widget, const ext_xml_node* node)
             {
@@ -1095,6 +1119,66 @@ namespace wxl::host::client
             detail::g_done = fn;
             const Into into;
             g_xml->set_done(fn ? &detail::OnDone : nullptr);
+        }
+        /// `fn` hears each interface file once parsed, and may change its tree. Null: none.
+        inline void SetParsed(Parsed fn)
+        {
+            if (!g_xml) return;
+            detail::g_parsed = fn;
+            const Into into;
+            g_xml->set_parsed(fn ? &detail::OnParsed : nullptr);
+        }
+        /// `fn` hears each script file once read, and may answer nonzero with another text, copied then. Null: none.
+        inline void SetSource(Source fn)
+        {
+            if (!g_xml) return;
+            detail::g_source = fn;
+            const Into into;
+            g_xml->set_source(fn ? &detail::OnSource : nullptr);
+        }
+
+        // The changes, in the function of SetParsed that runs, on the elements of its file; 0 or null for any other.
+        inline int SetName(ext_xml_node* node, const char* name)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->set_name(node, name);
+        }
+        inline int SetText(ext_xml_node* node, const char* text)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->set_text(node, text);
+        }
+        inline int SetAttribute(ext_xml_node* node, const char* key, const char* value)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->set_attribute(node, key, value);
+        }
+        inline ext_xml_node* Add(ext_xml_node* parent, ext_xml_node* before, const char* name)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->add(parent, before, name);
+        }
+        inline ext_xml_node* Copy(const ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before)
+        {
+            if (!g_xml) return nullptr;
+            const Into into;
+            return g_xml->copy(node, parent, before);
+        }
+        inline int Move(ext_xml_node* node, ext_xml_node* parent, ext_xml_node* before)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->move(node, parent, before);
+        }
+        inline int Remove(ext_xml_node* node)
+        {
+            if (!g_xml) return 0;
+            const Into into;
+            return g_xml->remove(node);
         }
 
         // An element, in the call that gave it. None of them touches the script state or the taint.
