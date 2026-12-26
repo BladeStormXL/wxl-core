@@ -49,6 +49,7 @@
 #include "wxl/offsets/free/O.hpp"
 #include "wxl/offsets/free/lua.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -79,13 +80,42 @@ namespace
 #define CHECK(cond) stock::Check((cond), #cond)
 
     // ---- the hooks ------------------------------------------------------------------------------------------------
+    /// One party on a function, and all of them: the lower priority first, the equal ones as they came, the client's own after.
+    struct Party
+    {
+        void*      detour;
+        void**     original;
+        int        priority;
+        owners::Id owner;
+    };
     struct Hooked
     {
-        uintptr_t address  = 0;
-        void*     detour   = nullptr;
-        void**    original = nullptr;
+        uintptr_t          address  = 0;
+        void*              detour   = nullptr; ///< the first one
+        void**             original = nullptr; ///< of the first one
+        std::vector<Party> parties;
+        void*              client = nullptr;
     };
     std::map<std::string, Hooked> g_hooks;
+
+    void Relink(Hooked& hook)
+    {
+        for (size_t i = 0; i < hook.parties.size(); ++i)
+            *hook.parties[i].original = i + 1 < hook.parties.size() ? hook.parties[i + 1].detour : hook.client;
+        hook.detour   = hook.parties.empty() ? hook.client : hook.parties.front().detour;
+        hook.original = hook.parties.empty() ? nullptr : hook.parties.front().original;
+    }
+    uint32_t DropOwner(owners::Id owner)
+    {
+        uint32_t dropped = 0;
+        for (auto& [name, hook] : g_hooks)
+            if (const size_t gone = std::erase_if(hook.parties, [&](const Party& one) { return one.owner == owner; }))
+            {
+                dropped += static_cast<uint32_t>(gone);
+                Relink(hook);
+            }
+        return dropped;
+    }
 
     template <class Fn>
     Fn Detour(const char* name) { return reinterpret_cast<Fn>(g_hooks[name].detour); }
@@ -176,16 +206,18 @@ namespace
 
     std::string g_refusedHook; ///< the hook of this name is refused
     int         g_enabled = 0;
+    int         g_unenabled = 0; ///< so many enables fail, for a hook of somebody else
 }
 
 namespace wxl::hook
 {
-    bool Install(const char* name, void* target, void* detour, void** original, int, bool)
+    bool Install(const char* name, void* target, void* detour, void** out, int priority, bool)
     {
-        const auto        address = reinterpret_cast<uintptr_t>(target);
-        const std::string point   = name;
+        void*             client   = nullptr;
+        void** const      original = &client;
+        const auto        address  = reinterpret_cast<uintptr_t>(target);
+        const std::string point    = name;
         if (point == g_refusedHook) return false;
-        g_hooks[point]            = Hooked{ address, detour, original };
         if (point == "FrameScript_Object::RegisterScriptObject") *original = reinterpret_cast<void*>(&OrigRegister);
         else if (point == "FrameScript_Object::UnregisterScriptObject") *original = reinterpret_cast<void*>(&OrigUnregister);
         else if (point == "FrameScript_Object::~FrameScript_Object") *original = reinterpret_cast<void*>(&OrigDestroy);
@@ -205,13 +237,19 @@ namespace wxl::hook
         else if (point == "FrameScript_ExecuteBuffer") *original = reinterpret_cast<void*>(&OrigBuffer);
         else if (point.find("LoadXML") != std::string::npos) *original = reinterpret_cast<void*>(&OrigNothing);
         else return false;
+        Hooked& hook  = g_hooks[point];
+        hook.address  = address;
+        hook.client   = client;
+        const auto at = std::find_if(hook.parties.begin(), hook.parties.end(), [&](const Party& one) { return one.priority > priority; });
+        hook.parties.insert(at, Party{ detour, out, priority, owners::Current() });
+        Relink(hook);
         if (point.find("egisterScriptObject") != std::string::npos) stock::Stub(address, detour);
         return true;
     }
     bool EnableAll()
     {
         ++g_enabled;
-        return true;
+        return !g_unenabled || !g_unenabled--;
     }
 }
 
@@ -220,7 +258,8 @@ namespace wxl::runtime::hookpoints
     int AttachByName(const char* pointName, void* detour, void** original, int)
     {
         const std::string point = pointName;
-        g_hooks[point]          = Hooked{ 0, detour, original };
+        g_hooks[point].detour   = detour;
+        g_hooks[point].original = original;
         if (point == "OsValidateFunctionPointer")
         {
             *original = reinterpret_cast<void*>(&OrigValidate);
@@ -1203,6 +1242,127 @@ namespace
     void (*g_onWord)(WXL_XmlCall* call) = nullptr;
     owners::Id      g_hearers[3];
 
+    // ---- the hooks of the loader --------------------------------------------------------------------------------------
+
+    std::string g_seen; ///< who was called for a file, in order
+
+    /// Another extension's own hooks on the four functions, at the priority every hook has by default.
+    template <int N>
+    struct Others
+    {
+        inline static ProcessFn process = nullptr;
+        inline static LoadXmlFn load    = nullptr;
+        inline static FileFn    file    = nullptr;
+        inline static BufferFn  buffer  = nullptr;
+
+        static std::string Name() { return "other" + std::to_string(N); }
+        static void __cdecl Process(const char* name, void* wrapper, void* checksum, void* status)
+        {
+            // It has a file of its own read before the client's.
+            g_disk["Own.xml"] = "<Own/>";
+            void* const tree  = Chain<LoadXmlFn>("FrameXML_LoadXML", &OrigLoad)("Own.xml", nullptr, nullptr);
+            Native<void(__cdecl*)(void*)>(off::XMLTree_Free)(tree);
+            process(name, wrapper, checksum, status);
+        }
+        static void* __cdecl Load(const char* name, void* checksum, void* status)
+        {
+            void* const tree = load(name, checksum, status);
+            g_seen += Name() + ":" + (*static_cast<Node**>(tree))->name + ";";
+            return tree;
+        }
+        static int __cdecl File(const char* name, void* wrapper, void* checksum, void* status)
+        {
+            Chain<BufferFn>("FrameScript_ExecuteBuffer", &OrigBuffer)("own", 3, "@Own.lua", nullptr, nullptr);
+            return file(name, wrapper, checksum, status);
+        }
+        static int __cdecl Buffer(const char* text, size_t size, const char* name, void* status, void* wrapper)
+        {
+            g_seen += Name() + ":" + std::string(text, size) + ";";
+            const std::string more = std::string(text, size) + std::to_string(N);
+            return buffer(more.data(), more.size(), name, status, wrapper);
+        }
+        static owners::Id Hook()
+        {
+            const owners::Id owner = owners::Add(Name().c_str());
+            owners::Run(owner, "start", [] {
+                const auto hook = [](const char* name, uintptr_t address, auto detour, auto* original) {
+                    CHECK(wxl::hook::Install(name, reinterpret_cast<void*>(address), reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original), 0, false));
+                };
+                hook("FrameXML_ProcessFile", off::FrameXML_ProcessFile, &Process, &process);
+                hook("FrameXML_LoadXML", off::FrameXML_LoadXML, &Load, &load);
+                hook("FrameScript_ExecuteFile", off::FrameScript_ExecuteFile, &File, &file);
+                hook("FrameScript_ExecuteBuffer", off::FrameScript_ExecuteBuffer, &Buffer, &buffer);
+            });
+            return owner;
+        }
+    };
+
+    void CheckHooks(const WXL_XmlApi* api)
+    {
+        owners::OnDisable("hooks", &DropOwner);
+        const auto parties = [](const char* name) { return g_hooks.count(name) ? g_hooks[name].parties.size() : 0; };
+        const auto refused = [] { return Times("could not be hooked"); };
+        const auto failed  = [] { return Times("could not be enabled"); };
+
+        static const WXL_XmlFileFn   onFile   = [](WXL_XmlFile* file) {
+            g_seen += std::string(static_cast<const char*>(file->user)) + ":" + file->file + ";";
+            xmlrules::X->NodeSetName(file->root, "Told");
+        };
+        static const WXL_XmlSourceFn onSource = [](WXL_XmlSource* source) {
+            g_seen += std::string(static_cast<const char*>(source->user)) + ":" + source->file + ":" + std::string(source->text, source->size) + ";";
+            xmlrules::X->SourceSetText(source, "told", 4);
+        };
+        xmlrules::X = api;
+
+        // The first to ask, between two extensions that hook the same functions. An enable that fails, for a hook of anybody,
+        // answers no this time only: the next one that asks is heard, and each function is hooked once.
+        const owners::Id before = Others<1>::Hook();
+        const owners::Id first = owners::Add("asks first"), second = owners::Add("asks next");
+        owners::Run(first, "start", [&] {
+            g_unenabled = 1;
+            CHECK(api->OnFile(onFile, const_cast<char*>("first")) == WXL_E_UNSUPPORTED && owners::Current() == first && g_enabled == 1 && failed() == 1);
+            CHECK(api->OnFile(onFile, const_cast<char*>("first")) == WXL_OK && owners::Current() == first && g_enabled == 2);
+            CHECK(parties("FrameXML_ProcessFile") == 2 && parties("FrameXML_LoadXML") == 2 && parties("FrameScript_ExecuteBuffer") == 1);
+            g_unenabled = 1;
+            CHECK(api->OnSource(onSource, const_cast<char*>("first")) == WXL_E_UNSUPPORTED && g_enabled == 3 && failed() == 2);
+            CHECK(api->OnSource(onSource, const_cast<char*>("first")) == WXL_OK && g_enabled == 4);
+            CHECK(parties("FrameScript_ExecuteFile") == 2 && parties("FrameScript_ExecuteBuffer") == 2 && refused() == 0);
+        });
+        const owners::Id after = Others<2>::Hook();
+        owners::Run(second, "start", [&] {
+            CHECK(api->OnFile(onFile, const_cast<char*>("next")) == WXL_OK && api->OnSource(onSource, const_cast<char*>("next")) == WXL_OK && g_enabled == 4);
+        });
+
+        // Whoever hooked first, the tree the others are given is the one the functions left, and the text is the one given
+        // before they add to it. What they have read or run themselves is told to nobody.
+        const auto load = [] {
+            g_seen.clear();
+            LoadFile("Hooks.xml", "<Ui/>", kClean);
+            CHECK(g_loaded == "<Told/>");
+        };
+        const auto run = [] {
+            g_seen.clear();
+            LoadFile("Hooks.lua", "x", kClean);
+        };
+        const std::string own = "other2:Own;other1:Own;";
+        load();
+        CHECK(g_seen == own + own + "first:Hooks.xml;next:Hooks.xml;other2:Told;other1:Told;");
+        run();
+        CHECK(g_seen == own + own + "other1:own;other2:own1;other1:own;other2:own1;first:Hooks.lua:x;next:Hooks.lua:told;other1:told;other2:told1;" && g_compiled == "told12");
+
+        // The first one gone, with the hooks it made: the next one still hears.
+        owners::Disable(before, "the test");
+        owners::Disable(after, "the test");
+        owners::Disable(first, "the test");
+        load();
+        CHECK(g_seen == "next:Hooks.xml;");
+        run();
+        CHECK(g_seen == "next:Hooks.lua:x;" && g_compiled == "told");
+        owners::Disable(second, "the test");
+        for (const char* name : { "FrameXML_ProcessFile", "FrameXML_LoadXML", "FrameScript_ExecuteFile", "FrameScript_ExecuteBuffer" }) CHECK(parties(name) == 1);
+        g_seen.clear();
+    }
+
     void CheckFiles()
     {
         const WXL_XmlApi* const    api = xml::Api();
@@ -1227,8 +1387,11 @@ namespace
         LoadFile("Plain.xml", "<Ui>\n<Frame name='A'/></Ui>", kClean);
         CHECK(g_loaded == "<Ui><Frame name='A'/></Ui>" && g_enabled == 0 && Held() == 0 && FreeNodes() == MadeNodes() && FreeNodes() == 2);
 
+        CheckHooks(api);
+        static const int enabled = g_enabled;
+
         for (int i = 0; i < 3; ++i) g_hearers[i] = owners::Add(("hears-" + std::to_string(i)).c_str());
-        CHECK(api->OnFile(nullptr, nullptr) == WXL_E_INVALID_ARGUMENT && api->OnSource(nullptr, nullptr) == WXL_E_INVALID_ARGUMENT && g_enabled == 0);
+        CHECK(api->OnFile(nullptr, nullptr) == WXL_E_INVALID_ARGUMENT && api->OnSource(nullptr, nullptr) == WXL_E_INVALID_ARGUMENT);
         for (int i = 0; i < 3; ++i)
             owners::Run(g_hearers[i], "start", [api, i] {
                 static const WXL_XmlFileFn onFile = [](WXL_XmlFile* file) {
@@ -1239,8 +1402,7 @@ namespace
                 };
                 const owners::Id self = owners::Current();
                 CHECK(api->OnFile(onFile, &g_onFile[i]) == WXL_OK && owners::Current() == self);
-                CHECK(g_hooks.count("FrameXML_LoadXML") && (i || !g_hooks.count("FrameScript_ExecuteBuffer")) && g_enabled == (i ? 2 : 1));
-                CHECK(api->OnSource(onSource, &g_onSource[i]) == WXL_OK && g_hooks.count("FrameScript_ExecuteBuffer") && g_enabled == 2);
+                CHECK(api->OnSource(onSource, &g_onSource[i]) == WXL_OK && g_enabled == enabled);
                 if (i) return;
                 WXL_XmlWord word{};
                 word.structSize = sizeof word;

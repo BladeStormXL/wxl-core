@@ -260,21 +260,26 @@ namespace
     enum class Hooked
     {
         No,
+        Attached, ///< not enabled yet
         Yes,
         Refused,
     };
 
-    /// Once. The hooks are the core's own: the extension whose call this is may be disabled, and the others still hear.
+    /// Attached once. The enable is every hook's of the process: one that fails may be for a hook of anybody, so the next
+    /// call tries it again. The hooks are the core's own: the extension whose call this is may be disabled, and the others still hear.
     template <class Install>
     bool Attach(Hooked& hooked, const char* what, Install install)
     {
-        if (hooked == Hooked::No)
+        if (hooked == Hooked::No || hooked == Hooked::Attached)
         {
             const owners::Id caller = owners::Current();
             owners::Resume(owners::kCore);
-            hooked = install() && wxl::hook::EnableAll() ? Hooked::Yes : Hooked::Refused;
+            if (hooked == Hooked::No) hooked = install() ? Hooked::Attached : Hooked::Refused;
+            if (hooked == Hooked::Attached && wxl::hook::EnableAll()) hooked = Hooked::Yes;
             owners::Resume(caller);
             if (hooked == Hooked::Refused) WLOG_WARN("xml: the loader of the %s could not be hooked: they are not told", what);
+            if (hooked == Hooked::Attached)
+                WLOG_WARN("xml: the hooks of the loader of the %s could not be enabled: tried again at the next call that asks for it", what);
         }
         return hooked == Hooked::Yes;
     }
