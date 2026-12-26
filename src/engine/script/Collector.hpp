@@ -42,6 +42,12 @@ namespace wxl::script::collector
         g_open.depth      = 0;
     }
 
+    /// The place of the threshold in the state's globals.
+    inline uint32_t* ThresholdOf(void* state)
+    {
+        return reinterpret_cast<uint32_t*>(wxl::game::Read<uintptr_t>(reinterpret_cast<uintptr_t>(state) + kGlobalState) + kGcThreshold);
+    }
+
     /// Forgets a scope left open in a state that is gone.
     inline void Forget() { g_open = Open{}; }
 
@@ -51,8 +57,7 @@ namespace wxl::script::collector
         explicit NoStep(void* state)
         {
             if (g_open.depth++ != 0) return;
-            const auto global = wxl::game::Read<uintptr_t>(reinterpret_cast<uintptr_t>(state) + kGlobalState);
-            g_open.threshold  = reinterpret_cast<uint32_t*>(global + kGcThreshold);
+            g_open.threshold  = ThresholdOf(state);
             g_open.found      = *g_open.threshold;
             *g_open.threshold = kOutOfReach;
         }
@@ -75,14 +80,12 @@ namespace wxl::script::collector
     /// The same around code that runs scripts and ends in a protected call: no step runs by itself until the scope ends, so
     /// no finalizer that came due before is run by that code. A script that asks for a collection has it (lua_gc writes a
     /// threshold of its own), and the scope then leaves the threshold as it is. The record is the object's own: Settle, which
-    /// each call of the core from such a script makes, does not end it.
+    /// each call of the core from such a script makes, does not end it. A fault that unwinds over it is the guard's to repair:
+    /// what was found is noted there as each call of an extension begins (owners::SetPlace).
     class Stopped
     {
     public:
-        explicit Stopped(void* state)
-            : m_threshold(reinterpret_cast<uint32_t*>(
-                  wxl::game::Read<uintptr_t>(reinterpret_cast<uintptr_t>(state) + kGlobalState) + kGcThreshold)),
-              m_found(*m_threshold)
+        explicit Stopped(void* state) : m_threshold(ThresholdOf(state)), m_found(*m_threshold)
         {
             *m_threshold = kOutOfReach;
         }

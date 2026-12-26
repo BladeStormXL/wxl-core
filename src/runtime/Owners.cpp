@@ -47,6 +47,9 @@ namespace wxl::runtime::owners
 
         thread_local Id g_current = kCore;
 
+        void (*g_note)(Place& place)          = nullptr;
+        void (*g_putBack)(const Place& place) = nullptr;
+
         std::atomic<DWORD> g_mainThread{ 0 }; ///< 0: any thread takes back
         std::atomic<bool>  g_late{ false };   ///< an owner waits for TakeBackLate
 
@@ -189,6 +192,12 @@ namespace wxl::runtime::owners
 
     void Resume(Id owner) { g_current = owner; }
 
+    void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place))
+    {
+        g_note    = note;
+        g_putBack = putBack;
+    }
+
 #if !defined(WXL_ARCH_X86)
     void SetHostFault(bool (*fn)()) { g_hostFault.store(fn, std::memory_order_release); }
 #endif
@@ -227,11 +236,14 @@ namespace wxl::runtime::owners
                 return false;
             }
             seh::Fault fault;
+            Place      place{};
+            if (g_note) g_note(place);
             const bool returned = Guarded(fn, context, &fault);
             g_current           = previous;
             if (returned) return true;
 
             if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+            if (g_putBack) g_putBack(place);
             char described[256];
             Describe(fault, described, sizeof described);
             char reason[320];

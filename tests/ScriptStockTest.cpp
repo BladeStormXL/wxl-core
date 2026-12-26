@@ -600,6 +600,42 @@ namespace
         const WXL_ScriptValue v       = Bool(api->FunctionCallOwn(*Kept, given, 4) != 0);
         api->Return(call, &v, 1);
     }
+    // ---- a fault in a kept function: each extension has one, which the fault disables -----------------------------
+    WXL_KeptFunction g_faulting[5] = {};
+    /// Q<N>_Keep(function), Q<N>_Own(), Q<N>_Plain(): kept and called as that extension.
+    template <int N>
+    void AddFaulting()
+    {
+        const auto add = [](const char* name, WXL_ScriptFn fn) { CHECK(api->AddFunction(("Q" + std::to_string(N) + name).c_str(), fn) == WXL_OK); };
+        add("_Keep", [](WXL_ScriptCall* call) { g_faulting[N] = api->Function(call, 1); });
+        add("_Own", [](WXL_ScriptCall*) { api->FunctionCallOwn(g_faulting[N], nullptr, 0); });
+        add("_Plain", [](WXL_ScriptCall*) { api->FunctionCall(g_faulting[N], nullptr, 0); });
+    }
+    /// A plain function of the script state, that no guard stands before.
+    int __cdecl Crash(void*)
+    {
+        volatile int* nowhere = nullptr;
+        return *nowhere;
+    }
+    uint32_t Threshold()
+    {
+        const auto global = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(g_state) + 0x14);
+        return *reinterpret_cast<uint32_t*>(global + 0x40);
+    }
+    std::string g_thresholds; ///< what L_Stopped saw: whether the collector is stopped
+    int __cdecl Stopped(void*)
+    {
+        g_thresholds += Threshold() == 0xFFFFFFFD ? "stopped;" : "runs;";
+        return 0;
+    }
+    /// What the client puts back at the end of a protected call: the call that runs, the values, the jump.
+    std::vector<uint32_t> Frames()
+    {
+        const auto word = [](uintptr_t at) { return *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(g_state) + at); };
+        // The stack (0x24) and the calls (0x2C) move when they grow.
+        return { word(0x0C) - word(0x24), word(0x10) - word(0x24), word(0x18) - word(0x2C), word(0x38), word(0x68), word(0x70), word(0x74) };
+    }
+
     void __cdecl XEndTable(WXL_ScriptCall* call)
     {
         wxl::LuaList list;
@@ -1949,6 +1985,54 @@ int main(int argc, char** argv)
         api->FunctionDrop(g_kept);
         CHECK(api->FunctionCallOwn(dropped, nullptr, 0) == 0 && api->FunctionCallOwn(0, nullptr, 0) == 0 && g_noted.empty());
         CHECK(g_refused == 0 && owners::Current() == owners::kCore && owners::Running(g_owner) && gs::ArgCount(g_state) == 0);
+
+        // A memory fault in what the kept function reaches: the extension that called is disabled, and everything of the
+        // client is as it was when that extension was entered: whose code runs, the pace of the collector, the calls of Lua.
+        {
+            owners::Id q[5];
+            for (int i = 0; i < 5; ++i) q[i] = owners::Add(("faulting" + std::to_string(i)).c_str());
+            owners::Run(q[0], "start", [] { AddFaulting<0>(); });
+            owners::Run(q[1], "start", [] { AddFaulting<1>(); });
+            owners::Run(q[2], "start", [] { AddFaulting<2>(); });
+            owners::Run(q[3], "start", [] { AddFaulting<3>(); });
+            owners::Run(q[4], "start", [] { AddFaulting<4>(); });
+            CHECK(wxl::script::AddFunction("L_Crash", &Crash) && wxl::script::AddFunction("L_Stopped", &Stopped));
+            // With values, calls and a shared variable left open under it.
+            Run("Shared = nil function Faults() local kept = 'kept' Shared = function() return kept end local function deep(n, ...) if n == n0 then L_Crash() end "
+                "return n + deep(n - n1, n, ...) end return deep(n5) end");
+            for (int i = 0; i < 5; ++i) CHECK(Run("Q" + std::to_string(i) + "_Keep(Faults)").empty());
+
+            // From C++, an addon's code around it.
+            const taint::State around{ "Other", 1, 0 };
+            const auto         outside = Frames();
+            const uint32_t     pace = Threshold();
+            taint::Set(around);
+            const auto fault = [](owners::Id owner, int (*call)(WXL_KeptFunction, const WXL_ScriptValue*, uint32_t), WXL_KeptFunction& kept) {
+                std::pair<decltype(call), WXL_KeptFunction*> given{ call, &kept };
+                return !owners::Call(owner, "outside", [](void* p) {
+                    auto& [fn, which] = *static_cast<decltype(given)*>(p);
+                    fn(*which, nullptr, 0);
+                }, &given);
+            };
+            CHECK(fault(q[0], api->FunctionCallOwn, g_faulting[0]) && !owners::Running(q[0]));
+            CHECK(Same(taint::Now(), around) && Threshold() == pace && Frames() == outside);
+            CHECK(fault(q[1], api->FunctionCall, g_faulting[1]) && !owners::Running(q[1]));
+            CHECK(Same(taint::Now(), around) && Threshold() != 0xFFFFFFFD && Frames() == outside);
+            taint::Set(kClean);
+            CHECK(Run("return Shared()") == "kept");
+            // From an addon's script, which goes on as that addon's.
+            CHECK(Run("local ok, why = pcall(Q2_Own) After = 'x' L_Stopped() return ok, why", "Other") ==
+                      "false,script: Q2_Own: its extension faulted and is disabled" &&
+                  left("Other") && taintOf({ "After" }) == "Other" && Threshold() != 0xFFFFFFFD && std::exchange(g_thresholds, "") == "runs;");
+            // Inside another call that has the caller's security set aside: that one goes on as it was, clean and with the
+            // collector stopped, and its own caller is as before.
+            Run("X_Keep(function() local ok = pcall(Q3_Own) L_Stopped() local a = FromA Out1 = 'x' ok = pcall(Q4_Own) L_Stopped() Out2 = 'x' end)");
+            Run("X_KeepInner(function() pcall(X_Own, 'x') L_Stopped() Out3 = 'x' end)");
+            CHECK(Run("L_Stopped() local ran = X_OwnInner('x') L_Stopped() After = 'x' return ran", "Other") == "true" && left("Other"));
+            CHECK(g_thresholds == "runs;stopped;stopped;stopped;runs;" && taintOf({ "Out1" }) == "AddonA" && taintOf({ "Out2" }) == "AddonA" &&
+                  taintOf({ "Out3" }) == "clean" && taintOf({ "After" }) == "Other" && !owners::Running(q[3]) && !owners::Running(q[4]));
+            CHECK(owners::Running(g_owner) && owners::Current() == owners::kCore && gs::ArgCount(g_state) == 0 && Frames() == outside);
+        }
         Run("X_Hear(F)");
     }
 

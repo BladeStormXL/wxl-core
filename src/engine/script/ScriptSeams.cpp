@@ -102,6 +102,8 @@
 #include "engine/hook/Hook.hpp"
 #include "engine/script/LuaRegistry.hpp"
 #include "engine/script/Taint.hpp"
+#include "runtime/Owners.hpp"
+#include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
 #include "wxl/game/Binding.hpp"
 #include "wxl/game/Script.hpp"
@@ -124,6 +126,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -709,6 +712,82 @@ namespace
     int CallKeptAsFound(uint64_t kept, int (*push)(void* state, void* user), void* user) { return CallKept(kept, push, user, false); }
     int CallKeptOwn(uint64_t kept, int (*push)(void* state, void* user), void* user) { return CallKept(kept, push, user, true); }
 
+    // ---- after a fault ------------------------------------------------------------------------------------------
+
+    // A fault caught by the guard of an extension unwinds over whatever stood between: lua_pcall, the functions above,
+    // a script. None of them puts anything back. So what the client had is noted as each call of an extension begins, and
+    // is put back by the guard. In a lua_State (luaD_pcall 0x00856970 puts these same words back after an error, and
+    // luaD_rawrunprotected 0x00855AF0 the jump): top 0x0C, base 0x10, ci 0x18, savedpc 0x1C, stack 0x24, base_ci 0x2C,
+    // nCcalls 0x38, allowhook 0x3B, errorJmp 0x70, errfunc 0x74. The stack and the calls may have moved: their places are
+    // counted from their beginnings, and the base is that of the call.
+    constexpr uintptr_t kTop = 0x0C, kBase = 0x10, kCall = 0x18, kSavedPc = 0x1C, kStack = 0x24, kBaseCall = 0x2C, kCcalls = 0x38,
+                        kErrorJump = 0x70, kErrorFunction = 0x74;
+    using CloseFn = void(__cdecl*)(void* state, void* level);
+    struct Noted
+    {
+        taint::State    security;
+        void*           state;     ///< null: another thread, or no script state
+        uint32_t        made;      ///< g_state
+        uint32_t        threshold;
+        collector::Open open;
+        uintptr_t       top, call, savedPc, errorJump, errorFunction;
+        uint32_t        counts;    ///< nCcalls, then hookmask and allowhook
+        bool            taken;     ///< on the main thread
+    };
+    static_assert(sizeof(Noted) <= sizeof(wxl::runtime::owners::Place) && std::is_trivially_copyable_v<Noted>);
+
+    void NotePlace(wxl::runtime::owners::Place& place)
+    {
+        Noted noted{};
+        if (wxl::runtime::iface::IsMainThread())
+        {
+            noted.taken    = true;
+            noted.security = taint::Now();
+            noted.made     = g_state;
+            noted.open     = collector::g_open;
+            if (void* const state = gs::Context())
+            {
+                const auto at       = reinterpret_cast<uintptr_t>(state);
+                noted.state         = state;
+                noted.threshold     = *collector::ThresholdOf(state);
+                noted.top           = Read<uintptr_t>(at + kTop) - Read<uintptr_t>(at + kStack);
+                noted.call          = Read<uintptr_t>(at + kCall) - Read<uintptr_t>(at + kBaseCall);
+                noted.savedPc       = Read<uintptr_t>(at + kSavedPc);
+                noted.errorJump     = Read<uintptr_t>(at + kErrorJump);
+                noted.errorFunction = Read<uintptr_t>(at + kErrorFunction);
+                noted.counts        = Read<uint32_t>(at + kCcalls);
+            }
+        }
+        std::memcpy(place.words, &noted, sizeof noted);
+    }
+
+    void PutPlaceBack(const wxl::runtime::owners::Place& place)
+    {
+        using wxl::game::Write;
+        Noted noted;
+        std::memcpy(&noted, place.words, sizeof noted);
+        if (!noted.taken) return;
+        taint::Set(noted.security);
+        // Another state was made meanwhile: nothing of the one noted is left.
+        if (!noted.state || gs::Context() != noted.state || noted.made != g_state) return;
+        const auto at = reinterpret_cast<uintptr_t>(noted.state);
+        // Out of reach now and not then: a scope that stopped the collector is gone. Any other value is the collector's own.
+        uint32_t* const threshold = collector::ThresholdOf(noted.state);
+        if (*threshold == collector::kOutOfReach) *threshold = noted.threshold;
+        collector::g_open = noted.open;
+        // The variables that functions of the scripts share live on after the frames they were in.
+        void* const top = reinterpret_cast<void*>(Read<uintptr_t>(at + kStack) + noted.top);
+        Native<CloseFn>(off::luaF_close)(noted.state, top);
+        const uintptr_t call = Read<uintptr_t>(at + kBaseCall) + noted.call;
+        Write<void*>(at + kTop, top);
+        Write<uintptr_t>(at + kCall, call);
+        Write<uintptr_t>(at + kBase, Read<uintptr_t>(call));
+        Write<uintptr_t>(at + kSavedPc, noted.savedPc);
+        Write<uint32_t>(at + kCcalls, noted.counts);
+        Write<uintptr_t>(at + kErrorJump, noted.errorJump);
+        Write<uintptr_t>(at + kErrorFunction, noted.errorFunction);
+    }
+
     /// One function called aside in progress; one made from inside another has its own.
     struct AsideCall
     {
@@ -1195,6 +1274,7 @@ namespace wxl::script
             return false;
         }
         wxl::runtime::script::Bind(&g_host);
+        wxl::runtime::owners::SetPlace(&NotePlace, &PutPlaceBack);
         return true;
     }
 }

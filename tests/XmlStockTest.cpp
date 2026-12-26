@@ -1362,6 +1362,43 @@ namespace
         g_onFile[1] = nullptr;
 
         xmlrules::CheckFaults();
+        // A function that has a script fault, under a load a script asked for: the function is not called again, and the script
+        // goes on with what it held, as whose code it was (LoadFile looks at the globals and at the collector).
+        CHECK(wxl::script::AddFunction("T_Crash", +[](void*) -> int {
+            volatile int* nowhere = nullptr;
+            return *nowhere;
+        }));
+        static WXL_KeptFunction crashing[2] = {};
+        static int              entered     = 0;
+        const auto              crash       = [](int which) {
+            ++entered;
+            wxl::runtime::script::Api()->FunctionCallOwn(crashing[which], nullptr, 0);
+            ++entered;
+        };
+        owners::Id crashers[2];
+        for (int i = 0; i < 2; ++i) crashers[i] = owners::Add(("crashes-" + std::to_string(i)).c_str());
+        owners::Run(crashers[0], "start", [&] {
+            CHECK(scripts->AddFunction("T_Keep0", [](WXL_ScriptCall* call) { crashing[0] = wxl::runtime::script::Api()->Function(call, 1); }) == WXL_OK);
+            static const auto run = crash;
+            CHECK(api->OnFile([](WXL_XmlFile*) { run(0); }, nullptr) == WXL_OK);
+        });
+        owners::Run(crashers[1], "start", [&] {
+            CHECK(scripts->AddFunction("T_Keep1", [](WXL_ScriptCall* call) { crashing[1] = wxl::runtime::script::Api()->Function(call, 1); }) == WXL_OK);
+            static const auto run = crash;
+            CHECK(api->OnSource([](WXL_XmlSource*) { run(1); }, nullptr) == WXL_OK);
+        });
+        CHECK(Run("function Faults() local held = {} T_Crash(held) return held end") == "ok" && Run("T_Keep0(Faults)") == "ok" && Run("T_Keep1(Faults)") == "ok");
+        g_inner = [] {
+            LoadFile("Crashes.xml", "<Ui/>", kLoads);
+            LoadFile("Crashes.lua", "x", kLoads);
+        };
+        for (int round = 0; round < 2; ++round)
+        {
+            g_order.clear();
+            CHECK(Run("local held, t = 'held', {name = 'named'} T_Inner(held, t) T_Mark(held) T_Mark(t.name)", "AnAddon") == "ok" && g_order == "held;named;");
+        }
+        CHECK(entered == 2 && !owners::Running(crashers[0]) && !owners::Running(crashers[1]) && g_loaded == "<Ui/>" && g_compiled == "x");
+        g_inner = nullptr;
         // Nobody left: the hooks pass.
         owners::Disable(g_hearers[0], "the test");
         LoadFile("Nobody.xml", "<Ui/>", kLoads);

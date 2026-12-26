@@ -57,6 +57,17 @@ namespace wxl::runtime::owners
     void SetHostFault(bool (*fn)());
 #endif
 
+    /// What a host keeps of its client over one Call.
+    struct Place
+    {
+        uintptr_t words[16];
+    };
+    /// For a host whose client keeps a state its own functions put back as they return, the script state and the security
+    /// of the code that runs: a fault unwinds their frames, and none of them puts anything back. `note` is called as each
+    /// Call of an extension begins, `putBack` with what it noted when a fault ended that Call, before the owner is
+    /// disabled. On the thread of the Call; null: none.
+    void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place));
+
     template <class F>
     bool Run(Id owner, const char* what, F&& f)
     {
