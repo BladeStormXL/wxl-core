@@ -29,8 +29,10 @@ extensions load at the same stages and get the services that stand on those tabl
 and providers of the files the client opens, without transforms, through `wxl.progress` the progress window of
 the client, through `wxl.xml` the words of the interface files, when the client tells each level it loads, and the files
 themselves before they are loaded, when it tells each one it reads, through `wxl.character-look` the retail choices of
-the characters when the client draws them, and through `wxl.dbc` the rows of the game's own tables, when the client gives
-them. The hooks, the patches and everything under `src/client` stay the 32-bit client's.
+the characters when the client draws them, through `wxl.dbc` the rows of the game's own tables, when the client gives
+them, and through `wxl.drawing` what the client can draw for the interface beside its own methods, when it can: frames that
+cut what they hold, levels, an order inside a layer. The hooks, the patches and everything under `src/client` stay the
+32-bit client's.
 
 Documentation: wxl_docs/core
 

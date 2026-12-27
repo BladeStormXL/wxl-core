@@ -62,6 +62,7 @@ namespace
         ext::Unload();
         wxl::host::WithdrawProgress();
         wxl::host::WithdrawLooks();
+        wxl::host::WithdrawDrawing();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
@@ -105,6 +106,7 @@ namespace
         if (g_unloaded) return;
         wxl::runtime::owners::TakeBackLate();
         wxl::host::ScriptFrame();
+        wxl::host::DrawingFrame();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -143,6 +145,8 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     // No warning: an extension may be the one that publishes it, and those that use it do without.
     if (!wxl::host::PublishLooks())
         WLOG_INFO("host: wxl.character-look is not published by the core: the client lacks the \"looks\" table");
+    // No warning: it is for the clients that draw more than the stock one, and those that use it do without.
+    if (!wxl::host::PublishDrawing()) WLOG_INFO("host: no wxl.drawing: the client lacks the \"drawing\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);

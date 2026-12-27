@@ -325,6 +325,19 @@ extern "C"
         int (*number)(const void* table, uint32_t place, uint32_t column, uint32_t* out);
         const char* (*text)(const void* table, uint32_t place, uint32_t column);
     };
+
+    /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
+    /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
+    /// table grows at its end, by groups of functions that come whole.
+    struct ext_drawing_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint32_t (*can)(void); ///< bits, none for the functions below
+        int (*set_clip)(uint64_t frame, uint32_t flags);
+        int (*set_level)(uint64_t frame, int32_t level, uint32_t flags);
+        int (*set_sub_level)(uint64_t region, int32_t sub_level);
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -354,6 +367,8 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
+static_assert(sizeof(ext_drawing_api) == 40 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+              offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32);
 
 namespace wxl::host::client
 {
@@ -361,7 +376,8 @@ namespace wxl::host::client
 
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
-                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1;
+                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
+                       kDrawingVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -375,6 +391,11 @@ namespace wxl::host::client
     constexpr uint64_t kLookCreation   = 0;
     constexpr uint32_t kLookKept = 0, kLookUnknownChoice = 1, kLookOtherModel = 2, kLookOptionMismatch = 3,
                        kLookDuplicateOption = 4, kLookNeedsChoice = 5, kLookNotJudged = 255;
+
+    /// What the functions of "drawing" that set something answer, and their flags.
+    constexpr int      kDrawDone = 1, kDrawRefused = 0, kDrawBlocked = -1;
+    constexpr uint32_t kClipChildren = 1, kClipOwn = 2, kClipMouse = 4;
+    constexpr uint32_t kLevelFixed = 1, kStrataFixed = 2;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -391,6 +412,7 @@ namespace wxl::host::client
     inline const ext_objects_api*   g_objects   = nullptr;
     inline const ext_xml_api*       g_xml       = nullptr;
     inline const ext_looks_api*     g_looks     = nullptr;
+    inline const ext_drawing_api*   g_drawing   = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
@@ -452,6 +474,7 @@ namespace wxl::host::client
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
+        g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion);
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
@@ -462,7 +485,7 @@ namespace wxl::host::client
     inline void Release()
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
-        g_xml = nullptr, g_looks = nullptr;
+        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -1602,6 +1625,37 @@ namespace wxl::host::client
             detail::g_shown = fn;
             const Into into;
             g_looks->set_shown(fn ? &detail::OnShown : nullptr);
+        }
+    }
+
+    namespace drawing
+    {
+        // Main thread. The taint in place at the call decides for SetClip and SetLevel: none is set aside here, so that a
+        // request of a script is judged as that script's.
+
+        /// Whether the client can clip, order and level: these came together.
+        inline bool HasOrder() { return g_drawing != nullptr; }
+
+        /// kClip* flags, 0 for the stock state.
+        inline int SetClip(uint64_t frame, uint32_t flags)
+        {
+            if (!g_drawing) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_clip(frame, flags);
+        }
+        /// kLevelFixed and kStrataFixed hold until the next call for this frame.
+        inline int SetLevel(uint64_t frame, int32_t level, uint32_t flags)
+        {
+            if (!g_drawing) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_level(frame, level, flags);
+        }
+        /// Allowed at any time, whatever the taint; 0 is the stock state.
+        inline int SetSubLevel(uint64_t region, int32_t subLevel)
+        {
+            if (!g_drawing) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_sub_level(region, subLevel);
         }
     }
 }

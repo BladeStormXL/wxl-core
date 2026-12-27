@@ -180,13 +180,20 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-test-tabled
             SOURCES extensions/host/Tabled.cpp
             OUTPUT_DIRECTORY "${client_built}/wxl-test-tabled")
+        # wxl.drawing: an extension over the C table, told by the test and by scripts what to do, and the SDK's example.
+        wxl_add_extension(wxl-test-drawn
+            SOURCES extensions/host/Drawn.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-drawn")
+        wxl_add_extension(wxl-drawing
+            SOURCES "${wxl_sdk_examples}/drawing/src/Drawing.cpp"
+            OUTPUT_DIRECTORY "${client_built}/wxl-drawing")
         add_executable(wxl-client-stand-in ClientStandIn.cpp "${PROJECT_SOURCE_DIR}/src/runtime/dbc/Catalog.gen.cpp")
         target_include_directories(wxl-client-stand-in PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
                          wxl-storage wxl-test-worded wxl-test-filed wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
-                         wxl-test-looked wxl-test-tabled wxl-test-current)
+                         wxl-test-looked wxl-test-tabled wxl-test-drawn wxl-drawing wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
             "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
@@ -194,7 +201,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      entities-client-fault refused missing older settings storage storage-end storage-older
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
                      progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
-                     xml-moments dbc dbc-none dbc-given given)
+                     xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-short drawing-none given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
                 set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")
