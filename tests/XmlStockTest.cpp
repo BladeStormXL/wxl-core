@@ -1065,6 +1065,9 @@ namespace
                   "Framed.level = n5") == "ok");
         CHECK(taken("WXL_DrawingSteps[n2](Out, Framed)", 1) == "5/clean");
         CHECK(taken("WXL_DrawingSteps[n2](Out, Looked)", 1) == "nil/clean" && taken("WXL_DrawingSteps[n2](Out, Acting)", 1) == "nil/clean");
+        // An addon that takes the place of the method in the type of the frame runs as itself there, never as the client.
+        CHECK(Run("getmetatable(Framed).__index.GetFrameLevel = function() Ran = 'yes' return n3 end", "AddonA") == "ok");
+        CHECK(taken("WXL_DrawingSteps[n2](Out, Framed)", 1) == "3/AddonA" && taken("Out[n1] = Ran", 1) == "yes/AddonA");
         // Without the client's function there is no answer, and no error.
         CHECK(Run("InCombatLockdown = nil") == "ok" && Run(named(wxl::host::kDrawingSteps)) == "ok");
         CHECK(taken("WXL_DrawingSteps[n1](Out)", 1) == "nil/clean");

@@ -1075,6 +1075,7 @@ namespace
     int         g_blocked      = 0;     ///< notices to the interface of an action that was blocked
     bool        g_combatUntold = false; ///< the script function that tells a combat raises
     std::function<double(uint64_t)> g_levelMethod; ///< what an addon put in place of GetFrameLevel
+    std::function<void()> g_inCombatAsked; ///< what else runs while a combat is asked for
     int         g_combatAsked  = 0;
 
     /// One call of the table: with the taint in place.
@@ -1141,6 +1142,7 @@ namespace
         const std::function<bool(const Args&)> steps[] = {
             [](const Args& a) {
                 ++g_combatAsked;
+                if (g_inCombatAsked) g_inCombatAsked();
                 if (g_combatUntold) return false;
                 return Answer(a, fakelua::Number(g_combat ? 1 : 0)), true;
             },
@@ -5209,7 +5211,7 @@ namespace
         g_stage(1);
         g_stage(2);
         // One line of the core, no warning.
-        CHECK(Count("host: no wxl.drawing: the client lacks the \"drawing\" table") == 1 && Logged("drawn-a: loaded: no wxl.drawing"));
+        CHECK(Count("host: no wxl.drawing: the client lacks a whole \"drawing\" table") == 1 && Logged("drawn-a: loaded: no wxl.drawing"));
         CHECK(Logged("wxl-drawing: no wxl.drawing service, nothing more is drawn"));
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
         const uint64_t frame = MakeWidget("Frame", "Frame");
@@ -5230,7 +5232,7 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5316,6 +5318,41 @@ namespace
             CHECK(!As("drawn-e", [] { *g_absent = 1; }) && Logged("extensions: 'drawn-e' is disabled") && Logged("it held nothing to take back"));
             Frames(5);
             CHECK(DrawnSince() == none);
+        }
+
+        // ---- a clipping that is there: a stock state that was blocked is not put back after the combat either ----
+        {
+            const uint64_t held = newFrame(true);
+            CHECK(As("drawn-h", [&] { CHECK(api.Clip(held, 3) == WXL_DRAWING_DONE); }));
+            Fight(true);
+            DrawnSince();
+            // Asked through the extension that set it, and through another one.
+            CHECK(AskedBy(addon, "drawn-h", "clip", held, 0, 0) == "-1.0" && AskedBy(addon, "drawn-a", "clip", held, 0, 0) == "-1.0");
+            CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 0, -1, addon), Line('c', held, 0, 0, -1, addon) }));
+            Frames(3);
+            Fight(false);
+            Frames(5);
+            CHECK(DrawnSince() == none && At(held).clip == 3);
+
+            // ---- while the end of an extension asks for the combat, another takes one of its things and puts another back ----
+            const uint64_t taken = newFrame(false), given = newFrame(false), high = newFrame(false);
+            CHECK(As("drawn-h", [&] { api.Clip(taken, 1), api.Level(high, 40, 1); }) && As("drawn-i", [&] { api.Clip(given, 1); }));
+            // Put back in the middle of the question asked for it: nothing is left to put back, nor to look at.
+            CHECK(!As("drawn-i", [] { *g_absent = 1; }));
+            g_inCombatAsked = [&] { As("drawn-a", [&] { api.Clip(given, 0); }); };
+            DrawnSince();
+            Frames(1);
+            CHECK(DrawnSince() == (Lines{ Line('c', given, 0, 0, 1) }) && At(given).clip == 0);
+            // Taken: held is the one the question is asked for, taken comes after it.
+            CHECK(!As("drawn-h", [] { *g_absent = 1; }));
+            g_inCombatAsked = [&] { As("drawn-a", [&] { api.Clip(held, 5), api.Clip(taken, 6); }); };
+            g_widgetObjects[size_t(high - 1)].level = 12000; // above what the table takes: the nearest it does
+            DrawnSince();
+            Frames(1);
+            g_inCombatAsked = nullptr;
+            Frames(3);
+            CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 5, 1), Line('c', taken, 0, 6, 1), Line('l', high, 10000, 0, 1) }));
+            CHECK(At(held).clip == 5 && At(taken).clip == 6 && At(high).ties == 0);
         }
 
         // ---- two extensions on one thing: the last one holds ----

@@ -255,9 +255,9 @@ namespace
         if (kind == Kind::SubLevel) return cd::SetSubLevel(widget, 0);
         const std::optional<double> read = Ask(kFrameLevel, widget);
         if (!Ending(thing)) return client::kDrawRefused;
-        // None, or no level: the one that was asked for.
-        const bool level = read && *read >= 0 && *read <= kLevelMost;
-        return cd::SetLevel(widget, level ? static_cast<int32_t>(*read) : held.level, 0);
+        // None, or no level: the one that was asked for. Above what the client takes: the highest it does.
+        const int32_t level = read && *read >= 0 ? static_cast<int32_t>(std::min(*read, kLevelMost)) : held.level;
+        return cd::SetLevel(widget, level, 0);
     }
 
     void PutBackEnded()
@@ -269,9 +269,11 @@ namespace
         std::optional<bool> unlocked;
         for (const Thing& thing : ended)
         {
+            if (!Ending(thing)) continue;
+            // Asked before the end is looked up: a script runs, and another extension may take the thing or give it back in it.
+            if (thing.second != Kind::SubLevel && !unlocked) unlocked = Unlocked();
             const Held* const found = Ending(thing);
             if (!found) continue;
-            if (thing.second != Kind::SubLevel && !unlocked) unlocked = Unlocked();
             const Held held = *found;
             // Refused: the widget is gone, and all that was set on it.
             if ((thing.second != Kind::SubLevel && !*unlocked) || PutBack(thing, held) == client::kDrawBlocked) g_ended = true;

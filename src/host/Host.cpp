@@ -146,7 +146,8 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     if (!wxl::host::PublishLooks())
         WLOG_INFO("host: wxl.character-look is not published by the core: the client lacks the \"looks\" table");
     // No warning: it is for the clients that draw more than the stock one, and those that use it do without.
-    if (!wxl::host::PublishDrawing()) WLOG_INFO("host: no wxl.drawing: the client lacks the \"drawing\" table");
+    if (!wxl::host::PublishDrawing())
+        WLOG_INFO("host: no wxl.drawing: the client lacks a whole \"drawing\" table, or the \"widgets\", the \"interface\" or the \"lua\" one");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);
