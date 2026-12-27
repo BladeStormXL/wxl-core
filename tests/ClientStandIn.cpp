@@ -55,7 +55,8 @@
 //            request that was blocked, two extensions on one thing, a fault in the middle of a script, the end of an extension in
 //            a combat then out of it, a reload, many widgets made and lost
 //   drawing-first, drawing-turnless, drawing-maskless, drawing-effectless, drawing-ownless, drawing-animationless,
-//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless  a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
+//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless
+//            a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
 //            set_animation, set_group_end, set_text, set_look, set_scale: what is there is served, the animations and the ends of
 //            groups together or not at all
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
@@ -5400,7 +5401,7 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5856,7 +5857,8 @@ namespace
             CHECK(api.Can(WXL_DRAWING_TEXT) && api.Can(WXL_DRAWING_LOOKS) && api.Can(WXL_DRAWING_SCALE) && !api.Can("look") && !api.Can("texts"));
             const uint64_t held = newFrame(true), plain = newFrame(false), art = MakeWidget("", "Texture", held), text = MakeWidget("", "FontString", held),
                            moves = MakeWidget("", "Alpha", art), gone = MakeWidget("", "FontString", held);
-            const uint64_t words[] = { MakeWidget("", "FontString", held), MakeWidget("", "FontString", held), MakeWidget("", "FontString", held) }; // see the refusals
+            // For the refusals.
+            const uint64_t words[] = { MakeWidget("", "FontString", held), MakeWidget("", "FontString", held), MakeWidget("", "FontString", held) };
             const uint64_t looks[] = { MakeWidget("", "Texture", held), newFrame(false) }, scaled = MakeWidget("", "Texture", held);
             const WXL_DrawingText two = { sizeof two, 2, 1.5f, 10, 5, 0 };
             g_widgetObjects[size_t(gone - 1)].alive = false;
@@ -5878,7 +5880,8 @@ namespace
                 CHECK(DrawnSince() == (Lines{ Line('x', text, 1, 2, 1), Line('x', text, 0, 0, 1), Line('x', text, 1, 2, 1), Line('k', plain, 0, 3, 1), Line('k', plain, 0, 0, 1),
                                               Line('k', art, 0, 5, 1), Line('k', text, 0, 4, 1), Line('z', art, 250, 0, 1), Line('z', text, 100000, 0, 1), Line('z', text, 1000, 0, 1) }));
 
-                // A refusal does not forget what is held: nothing is set on these again, and the end puts them back. By a size, a flag, the client.
+                // A refusal does not forget what is held: nothing is set on these again, and the end puts them back. By a size, a flag, the
+                // client.
                 WXL_DrawingText wrong[3] = { two, two, two };
                 wrong[0].structSize = sizeof two - 4, wrong[1].flags = 1, wrong[2].fadeLength = 0;
                 for (int i = 0; i < 3; ++i) CHECK(api.Text(words[i], &two) == WXL_DRAWING_DONE);
@@ -5895,7 +5898,8 @@ namespace
             int answers = 1;
             CHECK(OnThread([&] { answers = api.Text(text, nullptr) + api.Look(art, 0) + api.Scale(art, 1) + api.Can(WXL_DRAWING_LOOKS); }) && answers == 0 && g_drawWrong == 0);
 
-            // An addon in a combat: a flat frame, made or taken away, and a scale are blocked on what is protected, and then nothing is done.
+            // An addon in a combat: a flat frame, made or taken away, and a scale are blocked on what is protected, and then nothing is
+            // done.
             const uint64_t flat = newFrame(true), other = newFrame(true), high = newFrame(false), lost = newFrame(false);
             const uint64_t taken = MakeWidget("", "Texture", plain), size = MakeWidget("", "FontString", plain);
             CHECK(As("drawn-m", [&] {
@@ -5944,6 +5948,20 @@ namespace
             Frames(1);
             CHECK(DrawnSince() == (Lines{ Line('k', mine, 0, 0, 1), Line('x', line, 0, 0, 1), Line('z', line, 1000, 0, 1) }));
             CHECK(At(both).look == 1 && At(high).look == 2 && At(taken).ownScale == 8 && At(mine).look == 0 && At(line).ownScale == 1 && !At(line).text);
+
+            // What the first had asked for is not the other's: its end in a combat has no flat frame to wait for, and never makes one.
+            const uint64_t once = newFrame(true);
+            CHECK(As("drawn-a", [&] { CHECK(api.Look(once, WXL_LOOK_FLAT) == WXL_DRAWING_DONE && At(once).look == 2); }));
+            CHECK(As("drawn-p", [&] { CHECK(api.Look(once, WXL_LOOK_OWN_ALPHA) == WXL_DRAWING_DONE && At(once).look == 1); }));
+            CHECK(DrawnSince() == (Lines{ Line('k', once, 0, 2, 1), Line('k', once, 0, 1, 1) }));
+            Fight(true);
+            CHECK(!As("drawn-p", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-p' is disabled").find("taken back: 1 drawing requests") != std::string::npos);
+            Frames(1);
+            CHECK(DrawnSince() == (Lines{ Line('k', once, 0, 0, 1) }) && At(once).look == 0);
+            Frames(3);
+            Fight(false);
+            Frames(2);
+            CHECK(DrawnSince() == none && At(once).look == 0);
 
             // Many of them, made and lost.
             g_aliveAsked = 0;

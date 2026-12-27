@@ -1725,8 +1725,8 @@ namespace wxl::host::client
 
     namespace drawing
     {
-        // Main thread. The taint in place at the call decides for SetClip, SetLevel, SetLook and SetScale: none is set aside here, so that a
-        // request of a script is judged as that script's.
+        // Main thread. The taint in place at the call decides for SetClip, SetLevel, SetLook and SetScale: none is set aside here, so
+        // that a request of a script is judged as that script's.
 
         /// Whether the client can clip, order and level: these came together.
         inline bool HasOrder() { return g_drawing != nullptr; }
