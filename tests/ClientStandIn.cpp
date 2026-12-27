@@ -54,6 +54,7 @@
 //   drawing  wxl.drawing: every answer, dead numbers, protected frames in and out of a combat with and without an addon's taint, a
 //            request that was blocked, two extensions on one thing, a fault in the middle of a script, the end of an extension in
 //            a combat then out of it, a reload, many widgets made and lost
+//   drawing-first, drawing-turnless  a client whose "drawing" table ends before set_picture, before set_turn: what is there is served
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
@@ -71,6 +72,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <csetjmp>
 #include <deque>
 #include <functional>
@@ -79,6 +81,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -461,6 +464,8 @@ namespace
         bool                   isProtected = false;
         uint32_t               clip = 0, ties = 0; ///< what "drawing" was asked, stock at 0
         int32_t                level = 0, subLevel = 0;
+        std::optional<ext_drawing_picture> picture;
+        float                  turn[3] = {}; ///< turns, and the point
     };
     std::deque<WidgetObject> g_widgetObjects; ///< a handle is a place plus one, never given again
 
@@ -1135,12 +1140,36 @@ namespace
         return DrawJudge(DrawCall{ 's', region, subLevel, 0, "", 0 }, false, false,
                          [&](WidgetObject& w) { return subLevel < -128 || subLevel > 127 ? false : (w.subLevel = subLevel, true); });
     }
+    /// Told as number 1 with the flags, or 0 for none.
+    int DrawPicture(uint64_t texture, const ext_drawing_picture* picture)
+    {
+        return DrawJudge(DrawCall{ 'p', texture, picture ? 1 : 0, picture ? picture->flags : 0, "", 0 }, false, false, [&](WidgetObject& w) {
+            if (w.type != "Texture") return false;
+            if (!picture) return w.picture.reset(), true;
+            const ext_drawing_picture& p = *picture;
+            for (const float part : { p.left, p.top, p.right, p.bottom })
+                if (!(part >= 0 && part <= 1)) return false;
+            for (const float border : { p.margin_left, p.margin_top, p.margin_right, p.margin_bottom })
+                if (!(border >= 0)) return false;
+            if (p.struct_size != sizeof p || p.flags > 3 || p.zero || !(p.scale > 0) || p.left == p.right || p.top == p.bottom) return false;
+            return w.picture = p, true;
+        });
+    }
+    /// Told in thousandths of a turn.
+    int DrawTurn(uint64_t texture, float turns, float originX, float originY)
+    {
+        const bool finite = std::isfinite(turns) && std::isfinite(originX) && std::isfinite(originY);
+        return DrawJudge(DrawCall{ 't', texture, finite ? int32_t(turns * 1000) : 0, 0, "", 0 }, false, false, [&](WidgetObject& w) {
+            if (w.type != "Texture" || !finite) return false;
+            return w.turn[0] = turns, w.turn[1] = originX, w.turn[2] = originY, true;
+        });
+    }
     /// The table as it is told now, and as a later client's: longer, what follows being none of ours to call.
     struct
     {
         ext_drawing_api now;
         void (*later[10])();
-    } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel }, {} };
+    } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel, &DrawPicture, &DrawTurn }, {} };
 
     // ---- the interface ----
 
@@ -5202,6 +5231,41 @@ namespace
         CHECK(g_drawCalls.empty() && g_combatAsked == 0 && g_trapped == 0 && Count("] WARN: ") == 1 /* the name of drawn-a */ && FreeLibrary(g_dll));
     }
 
+    /// A client whose table ends before the pictures, or before the turns alone: the rest is served, these are refused and never
+    /// looked for past the end.
+    void DrawingFirst(bool pictures)
+    {
+        g_draws = true;
+        g_drawingApi.now.struct_size = pictures ? offsetof(ext_drawing_api, set_turn) : offsetof(ext_drawing_api, set_picture);
+        void (*const trap)() = &Trap;
+        if (!pictures) std::memcpy(&g_drawingApi.now.set_picture, &trap, sizeof trap);
+        std::memcpy(&g_drawingApi.now.set_turn, &trap, sizeof trap);
+        StageDrawn("drawn-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        const auto get = Export<const WXL_DrawingApi* (*)()>("drawn-a", "Test_Drawing");
+        CHECK(!Logged("host: no wxl.drawing") && get && get());
+        if (!get || !get()) return;
+        const WXL_DrawingApi& api = *get();
+        CHECK(api.Can(WXL_DRAWING_CLIPPING) && api.Can(WXL_DRAWING_LEVELS) && api.Can(WXL_DRAWING_SUB_LEVELS));
+        CHECK(!api.Can(WXL_DRAWING_PICTURES) == !pictures && !api.Can(WXL_DRAWING_TURNS));
+        BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
+        const uint64_t frame = MakeWidget("Frame", "Frame"), art = MakeWidget("", "Texture", frame);
+        const WXL_DrawingPicture whole = { sizeof whole, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0 };
+        CHECK(As("drawn-a", [&] {
+            CHECK(api.Clip(frame, 1) == WXL_DRAWING_DONE && api.SubLevel(art, 2) == WXL_DRAWING_DONE);
+            CHECK(api.Picture(art, &whole) == (pictures ? WXL_DRAWING_DONE : WXL_DRAWING_REFUSED) && api.Turn(art, 0.25f, 0, 0) == WXL_DRAWING_REFUSED);
+        }));
+        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged(pictures ? "taken back: 3 drawing requests" : "taken back: 2 drawing requests"));
+        Frames(2);
+        CHECK(At(frame).clip == 0 && At(art).subLevel == 0 && !At(art).picture);
+        g_stage(3);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
     void Drawing(bool longer)
     {
         g_draws = true;
@@ -5212,7 +5276,7 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5324,6 +5388,64 @@ namespace
             Frames(3);
             CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 0, 1), Line('l', high, 0, 4, 1) }));
             CHECK(At(held).clip == 0 && At(high).ties == 0 && At(high).level == 12000);
+        }
+
+        // ---- pictures and turns: looks, never blocked, and put back without waiting for a combat ----
+        {
+            const uint64_t held = newFrame(true), art = MakeWidget("", "Texture", held), shared = MakeWidget("", "Texture", held),
+                           whole = MakeWidget("", "Texture", held), text = MakeWidget("", "FontString", held);
+            CHECK(api.Can(WXL_DRAWING_PICTURES) && api.Can(WXL_DRAWING_TURNS) && !api.Can("picture"));
+            DrawnSince();
+            CHECK(As("drawn-i", [&] {
+                // Every member goes over; a caller of a later version has more, which is not looked at.
+                struct
+                {
+                    WXL_DrawingPicture known;
+                    uint32_t           later[4];
+                } longer = { { sizeof longer, WXL_PICTURE_REPEAT_Y, 0.5f, 0.125f, 0.25f, 0.75f, 1, 2, 3, 4, 0.5f, 0 }, { ~0u, ~0u, ~0u, ~0u } };
+                CHECK(api.Picture(art, &longer.known) == WXL_DRAWING_DONE && At(art).picture);
+                const ext_drawing_picture got = At(art).picture.value_or(ext_drawing_picture{});
+                CHECK(got.struct_size == sizeof got && got.flags == 2 && got.left == 0.5f && got.top == 0.125f && got.right == 0.25f && got.bottom == 0.75f);
+                CHECK(got.margin_left == 1 && got.margin_top == 2 && got.margin_right == 3 && got.margin_bottom == 4 && got.scale == 0.5f && got.zero == 0);
+                CHECK(api.Turn(art, 0.25f, -1, 2) == WXL_DRAWING_DONE && At(art).turn[0] == 0.25f && At(art).turn[1] == -1 && At(art).turn[2] == 2);
+                CHECK(DrawnSince() == (Lines{ Line('p', art, 1, 2, 1), Line('t', art, 250, 0, 1) }));
+
+                // Refused: what was there stays. A size below the first version and a flag of a later one are not even asked for.
+                WXL_DrawingPicture bad = { sizeof bad, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0 };
+                bad.structSize = sizeof bad - 4;
+                CHECK(api.Picture(art, &bad) == WXL_DRAWING_REFUSED);
+                bad.structSize = sizeof bad, bad.flags = 4;
+                CHECK(api.Picture(art, &bad) == WXL_DRAWING_REFUSED && DrawnSince() == none);
+                bad.flags = 0, bad.reserved = 1;
+                CHECK(api.Picture(art, &bad) == WXL_DRAWING_REFUSED);
+                bad.reserved = 0, bad.scale = 0;
+                CHECK(api.Picture(art, &bad) == WXL_DRAWING_REFUSED);
+                bad.scale = 1;
+                CHECK(api.Picture(text, &bad) == WXL_DRAWING_REFUSED && api.Picture(held, nullptr) == WXL_DRAWING_REFUSED);
+                CHECK(api.Turn(art, NAN, 0, 0) == WXL_DRAWING_REFUSED && api.Turn(art, INFINITY, 0, 0) == WXL_DRAWING_REFUSED && api.Turn(text, 0.5f, 0, 0) == WXL_DRAWING_REFUSED);
+                CHECK(At(art).picture && At(art).picture->flags == 2 && At(art).turn[0] == 0.25f);
+                api.Picture(shared, &bad), api.Turn(shared, 0.5f, 0, 0);
+                // Whole turns are the stock state: nothing to put back.
+                CHECK(api.Turn(whole, 0.5f, 0, 0) == WXL_DRAWING_DONE && api.Turn(whole, -3, 0, 0) == WXL_DRAWING_DONE);
+            }));
+            int answers = 1;
+            CHECK(OnThread([&] { answers = api.Picture(art, nullptr) + api.Turn(art, 0, 0, 0); }) && answers == 0 && g_drawWrong == 0);
+            // Another extension takes the turn of one; the picture of the other it gives back, and a whole turn holds nothing.
+            CHECK(As("drawn-a", [&] { api.Turn(art, 0.75f, 0, 0), api.Picture(shared, nullptr), api.Turn(shared, 2, 0, 0); }));
+            Fight(true);
+            const int notices = g_blocked;
+            CHECK(AskedBy(addon, "drawn-i", "picture", art, 4, 1) == "1.0" && AskedBy(addon, "drawn-i", "turn", shared, 125, 0) == "1.0");
+            CHECK(AskedBy(addon, "drawn-i", "no picture", shared, 0, 0) == "1.0" && AskedBy(addon, "drawn-i", "picture", text, 4, 1) == "0.0" && g_blocked == notices);
+            DrawnSince();
+            CHECK(!As("drawn-i", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-i' is disabled").find("taken back: 2 drawing requests") != std::string::npos);
+            CHECK(DrawnSince() == none);
+            Frames(1);
+            CHECK(DrawnSince() == (Lines{ Line('p', art, 0, 0, 1), Line('t', shared, 0, 0, 1) }));
+            CHECK(!At(art).picture && At(art).turn[0] == 0.75f && At(shared).turn[0] == 0);
+            const int asked = g_combatAsked;
+            Frames(3);
+            CHECK(DrawnSince() == none && g_combatAsked == asked); // nothing waits for the end of the combat
+            Fight(false);
         }
 
         // ---- two extensions on one thing: the last one holds ----
@@ -5439,7 +5561,8 @@ namespace
             CHECK(Logged("extensions: 'drawn-f' ends; taken back: 1 drawing requests") && DrawnSince() == none);
             PoisonTables();
             CHECK(api.Clip(last, 1) == WXL_DRAWING_REFUSED && api.Level(last, 1, 0) == WXL_DRAWING_REFUSED && api.SubLevel(last, 1) == WXL_DRAWING_REFUSED &&
-                  !api.Can(WXL_DRAWING_CLIPPING));
+                  !api.Can(WXL_DRAWING_CLIPPING) && !api.Can(WXL_DRAWING_PICTURES) && !api.Can(WXL_DRAWING_TURNS) &&
+                  api.Picture(last, nullptr) == WXL_DRAWING_REFUSED && api.Turn(last, 0, 0, 0) == WXL_DRAWING_REFUSED);
             Frames(2);
             g_stop();
             CHECK(g_trapped == 0 && g_drawWrong == 0 && FreeLibrary(g_dll));
@@ -6629,6 +6752,8 @@ int main(int argc, char** argv)
     else if (mode == "dbc-given") skipped = Tables(given, true);
     else if (mode == "drawing") Drawing(false);
     else if (mode == "drawing-longer") Drawing(true);
+    else if (mode == "drawing-first") DrawingFirst(false);
+    else if (mode == "drawing-turnless") DrawingFirst(true);
     else if (mode == "drawing-short") DrawingNone(true);
     else if (mode == "drawing-none") DrawingNone(false);
     else if (mode == "given") skipped = Given(given);

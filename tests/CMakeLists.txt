@@ -201,7 +201,8 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      entities-client-fault refused missing older settings storage storage-end storage-older
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
                      progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
-                     xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-short drawing-none given)
+                     xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-short drawing-none
+                     given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
                 set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")

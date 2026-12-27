@@ -326,6 +326,17 @@ extern "C"
         const char* (*text)(const void* table, uint32_t place, uint32_t column);
     };
 
+    /// What a texture shows of its file, for "drawing".
+    struct ext_drawing_picture
+    {
+        uint32_t struct_size;
+        uint32_t flags;
+        float left, top, right, bottom;                             ///< 0 to 1
+        float margin_left, margin_top, margin_right, margin_bottom; ///< in pixels of the file
+        float    scale;                                             ///< units of the interface for one of them
+        uint32_t zero;
+    };
+
     /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
     /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
     /// table grows at its end, by groups of functions that come whole.
@@ -337,6 +348,9 @@ extern "C"
         int (*set_clip)(uint64_t frame, uint32_t flags);
         int (*set_level)(uint64_t frame, int32_t level, uint32_t flags);
         int (*set_sub_level)(uint64_t region, int32_t sub_level);
+        // A client may end before these.
+        int (*set_picture)(uint64_t texture, const ext_drawing_picture* picture);
+        int (*set_turn)(uint64_t texture, float turns, float origin_x, float origin_y);
     };
 }
 
@@ -367,8 +381,11 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
-static_assert(sizeof(ext_drawing_api) == 40 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
-              offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32);
+static_assert(sizeof(ext_drawing_api) == 56 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+              offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
+              offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48);
+static_assert(sizeof(ext_drawing_picture) == 48 && offsetof(ext_drawing_picture, left) == 8 &&
+              offsetof(ext_drawing_picture, margin_left) == 24 && offsetof(ext_drawing_picture, scale) == 40);
 
 namespace wxl::host::client
 {
@@ -396,6 +413,7 @@ namespace wxl::host::client
     constexpr int      kDrawDone = 1, kDrawRefused = 0, kDrawBlocked = -1;
     constexpr uint32_t kClipChildren = 1, kClipOwn = 2, kClipMouse = 4;
     constexpr uint32_t kLevelFixed = 1, kStrataFixed = 2, kLevelKeep = 4;
+    constexpr uint32_t kPictureRepeatX = 1, kPictureRepeatY = 2;
     /// The bit of ext_drawing_api::can that tells a combat; bit 1 is another thing, the files of the player.
     constexpr uint32_t kDrawingHeld = 2;
 
@@ -476,7 +494,8 @@ namespace wxl::host::client
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
-        g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion);
+        // Taken without its last two functions too: drawing::HasPictures and drawing::HasTurns say which.
+        g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
@@ -1637,6 +1656,8 @@ namespace wxl::host::client
 
         /// Whether the client can clip, order and level: these came together.
         inline bool HasOrder() { return g_drawing != nullptr; }
+        inline bool HasPictures() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_turn); }
+        inline bool HasTurns() { return g_drawing && g_drawing->struct_size >= sizeof(ext_drawing_api); }
 
         /// Whether the client holds its protected frames now: a combat, as a script would be told.
         inline bool ProtectedHeld()
@@ -1668,6 +1689,20 @@ namespace wxl::host::client
             if (!g_drawing) return kDrawRefused;
             const Into into;
             return g_drawing->set_sub_level(region, subLevel);
+        }
+        /// Null: the coordinates of the scripts. Allowed at any time, whatever the taint, as SetTurn.
+        inline int SetPicture(uint64_t texture, const ext_drawing_picture* picture)
+        {
+            if (!HasPictures()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_picture(texture, picture);
+        }
+        /// Whole turns are the stock state.
+        inline int SetTurn(uint64_t texture, float turns, float originX, float originY)
+        {
+            if (!HasTurns()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_turn(texture, turns, originX, originY);
         }
     }
 }

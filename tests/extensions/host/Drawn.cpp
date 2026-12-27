@@ -45,6 +45,11 @@ namespace
         if (!std::strcmp(what, "clip")) answer.number = g_drawing->Clip(widget, flags);
         if (!std::strcmp(what, "level")) answer.number = g_drawing->Level(widget, number, flags);
         if (!std::strcmp(what, "sub-level")) answer.number = g_drawing->SubLevel(widget, number);
+        // The number is a border in pixels, the turn thousandths of one.
+        const WXL_DrawingPicture picture = { sizeof picture, flags, 0, 0, 1, 1, float(number), float(number), float(number), float(number), 1, 0 };
+        if (!std::strcmp(what, "picture")) answer.number = g_drawing->Picture(widget, &picture);
+        if (!std::strcmp(what, "no picture")) answer.number = g_drawing->Picture(widget, nullptr);
+        if (!std::strcmp(what, "turn")) answer.number = g_drawing->Turn(widget, float(number) / 1000, 0.5f, 0.5f);
         if (!std::strcmp(what, "fault"))
         {
             g_drawing->Clip(widget, flags);

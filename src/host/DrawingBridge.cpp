@@ -31,6 +31,8 @@
 #include "wxl/abi/Drawing.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -48,8 +50,11 @@ namespace
                   client::kDrawBlocked == WXL_DRAWING_BLOCKED);
     static_assert(client::kClipChildren == WXL_CLIP_CHILDREN && client::kClipOwn == WXL_CLIP_OWN && client::kClipMouse == WXL_CLIP_MOUSE);
     static_assert(client::kLevelFixed == WXL_LEVEL_FIXED && client::kStrataFixed == WXL_STRATA_FIXED);
+    static_assert(client::kPictureRepeatX == WXL_PICTURE_REPEAT_X && client::kPictureRepeatY == WXL_PICTURE_REPEAT_Y);
 
-    enum class Kind : uint32_t { Clip, Level, SubLevel };
+    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn };
+    /// What the client refuses a script in combat, on a protected frame. The rest is a look, set and put back at any time.
+    bool Waits(Kind kind) { return kind == Kind::Clip || kind == Kind::Level; }
     using Thing = std::pair<WXL_Widget, Kind>;
 
     /// Something the client did for an extension that is not the stock state.
@@ -120,6 +125,8 @@ namespace
         if (!Allowed("Can") || !what) return 0;
         for (const char* known : { WXL_DRAWING_CLIPPING, WXL_DRAWING_LEVELS, WXL_DRAWING_SUB_LEVELS })
             if (!std::strcmp(what, known)) return cd::HasOrder() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_PICTURES)) return cd::HasPictures() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_TURNS)) return cd::HasTurns() ? 1 : 0;
         return 0;
     }
 
@@ -141,6 +148,27 @@ namespace
     {
         if (!Allowed("SubLevel")) return WXL_DRAWING_REFUSED;
         return Settle(cd::SetSubLevel(region, subLevel), region, Kind::SubLevel, subLevel == 0);
+    }
+
+    /// The size of the struct in the first version: what a caller left out of it since would be stock.
+    constexpr uint32_t kPictureFirst = offsetof(WXL_DrawingPicture, reserved) + sizeof(uint32_t);
+
+    int __cdecl ApiPicture(WXL_Widget texture, const WXL_DrawingPicture* picture)
+    {
+        if (!Allowed("Picture")) return WXL_DRAWING_REFUSED;
+        if (!picture) return Settle(cd::SetPicture(texture, nullptr), texture, Kind::Picture, true);
+        if (picture->structSize < kPictureFirst || picture->flags & ~(WXL_PICTURE_REPEAT_X | WXL_PICTURE_REPEAT_Y)) return WXL_DRAWING_REFUSED;
+        const ext_drawing_picture asked = {
+            sizeof(ext_drawing_picture), picture->flags, picture->left, picture->top, picture->right, picture->bottom,
+            picture->marginLeft, picture->marginTop, picture->marginRight, picture->marginBottom, picture->scale, picture->reserved,
+        };
+        return Settle(cd::SetPicture(texture, &asked), texture, Kind::Picture, false);
+    }
+
+    int __cdecl ApiTurn(WXL_Widget texture, float turns, float originX, float originY)
+    {
+        if (!Allowed("Turn")) return WXL_DRAWING_REFUSED;
+        return Settle(cd::SetTurn(texture, turns, originX, originY), texture, Kind::Turn, turns == std::floor(turns));
     }
 
     // ---- the end of an extension ----------------------------------------------------------------------------------------
@@ -166,8 +194,15 @@ namespace
     int PutBack(const Thing& thing)
     {
         const auto [widget, kind] = thing;
-        if (kind == Kind::Clip) return cd::SetClip(widget, 0);
-        return kind == Kind::Level ? cd::KeepLevel(widget, 0) : cd::SetSubLevel(widget, 0);
+        switch (kind)
+        {
+            case Kind::Clip: return cd::SetClip(widget, 0);
+            case Kind::Level: return cd::KeepLevel(widget, 0);
+            case Kind::SubLevel: return cd::SetSubLevel(widget, 0);
+            case Kind::Picture: return cd::SetPicture(widget, nullptr);
+            case Kind::Turn: return cd::SetTurn(widget, 0, 0, 0);
+        }
+        return client::kDrawRefused;
     }
 
     void PutBackEnded()
@@ -181,13 +216,13 @@ namespace
         {
             if (!Ending(thing)) continue;
             // Refused: the widget is gone, and all that was set on it.
-            if ((thing.second != Kind::SubLevel && held) || PutBack(thing) == client::kDrawBlocked) g_ended = true;
+            if ((held && Waits(thing.second)) || PutBack(thing) == client::kDrawBlocked) g_ended = true;
             else if (Ending(thing)) g_held.erase(thing);
         }
     }
 
     const WXL_DrawingApi g_api = {
-        sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel,
+        sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel, &ApiPicture, &ApiTurn,
     };
 }
 

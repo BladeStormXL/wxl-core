@@ -31,7 +31,8 @@ the client, through `wxl.xml` the words of the interface files, when the client 
 themselves before they are loaded, when it tells each one it reads, through `wxl.character-look` the retail choices of
 the characters when the client draws them, through `wxl.dbc` the rows of the game's own tables, when the client gives
 them, and through `wxl.drawing` what the client can draw for the interface beside its own methods, when it can: frames that
-cut what they hold, levels, an order inside a layer. The hooks, the patches and everything under `src/client` stay the
+cut what they hold, levels, an order inside a layer, borders of a texture that do not stretch, textures that are turned. The
+hooks, the patches and everything under `src/client` stay the
 32-bit client's.
 
 Documentation: wxl_docs/core
