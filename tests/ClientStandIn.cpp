@@ -55,8 +55,9 @@
 //            request that was blocked, two extensions on one thing, a fault in the middle of a script, the end of an extension in
 //            a combat then out of it, a reload, many widgets made and lost
 //   drawing-first, drawing-turnless, drawing-maskless, drawing-effectless, drawing-ownless, drawing-animationless,
-//   drawing-groupless  a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
-//            set_animation, set_group_end: what is there is served, and the last two together or not at all
+//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless  a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
+//            set_animation, set_group_end, set_text, set_look, set_scale: what is there is served, the animations and the ends of
+//            groups together or not at all
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
@@ -473,6 +474,9 @@ namespace
         bool                              ownOff = false;
         std::optional<ext_drawing_animation> change; ///< of an animation
         uint32_t                             end = 0; ///< of a group
+        std::optional<ext_drawing_text>      text;
+        uint32_t                             look = 0;
+        float                                ownScale = 1;
     };
     std::deque<WidgetObject> g_widgetObjects; ///< a handle is a place plus one, never given again
 
@@ -1105,7 +1109,7 @@ namespace
                (c.taint.empty() ? "" : "@" + c.taint) + " = " + std::to_string(c.answer);
     }
 
-    enum DrawKind { kRegions, kFrames, kAnimations, kGroups };
+    enum DrawKind { kRegions, kFrames, kAnimations, kGroups, kWidgets };
     int DrawJudge(DrawCall call, DrawKind kind, bool holds, const std::function<bool(WidgetObject&)>& does)
     {
         if (GetCurrentThreadId() != g_mainThread) return ++g_drawWrong, 0;
@@ -1113,9 +1117,10 @@ namespace
         WidgetObject* object = WidgetOf(call.widget);
         const bool    drawn  = object && (object->type == "Texture" || object->type == "FontString");
         const char*   type   = kind == kFrames ? "Frame" : kind == kAnimations ? "Animation" : "AnimationGroup";
-        if (!object || (kind == kRegions ? !drawn : !WidgetIsType(call.widget, type))) call.answer = 0;
+        const auto*   parent = drawn ? WidgetOf(object->parent) : nullptr; // of a texture or a text its frame counts
+        if (!object || (kind == kRegions ? !drawn : kind == kWidgets ? !drawn && !WidgetIsType(call.widget, "Frame") : !WidgetIsType(call.widget, type))) call.answer = 0;
         // As the client's own methods: in combat, on a protected frame, for what an addon's code asks.
-        else if (holds && object->isProtected && g_combat && g_taint) call.answer = -1, ++g_blocked;
+        else if (holds && (object->isProtected || (parent && parent->isProtected)) && g_combat && g_taint) call.answer = -1, ++g_blocked;
         else call.answer = does(*object) ? 1 : 0;
         g_drawCalls.push_back(call);
         return call.answer;
@@ -1232,13 +1237,40 @@ namespace
     {
         return DrawJudge(DrawCall{ 'g', group, 0, flags, "", 0 }, kGroups, false, [&](WidgetObject& w) { return flags > 1 ? false : (w.end = flags, true); });
     }
+    /// Told as number 1 with the lines, or 0 for none.
+    int DrawWords(uint64_t string, const ext_drawing_text* text)
+    {
+        return DrawJudge(DrawCall{ 'x', string, text ? 1 : 0, text ? text->max_lines : 0, "", 0 }, kRegions, false, [&](WidgetObject& w) {
+            if (w.type != "FontString") return false;
+            if (!text) return w.text.reset(), true;
+            const ext_drawing_text& t = *text;
+            if (t.struct_size != sizeof t || t.flags || !(t.scale >= 0.01f && t.scale <= 100) || t.fade_start < -1 || t.fade_start > 100000) return false;
+            if (t.fade_length < (t.fade_start >= 0 ? 1 : 0)) return false;
+            return w.text = t, true;
+        });
+    }
+    int DrawLook(uint64_t widget, uint32_t flags)
+    {
+        const WidgetObject* const object = WidgetOf(widget);
+        const bool region = object && (object->type == "Texture" || object->type == "FontString"), known = !(flags & ~(region ? 5u : 3u));
+        return DrawJudge(DrawCall{ 'k', widget, 0, flags, "", 0 }, kWidgets, known && object && (object->look ^ flags) & 2,
+                         [&](WidgetObject& w) { return known ? (w.look = flags, true) : false; });
+    }
+    /// Told in thousandths.
+    int DrawScale(uint64_t region, float scale)
+    {
+        const bool known = scale >= 0.01f && scale <= 100;
+        return DrawJudge(DrawCall{ 'z', region, known ? int32_t(std::lround(scale * 1000)) : 0, 0, "", 0 }, kRegions, known,
+                         [&](WidgetObject& w) { return known ? (w.ownScale = scale, true) : false; });
+    }
     /// The table as it is told now, and as a later client's: longer, what follows being none of ours to call.
     struct
     {
         ext_drawing_api now;
         void (*later[10])();
     } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel, &DrawPicture, &DrawTurn,
-                         &DrawMasks, &DrawEffect, &DrawOwn, &DrawAnimation, &DrawGroupEnd }, {} };
+                         &DrawMasks, &DrawEffect, &DrawOwn, &DrawAnimation, &DrawGroupEnd,
+                         &DrawWords, &DrawLook, &DrawScale }, {} };
 
     // ---- the interface ----
 
@@ -5312,7 +5344,8 @@ namespace
             std::memcpy(reinterpret_cast<char*>(&g_drawingApi.now) + at, &trap, sizeof trap);
         const bool pictures = size > offsetof(ext_drawing_api, set_picture), turns = size > offsetof(ext_drawing_api, set_turn),
                    masks = size > offsetof(ext_drawing_api, set_masks), effects = size > offsetof(ext_drawing_api, set_effect),
-                   own = size > offsetof(ext_drawing_api, set_own_drawing);
+                   own = size > offsetof(ext_drawing_api, set_own_drawing), animations = size > offsetof(ext_drawing_api, set_group_end),
+                   texts = size > offsetof(ext_drawing_api, set_text), looks = size > offsetof(ext_drawing_api, set_look);
         StageDrawn("drawn-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
@@ -5324,10 +5357,12 @@ namespace
         CHECK(api.Can(WXL_DRAWING_CLIPPING) && api.Can(WXL_DRAWING_LEVELS) && api.Can(WXL_DRAWING_SUB_LEVELS));
         CHECK(!api.Can(WXL_DRAWING_PICTURES) == !pictures && !api.Can(WXL_DRAWING_TURNS) == !turns);
         CHECK(!api.Can(WXL_DRAWING_MASKS) == !masks && !api.Can(WXL_DRAWING_EFFECTS) == !effects && !api.Can(WXL_DRAWING_OWN_DRAWING) == !own &&
-              !api.Can(WXL_DRAWING_ANIMATIONS));
+              !api.Can(WXL_DRAWING_ANIMATIONS) == !animations);
+        CHECK(!api.Can(WXL_DRAWING_TEXT) == !texts && !api.Can(WXL_DRAWING_LOOKS) == !looks && !api.Can(WXL_DRAWING_SCALE));
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
         const uint64_t frame = MakeWidget("Frame", "Frame"), art = MakeWidget("", "Texture", frame), over = MakeWidget("", "Texture", frame),
-                       bar = MakeWidget("", "StatusBar", frame), group = MakeWidget("", "AnimationGroup", frame), moves = MakeWidget("", "Alpha", group);
+                       bar = MakeWidget("", "StatusBar", frame), group = MakeWidget("", "AnimationGroup", frame), moves = MakeWidget("", "Alpha", group),
+                       words = MakeWidget("", "FontString", frame);
         const auto     done = [](bool there) { return there ? WXL_DRAWING_DONE : WXL_DRAWING_REFUSED; };
         const WXL_DrawingMask   mask = { sizeof mask, 0, 0, 0, over };
         const WXL_DrawingEffect grey = { sizeof grey, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
@@ -5336,15 +5371,19 @@ namespace
             CHECK(api.Clip(frame, 1) == WXL_DRAWING_DONE && api.SubLevel(art, 2) == WXL_DRAWING_DONE);
             CHECK(api.Picture(art, &whole) == done(pictures) && api.Turn(art, 0.25f, 0, 0) == done(turns));
             CHECK(api.Masks(art, &mask, 1) == done(masks) && api.Effect(art, &grey) == done(effects) && api.OwnDrawing(bar, 0) == done(own));
-            // Half of the last two is none of them.
+            // Half of the two is none of them.
             const WXL_DrawingAnimation fade = { sizeof fade, WXL_ANIMATE_ALPHA, 0, {}, { 1 }, 0, 0, 0, 0, 0, 0 };
             DrawnSince();
-            CHECK(api.Animation(moves, &fade) == WXL_DRAWING_REFUSED && api.Animation(moves, nullptr) == WXL_DRAWING_REFUSED &&
-                  api.GroupEnd(group, 1) == WXL_DRAWING_REFUSED && api.GroupEnd(group, 0) == WXL_DRAWING_REFUSED && DrawnSince().empty());
+            CHECK(api.Animation(moves, nullptr) == done(animations) && api.Animation(moves, &fade) == done(animations) &&
+                  api.GroupEnd(group, 0) == done(animations) && api.GroupEnd(group, 1) == done(animations) && DrawnSince().empty() == !animations);
+            const WXL_DrawingText two = { sizeof two, 2, 1, -1, 0, 0 };
+            CHECK(api.Text(words, nullptr) == done(texts) && api.Text(words, &two) == done(texts) && api.Look(art, 0) == done(looks) && api.Look(art, 1) == done(looks));
+            CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 2) == WXL_DRAWING_REFUSED && api.Scale(art, 1) == WXL_DRAWING_REFUSED && DrawnSince().empty());
         }));
-        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects + own) + " drawing requests"));
+        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects + own + 2 * animations + texts + looks) + " drawing requests"));
         Frames(2);
         CHECK(At(frame).clip == 0 && At(art).subLevel == 0 && !At(art).picture && At(art).turn[0] == 0 && At(art).masks.empty() && !At(art).effect && !At(bar).ownOff);
+        CHECK(!At(moves).change && At(group).end == 0 && !At(words).text && At(art).look == 0);
         g_stage(3);
         PoisonTables();
         g_stop();
@@ -5361,7 +5400,7 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5812,6 +5851,124 @@ namespace
             DrawnSince();
         }
 
+        // ---- texts, looks and scales: a flat frame and a scale are blocked and wait, the rest is a look ----
+        {
+            CHECK(api.Can(WXL_DRAWING_TEXT) && api.Can(WXL_DRAWING_LOOKS) && api.Can(WXL_DRAWING_SCALE) && !api.Can("look") && !api.Can("texts"));
+            const uint64_t held = newFrame(true), plain = newFrame(false), art = MakeWidget("", "Texture", held), text = MakeWidget("", "FontString", held),
+                           moves = MakeWidget("", "Alpha", art), gone = MakeWidget("", "FontString", held);
+            const uint64_t words[] = { MakeWidget("", "FontString", held), MakeWidget("", "FontString", held), MakeWidget("", "FontString", held) }; // see the refusals
+            const uint64_t looks[] = { MakeWidget("", "Texture", held), newFrame(false) }, scaled = MakeWidget("", "Texture", held);
+            const WXL_DrawingText two = { sizeof two, 2, 1.5f, 10, 5, 0 };
+            g_widgetObjects[size_t(gone - 1)].alive = false;
+            DrawnSince();
+            CHECK(As("drawn-m", [&] {
+                struct
+                {
+                    WXL_DrawingText known;
+                    uint32_t        later[4];
+                } longer = { two, { ~0u, ~0u, ~0u, ~0u } };
+                longer.known.structSize = sizeof longer;
+                CHECK(api.Text(text, &longer.known) == WXL_DRAWING_DONE && At(text).text);
+                const ext_drawing_text got = At(text).text.value_or(ext_drawing_text{});
+                CHECK(got.struct_size == sizeof got && got.max_lines == 2 && got.scale == 1.5f && got.fade_start == 10 && got.fade_length == 5 && got.flags == 0);
+                CHECK(api.Text(text, nullptr) == WXL_DRAWING_DONE && !At(text).text && api.Text(text, &two) == WXL_DRAWING_DONE);
+                CHECK(api.Look(plain, WXL_LOOK_OWN_ALPHA | WXL_LOOK_FLAT) == WXL_DRAWING_DONE && At(plain).look == 3 && api.Look(plain, 0) == WXL_DRAWING_DONE && At(plain).look == 0);
+                CHECK(api.Look(art, WXL_LOOK_OWN_ALPHA | WXL_LOOK_WHOLE_PIXELS) == WXL_DRAWING_DONE && At(art).look == 5 && api.Look(text, 4) == WXL_DRAWING_DONE);
+                CHECK(api.Scale(art, 0.25f) == WXL_DRAWING_DONE && At(art).ownScale == 0.25f && api.Scale(text, 100) == WXL_DRAWING_DONE && api.Scale(text, 1) == WXL_DRAWING_DONE);
+                CHECK(DrawnSince() == (Lines{ Line('x', text, 1, 2, 1), Line('x', text, 0, 0, 1), Line('x', text, 1, 2, 1), Line('k', plain, 0, 3, 1), Line('k', plain, 0, 0, 1),
+                                              Line('k', art, 0, 5, 1), Line('k', text, 0, 4, 1), Line('z', art, 250, 0, 1), Line('z', text, 100000, 0, 1), Line('z', text, 1000, 0, 1) }));
+
+                // A refusal does not forget what is held: nothing is set on these again, and the end puts them back. By a size, a flag, the client.
+                WXL_DrawingText wrong[3] = { two, two, two };
+                wrong[0].structSize = sizeof two - 4, wrong[1].flags = 1, wrong[2].fadeLength = 0;
+                for (int i = 0; i < 3; ++i) CHECK(api.Text(words[i], &two) == WXL_DRAWING_DONE);
+                CHECK(api.Look(looks[0], 1) == WXL_DRAWING_DONE && api.Look(looks[1], 1) == WXL_DRAWING_DONE && api.Scale(scaled, 2) == WXL_DRAWING_DONE);
+                DrawnSince();
+                CHECK(api.Text(words[0], &wrong[0]) == WXL_DRAWING_REFUSED && api.Text(words[1], &wrong[1]) == WXL_DRAWING_REFUSED && api.Look(looks[0], 8) == WXL_DRAWING_REFUSED && DrawnSince() == none);
+                CHECK(api.Text(words[2], &wrong[2]) == WXL_DRAWING_REFUSED && api.Look(looks[1], WXL_LOOK_WHOLE_PIXELS) == WXL_DRAWING_REFUSED && api.Look(looks[0], WXL_LOOK_FLAT) == WXL_DRAWING_REFUSED);
+                for (const float bad : { 0.0f, -1.0f, 101.0f, NAN }) CHECK(api.Scale(scaled, bad) == WXL_DRAWING_REFUSED);
+                for (const uint64_t dead : { uint64_t(0), gone, uint64_t(1) << 40, moves })
+                    CHECK(api.Text(dead, &two) == WXL_DRAWING_REFUSED && api.Text(dead, nullptr) == WXL_DRAWING_REFUSED && api.Look(dead, 1) == WXL_DRAWING_REFUSED && api.Scale(dead, 2) == WXL_DRAWING_REFUSED);
+                CHECK(api.Text(art, &two) == WXL_DRAWING_REFUSED && api.Text(held, &two) == WXL_DRAWING_REFUSED && api.Scale(held, 2) == WXL_DRAWING_REFUSED);
+                CHECK(At(words[2]).text && At(looks[0]).look == 1 && At(looks[1]).look == 1 && At(scaled).ownScale == 2);
+            }));
+            int answers = 1;
+            CHECK(OnThread([&] { answers = api.Text(text, nullptr) + api.Look(art, 0) + api.Scale(art, 1) + api.Can(WXL_DRAWING_LOOKS); }) && answers == 0 && g_drawWrong == 0);
+
+            // An addon in a combat: a flat frame, made or taken away, and a scale are blocked on what is protected, and then nothing is done.
+            const uint64_t flat = newFrame(true), other = newFrame(true), high = newFrame(false), lost = newFrame(false);
+            const uint64_t taken = MakeWidget("", "Texture", plain), size = MakeWidget("", "FontString", plain);
+            CHECK(As("drawn-m", [&] {
+                CHECK(api.Look(flat, 3) == WXL_DRAWING_DONE && api.Look(other, 2) == WXL_DRAWING_DONE && api.Look(high, 3) == WXL_DRAWING_DONE && api.Look(lost, 3) == WXL_DRAWING_DONE);
+                CHECK(api.Scale(taken, 3) == WXL_DRAWING_DONE && api.Scale(size, 4) == WXL_DRAWING_DONE);
+            }));
+            Fight(true);
+            int notices = g_blocked;
+            CHECK(AskedBy(addon, "drawn-m", "look", held, 0, 3) == "-1.0" && AskedBy(addon, "drawn-m", "look", flat, 0, 1) == "-1.0" && AskedBy(addon, "drawn-m", "look", flat, 0, 0) == "-1.0");
+            CHECK(AskedBy(addon, "drawn-m", "scale", art, 2000, 0) == "-1.0" && AskedBy(addon, "drawn-m", "scale", scaled, 1000, 0) == "-1.0" && g_blocked == notices + 5);
+            CHECK(At(held).look == 0 && At(flat).look == 3 && At(art).ownScale == 0.25f && At(scaled).ownScale == 2);
+            // The rest is a look, on the same frames; and what is not protected is free.
+            CHECK(AskedBy(addon, "drawn-m", "look", held, 0, 1) == "1.0" && AskedBy(addon, "drawn-m", "look", flat, 0, 2) == "1.0" && AskedBy(addon, "drawn-m", "look", flat, 0, 3) == "1.0");
+            CHECK(AskedBy(addon, "drawn-m", "text", text, 1, 3) == "1.0" && At(text).text->max_lines == 3 && AskedBy(addon, "drawn-m", "look", art, 0, 1) == "1.0");
+            CHECK(AskedBy(addon, "drawn-m", "scale", size, 5000, 0) == "1.0" && AskedBy(addon, "drawn-m", "look", high, 0, 3) == "1.0" && g_blocked == notices + 5);
+
+            // A fault in the combat. At the next frame the looks go, the flat ones but for that; those and the scales wait on every frame.
+            DrawnSince();
+            CHECK(!As("drawn-m", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-m' is disabled").find("taken back: 17 drawing requests") != std::string::npos);
+            CHECK(DrawnSince() == none);
+            g_widgetObjects[size_t(lost - 1)].alive = false;
+            int asked = g_combatAsked;
+            Frames(1);
+            CHECK(DrawnSince() == (Lines{ Line('k', held, 0, 0, 1), Line('k', art, 0, 0, 1), Line('x', text, 0, 0, 1), Line('k', text, 0, 0, 1), Line('x', words[0], 0, 0, 1), Line('x', words[1], 0, 0, 1),
+                                          Line('x', words[2], 0, 0, 1), Line('k', looks[0], 0, 0, 1), Line('k', looks[1], 0, 0, 1), Line('k', flat, 0, 2, 1), Line('k', high, 0, 2, 1), Line('k', lost, 0, 2, 0) }));
+            CHECK(At(flat).look == 2 && At(other).look == 2 && At(high).look == 2 && At(art).ownScale == 0.25f && At(size).ownScale == 5);
+            Frames(4);
+            CHECK(DrawnSince() == none && g_combatAsked == asked + 5);
+            // Meanwhile another takes the place of two of them, and is blocked on a third, which waits as before.
+            CHECK(AskedBy(addon, "drawn-n", "look", high, 0, 1) == "1.0" && AskedBy(addon, "drawn-n", "scale", taken, 7000, 0) == "1.0" && AskedBy(addon, "drawn-n", "look", flat, 0, 1) == "-1.0");
+            DrawnSince();
+            Fight(false);
+            Frames(1);
+            CHECK(DrawnSince() == (Lines{ Line('z', art, 1000, 0, 1), Line('z', scaled, 1000, 0, 1), Line('k', flat, 0, 0, 1), Line('k', other, 0, 0, 1), Line('z', size, 1000, 0, 1) }));
+            CHECK(At(flat).look == 0 && At(high).look == 1 && At(taken).ownScale == 7);
+            asked = g_combatAsked;
+            Frames(3);
+            CHECK(DrawnSince() == none && g_combatAsked == asked);
+
+            // ---- the flags of one look by two extensions: the last one holds all of them, and out of a combat nothing waits ----
+            const uint64_t both = newFrame(false), mine = newFrame(true), line = MakeWidget("", "FontString", mine);
+            CHECK(As("drawn-n", [&] { api.Look(both, WXL_LOOK_FLAT), api.Look(mine, 3), api.Scale(line, 2), api.Text(line, &two); }));
+            CHECK(As("drawn-a", [&] { CHECK(api.Look(both, WXL_LOOK_OWN_ALPHA) == WXL_DRAWING_DONE && At(both).look == 1 && api.Look(high, 2) == WXL_DRAWING_DONE && api.Scale(taken, 8) == WXL_DRAWING_DONE); }));
+            DrawnSince();
+            CHECK(!As("drawn-n", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-n' is disabled").find("taken back: 3 drawing requests") != std::string::npos);
+            Frames(1);
+            CHECK(DrawnSince() == (Lines{ Line('k', mine, 0, 0, 1), Line('x', line, 0, 0, 1), Line('z', line, 1000, 0, 1) }));
+            CHECK(At(both).look == 1 && At(high).look == 2 && At(taken).ownScale == 8 && At(mine).look == 0 && At(line).ownScale == 1 && !At(line).text);
+
+            // Many of them, made and lost.
+            g_aliveAsked = 0;
+            const uint64_t stays = MakeWidget("", "FontString", plain);
+            CHECK(As("drawn-o", [&] {
+                CHECK(api.Text(stays, &two) == WXL_DRAWING_DONE);
+                for (int i = 0; i < 4000; ++i)
+                {
+                    const uint64_t passing = MakeWidget("", "FontString", plain);
+                    CHECK(api.Text(passing, &two) == WXL_DRAWING_DONE && api.Look(passing, 1) == WXL_DRAWING_DONE && api.Scale(passing, 2) == WXL_DRAWING_DONE);
+                    g_widgetObjects.back().alive = false;
+                }
+            }));
+            CHECK(g_aliveAsked < 3 * 12001);
+            CHECK(!As("drawn-o", [] { *g_absent = 1; }));
+            const std::string said = LineWith("extensions: 'drawn-o' is disabled");
+            const size_t      at   = said.find("taken back: ");
+            const int         left = at == std::string::npos ? -1 : std::atoi(said.c_str() + at + 12);
+            std::printf("12001 texts, looks and scales set, %d still held at the end, %d looks for a widget\n", left, g_aliveAsked);
+            CHECK(left >= 1 && left <= 512);
+            Frames(1);
+            CHECK(!At(stays).text);
+            DrawnSince();
+        }
+
         // ---- two extensions on one thing: the last one holds ----
         {
             const uint64_t both = newFrame(false), taken = newFrame(false), art = MakeWidget("", "Texture", both);
@@ -5930,6 +6087,8 @@ namespace
             CHECK(!api.Can(WXL_DRAWING_MASKS) && !api.Can(WXL_DRAWING_EFFECTS) && !api.Can(WXL_DRAWING_OWN_DRAWING) && api.Masks(last, nullptr, 0) == WXL_DRAWING_REFUSED &&
                   api.Effect(last, nullptr) == WXL_DRAWING_REFUSED && api.OwnDrawing(last, 1) == WXL_DRAWING_REFUSED);
             CHECK(!api.Can(WXL_DRAWING_ANIMATIONS) && api.Animation(last, nullptr) == WXL_DRAWING_REFUSED && api.GroupEnd(last, 0) == WXL_DRAWING_REFUSED);
+            CHECK(!api.Can(WXL_DRAWING_TEXT) && !api.Can(WXL_DRAWING_LOOKS) && !api.Can(WXL_DRAWING_SCALE) && api.Text(last, nullptr) == WXL_DRAWING_REFUSED &&
+                  api.Look(last, 0) == WXL_DRAWING_REFUSED && api.Scale(last, 1) == WXL_DRAWING_REFUSED);
             Frames(2);
             g_stop();
             CHECK(g_trapped == 0 && g_drawWrong == 0 && FreeLibrary(g_dll));
@@ -7126,6 +7285,9 @@ int main(int argc, char** argv)
     else if (mode == "drawing-ownless") DrawingFirst(offsetof(ext_drawing_api, set_own_drawing));
     else if (mode == "drawing-animationless") DrawingFirst(offsetof(ext_drawing_api, set_animation));
     else if (mode == "drawing-groupless") DrawingFirst(offsetof(ext_drawing_api, set_group_end));
+    else if (mode == "drawing-textless") DrawingFirst(offsetof(ext_drawing_api, set_text));
+    else if (mode == "drawing-lookless") DrawingFirst(offsetof(ext_drawing_api, set_look));
+    else if (mode == "drawing-scaleless") DrawingFirst(offsetof(ext_drawing_api, set_scale));
     else if (mode == "drawing-short") DrawingNone(true);
     else if (mode == "drawing-none") DrawingNone(false);
     else if (mode == "given") skipped = Given(given);

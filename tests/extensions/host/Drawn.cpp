@@ -61,6 +61,11 @@ namespace
         if (!std::strcmp(what, "animate")) answer.number = g_drawing->Animation(widget, &change);
         if (!std::strcmp(what, "no animation")) answer.number = g_drawing->Animation(widget, nullptr);
         if (!std::strcmp(what, "group end")) answer.number = g_drawing->GroupEnd(widget, flags);
+        // The flags are the lines, the number of a scale thousandths.
+        const WXL_DrawingText text = { sizeof text, flags, 1, -1, 0, 0 };
+        if (!std::strcmp(what, "text")) answer.number = g_drawing->Text(widget, &text);
+        if (!std::strcmp(what, "look")) answer.number = g_drawing->Look(widget, flags);
+        if (!std::strcmp(what, "scale")) answer.number = g_drawing->Scale(widget, float(number) / 1000);
         if (!std::strcmp(what, "fault"))
         {
             g_drawing->Clip(widget, flags);

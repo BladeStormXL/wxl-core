@@ -367,11 +367,22 @@ extern "C"
         uint32_t columns, rows, frames; ///< of a sheet
     };
 
+    /// How a text is laid out.
+    struct ext_drawing_text
+    {
+        uint32_t struct_size;
+        uint32_t max_lines;   ///< 0: no limit
+        float    scale;       ///< times the height of the font
+        int32_t  fade_start;  ///< in letters; -1: no fade
+        int32_t  fade_length;
+        uint32_t flags;       ///< 0
+    };
+
     /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
     /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
     /// table grows at its end, by groups of functions that come whole.
-    /// It copies the structs and keeps no pointer of the core. A blocked set_clip or set_level tells the interface before it
-    /// returns, and a handler of a script can come back in here meanwhile.
+    /// It copies the structs and keeps no pointer of the core. A blocked set_clip, set_level, set_look or set_scale tells the interface
+    /// before it returns, and a handler of a script can come back in here meanwhile.
     /// Every client with this table has the held bit (kDrawingHeld) and the keep flag (kLevelKeep): the core counts on both.
     struct ext_drawing_api
     {
@@ -391,6 +402,10 @@ extern "C"
         // Or before these.
         int (*set_animation)(uint64_t animation, const ext_drawing_animation* change);
         int (*set_group_end)(uint64_t group, uint32_t flags);
+        // Or before any of these, each by itself.
+        int (*set_text)(uint64_t string, const ext_drawing_text* text);
+        int (*set_look)(uint64_t widget, uint32_t flags); ///< all of them at once
+        int (*set_scale)(uint64_t region, float scale);
     };
 }
 
@@ -421,12 +436,15 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
-static_assert(sizeof(ext_drawing_api) == 96 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+static_assert(sizeof(ext_drawing_api) == 120 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
               offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
               offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48 &&
               offsetof(ext_drawing_api, set_masks) == 56 && offsetof(ext_drawing_api, set_effect) == 64 &&
               offsetof(ext_drawing_api, set_own_drawing) == 72 && offsetof(ext_drawing_api, set_animation) == 80 &&
-              offsetof(ext_drawing_api, set_group_end) == 88);
+              offsetof(ext_drawing_api, set_group_end) == 88 && offsetof(ext_drawing_api, set_text) == 96 &&
+              offsetof(ext_drawing_api, set_look) == 104 && offsetof(ext_drawing_api, set_scale) == 112);
+static_assert(sizeof(ext_drawing_text) == 24 && offsetof(ext_drawing_text, max_lines) == 4 && offsetof(ext_drawing_text, scale) == 8 &&
+              offsetof(ext_drawing_text, fade_start) == 12 && offsetof(ext_drawing_text, fade_length) == 16);
 static_assert(sizeof(ext_drawing_animation) == 72 && offsetof(ext_drawing_animation, target) == 8 &&
               offsetof(ext_drawing_animation, from) == 16 && offsetof(ext_drawing_animation, to) == 32 &&
               offsetof(ext_drawing_animation, origin_x) == 48 && offsetof(ext_drawing_animation, flags) == 56 &&
@@ -468,6 +486,7 @@ namespace wxl::host::client
     constexpr uint32_t kAnimateAlpha = 1, kAnimateScale = 2, kAnimateMove = 3, kAnimateTurn = 4, kAnimateCoordinates = 5,
                        kAnimateFrames = 6, kAnimateAngles = 7, kAnimateColour = 8;
     constexpr uint32_t kAnimationAdd = 1, kGroupKeepAlpha = 1;
+    constexpr uint32_t kLookOwnAlpha = 1, kLookFlat = 2, kLookWholePixels = 4;
     /// The bits of ext_drawing_api::can: the programs of masks and effects, from the files of the player, are there now and stay; a
     /// combat runs.
     constexpr uint32_t kDrawingProgram = 1, kDrawingHeld = 2;
@@ -945,7 +964,7 @@ namespace wxl::host::client
         }
 
         /// Whether this client's table has GetGlobal, and its Protect leaves the taint its function ended with.
-        inline bool HasGlobals() { return g_lua && g_lua->struct_size >= sizeof(ext_lua_api); }
+        inline bool HasGlobals() { return g_lua && g_lua->struct_size >= offsetof(ext_lua_api, get_global) + sizeof g_lua->get_global; }
         /// Pushes the value of a global of the context, read raw, and answers its Lua type: 0 with nil pushed for an
         /// absent one, -1 with nothing pushed when it could not be read. It raises nothing. Ask CheckStack for its one
         /// slot before. A value an addon wrote tells its taint to the code that runs, and from inside Protect to the
@@ -1530,7 +1549,7 @@ namespace wxl::host::client
         }
 
         /// Whether this client's table has SetProvider.
-        inline bool HasProvider() { return g_files && g_files->struct_size >= sizeof(ext_files_api); }
+        inline bool HasProvider() { return g_files && g_files->struct_size >= offsetof(ext_files_api, set_provider) + sizeof g_files->set_provider; }
         /// One provider, asked after the resolver, with the name it gave, before the disk and the archives; never
         /// for the code of the interface, neither for the name asked nor for the one the resolver gave. It runs on
         /// any thread, two at once; `writer` is null when the client only asks whether the file exists, and else
@@ -1706,7 +1725,7 @@ namespace wxl::host::client
 
     namespace drawing
     {
-        // Main thread. The taint in place at the call decides for SetClip and SetLevel: none is set aside here, so that a
+        // Main thread. The taint in place at the call decides for SetClip, SetLevel, SetLook and SetScale: none is set aside here, so that a
         // request of a script is judged as that script's.
 
         /// Whether the client can clip, order and level: these came together.
@@ -1721,6 +1740,9 @@ namespace wxl::host::client
         {
             return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_group_end) + sizeof g_drawing->set_group_end;
         }
+        inline bool HasText() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_text) + sizeof g_drawing->set_text; }
+        inline bool HasLooks() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_look) + sizeof g_drawing->set_look; }
+        inline bool HasScale() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_scale) + sizeof g_drawing->set_scale; }
 
         /// Whether masks and effects would be drawn now. Not so at the start, nor ever without the files.
         inline bool ProgramReady()
@@ -1808,6 +1830,27 @@ namespace wxl::host::client
             if (!HasAnimations()) return kDrawRefused;
             const Into into;
             return g_drawing->set_group_end(group, flags);
+        }
+        /// Null is the stock state. Allowed at any time, whatever the taint.
+        inline int SetText(uint64_t string, const ext_drawing_text* text)
+        {
+            if (!HasText()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_text(string, text);
+        }
+        /// kLook* flags, in place of all those before; 0 is the stock state. The taint decides when kLookFlat would change.
+        inline int SetLook(uint64_t widget, uint32_t flags)
+        {
+            if (!HasLooks()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_look(widget, flags);
+        }
+        /// 1 is the stock state.
+        inline int SetScale(uint64_t region, float scale)
+        {
+            if (!HasScale()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_scale(region, scale);
         }
     }
 }

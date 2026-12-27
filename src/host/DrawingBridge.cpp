@@ -12,9 +12,10 @@
 //
 // The end of an extension. Its things are marked, wherever that happens: in the middle of a script that is an addon's, of a
 // fault, of a combat. The stock state is put back from the client's frame, outside of any script. What the client would refuse
-// a script in combat, clipping and levels, waits there for the end of the combat, on every frame, protected or not: without a
-// taint the client would do it, and that is no reason to. An extension that asks for the same thing on the same widget
-// meanwhile takes the place of the mark: the last one holds.
+// a script in combat, clipping, levels, the scale of a region and a flat frame, waits there for the end of the combat, on
+// every frame, protected or not: without a taint the client would do it, and that is no reason to. Of the looks of a frame the
+// flat one alone waits: the rest is put back in the combat, with the flat one told again as it is, and so unchanged. An
+// extension that asks for the same thing on the same widget meanwhile takes the place of the mark: the last one holds.
 //
 // The end of a level. The ties to the parent come back alone, and the level stays the one the frame has at that moment.
 //
@@ -61,10 +62,10 @@ namespace
                   client::kAnimateCoordinates == WXL_ANIMATE_COORDINATES && client::kAnimateFrames == WXL_ANIMATE_FRAMES &&
                   client::kAnimateAngles == WXL_ANIMATE_ANGLES && client::kAnimateColour == WXL_ANIMATE_COLOUR);
     static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
+    static_assert(client::kLookOwnAlpha == WXL_LOOK_OWN_ALPHA && client::kLookFlat == WXL_LOOK_FLAT &&
+                  client::kLookWholePixels == WXL_LOOK_WHOLE_PIXELS);
 
-    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing, Animation, GroupEnd };
-    /// What the client refuses a script in combat, on a protected frame. The rest is a look, set and put back at any time.
-    bool Waits(Kind kind) { return kind == Kind::Clip || kind == Kind::Level; }
+    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing, Animation, GroupEnd, Text, Look, Scale };
     using Thing = std::pair<WXL_Widget, Kind>;
 
     /// Something the client did for an extension that is not the stock state.
@@ -72,7 +73,14 @@ namespace
     {
         owners::Id owner;
         bool       ended; ///< its extension is gone: to put back
+        uint32_t   look;  ///< of Kind::Look, the flags the client has; 0 for the others
     };
+
+    /// What the client refuses a script in combat, on a protected frame. The rest is a look, set and put back at any time.
+    bool Waits(Kind kind, const Held& held)
+    {
+        return kind == Kind::Clip || kind == Kind::Level || kind == Kind::Scale || (kind == Kind::Look && held.look & WXL_LOOK_FLAT);
+    }
 
     // Main thread only, all of it.
     bool                  g_serving = false;
@@ -103,7 +111,7 @@ namespace
     /// Every answer of the client to a request goes through here. One that is not done is told to the extension and leaves no
     /// trace: no list holds it, so nothing can ever make it again. What was there before it, an end that waits included,
     /// is as it was.
-    int Settle(int answer, WXL_Widget widget, Kind kind, bool stock)
+    int Settle(int answer, WXL_Widget widget, Kind kind, bool stock, uint32_t look = 0)
     {
         if (answer != client::kDrawDone) return answer == client::kDrawBlocked ? WXL_DRAWING_BLOCKED : WXL_DRAWING_REFUSED;
         const owners::Id owner = owners::Current();
@@ -112,7 +120,7 @@ namespace
         else
         {
             Sweep();
-            g_held[Thing{ widget, kind }] = Held{ owner, false };
+            g_held[Thing{ widget, kind }] = Held{ owner, false, look };
         }
         return WXL_DRAWING_DONE;
     }
@@ -143,6 +151,9 @@ namespace
         if (!std::strcmp(what, WXL_DRAWING_EFFECTS)) return cd::HasEffects() && cd::ProgramReady() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_OWN_DRAWING)) return cd::HasOwnDrawing() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_ANIMATIONS)) return cd::HasAnimations() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_TEXT)) return cd::HasText() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_LOOKS)) return cd::HasLooks() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_SCALE)) return cd::HasScale() ? 1 : 0;
         return 0;
     }
 
@@ -171,6 +182,7 @@ namespace
     constexpr uint32_t kMaskFirst      = offsetof(WXL_DrawingMask, texture) + sizeof(WXL_Widget);
     constexpr uint32_t kEffectFirst    = offsetof(WXL_DrawingEffect, softBottom) + sizeof(float);
     constexpr uint32_t kAnimationFirst = offsetof(WXL_DrawingAnimation, frames) + sizeof(uint32_t);
+    constexpr uint32_t kTextFirst      = offsetof(WXL_DrawingText, flags) + sizeof(uint32_t);
 
     int __cdecl ApiPicture(WXL_Widget texture, const WXL_DrawingPicture* picture)
     {
@@ -248,6 +260,29 @@ namespace
         return Settle(cd::SetGroupEnd(group, flags), group, Kind::GroupEnd, flags == 0);
     }
 
+    int __cdecl ApiText(WXL_Widget string, const WXL_DrawingText* text)
+    {
+        if (!Allowed("Text")) return WXL_DRAWING_REFUSED;
+        if (!text) return Settle(cd::SetText(string, nullptr), string, Kind::Text, true);
+        if (text->structSize < kTextFirst || text->flags) return WXL_DRAWING_REFUSED;
+        const ext_drawing_text asked = {
+            sizeof(ext_drawing_text), text->maxLines, text->scale, text->fadeStart, text->fadeLength, text->flags,
+        };
+        return Settle(cd::SetText(string, &asked), string, Kind::Text, false);
+    }
+
+    int __cdecl ApiLook(WXL_Widget widget, uint32_t flags)
+    {
+        if (!Allowed("Look") || flags & ~(WXL_LOOK_OWN_ALPHA | WXL_LOOK_FLAT | WXL_LOOK_WHOLE_PIXELS)) return WXL_DRAWING_REFUSED;
+        return Settle(cd::SetLook(widget, flags), widget, Kind::Look, flags == 0, flags);
+    }
+
+    int __cdecl ApiScale(WXL_Widget region, float scale)
+    {
+        if (!Allowed("Scale")) return WXL_DRAWING_REFUSED;
+        return Settle(cd::SetScale(region, scale), region, Kind::Scale, scale == 1.0f);
+    }
+
     // ---- the end of an extension ----------------------------------------------------------------------------------------
 
     uint32_t DropOwner(owners::Id owner)
@@ -266,8 +301,7 @@ namespace
         return found != g_held.end() && found->second.ended;
     }
 
-    /// The stock state of what an extension that ended had set: from the frame, and for clipping and levels outside of a
-    /// combat alone.
+    /// The stock state of what an extension that ended had set: from the frame, and for what waits outside of a combat alone.
     int PutBack(const Thing& thing)
     {
         const auto [widget, kind] = thing;
@@ -283,8 +317,21 @@ namespace
             case Kind::OwnDrawing: return cd::SetOwnDrawing(widget, true);
             case Kind::Animation: return cd::SetAnimation(widget, nullptr);
             case Kind::GroupEnd: return cd::SetGroupEnd(widget, 0);
+            case Kind::Text: return cd::SetText(widget, nullptr);
+            case Kind::Look: return cd::SetLook(widget, 0);
+            case Kind::Scale: return cd::SetScale(widget, 1);
         }
         return client::kDrawRefused;
+    }
+
+    /// What of `thing` need not wait for the end of the combat: the look of a flat frame, but for that. False: its widget is gone.
+    bool PutBackLook(const Thing& thing)
+    {
+        const auto found = g_held.find(thing);
+        if (thing.second != Kind::Look || found->second.look == WXL_LOOK_FLAT) return true;
+        if (cd::SetLook(thing.first, WXL_LOOK_FLAT) != client::kDrawDone) return false;
+        found->second.look = WXL_LOOK_FLAT;
+        return true;
     }
 
     void PutBackEnded()
@@ -298,7 +345,8 @@ namespace
         {
             if (!Ending(thing)) continue;
             // Refused: the widget is gone, and all that was set on it.
-            if ((held && Waits(thing.second)) || PutBack(thing) == client::kDrawBlocked) g_ended = true;
+            const bool waits = held && Waits(thing.second, g_held.at(thing));
+            if (waits ? PutBackLook(thing) : PutBack(thing) == client::kDrawBlocked) g_ended = true;
             else if (Ending(thing)) g_held.erase(thing);
         }
     }
@@ -306,6 +354,7 @@ namespace
     const WXL_DrawingApi g_api = {
         sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel, &ApiPicture, &ApiTurn,
         &ApiMasks, &ApiEffect, &ApiOwnDrawing, &ApiAnimation, &ApiGroupEnd,
+        &ApiText, &ApiLook, &ApiScale,
     };
 }
 
