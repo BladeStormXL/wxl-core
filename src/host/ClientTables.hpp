@@ -340,6 +340,7 @@ extern "C"
     /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
     /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
     /// table grows at its end, by groups of functions that come whole.
+    /// Every client with this table has the held bit (kDrawingHeld) and the keep flag (kLevelKeep): the core counts on both.
     struct ext_drawing_api
     {
         uint32_t struct_size;

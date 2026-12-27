@@ -5394,6 +5394,7 @@ namespace
         {
             const uint64_t held = newFrame(true), art = MakeWidget("", "Texture", held), shared = MakeWidget("", "Texture", held),
                            whole = MakeWidget("", "Texture", held), text = MakeWidget("", "FontString", held);
+            const uint64_t kept[] = { MakeWidget("", "Texture", held), MakeWidget("", "Texture", held), MakeWidget("", "Texture", held) }; // see the refusals
             CHECK(api.Can(WXL_DRAWING_PICTURES) && api.Can(WXL_DRAWING_TURNS) && !api.Can("picture"));
             DrawnSince();
             CHECK(As("drawn-i", [&] {
@@ -5425,6 +5426,15 @@ namespace
                 CHECK(api.Turn(art, NAN, 0, 0) == WXL_DRAWING_REFUSED && api.Turn(art, INFINITY, 0, 0) == WXL_DRAWING_REFUSED && api.Turn(text, 0.5f, 0, 0) == WXL_DRAWING_REFUSED);
                 CHECK(At(art).picture && At(art).picture->flags == 2 && At(art).turn[0] == 0.25f);
                 api.Picture(shared, &bad), api.Turn(shared, 0.5f, 0, 0);
+                // A refusal does not forget what is held either: by its size, by a flag, by the client. Nothing is set on them again,
+                // and the end puts all of it back.
+                WXL_DrawingPicture refused[3] = { bad, bad, bad };
+                refused[0].structSize = 4, refused[1].flags = 4, refused[2].scale = 0;
+                for (int i = 0; i < 3; ++i)
+                {
+                    CHECK(api.Picture(kept[i], &bad) == WXL_DRAWING_DONE && api.Turn(kept[i], 0.5f, 0, 0) == WXL_DRAWING_DONE);
+                    CHECK(api.Picture(kept[i], &refused[i]) == WXL_DRAWING_REFUSED && api.Turn(kept[i], NAN, 0, 0) == WXL_DRAWING_REFUSED);
+                }
                 // Whole turns are the stock state: nothing to put back.
                 CHECK(api.Turn(whole, 0.5f, 0, 0) == WXL_DRAWING_DONE && api.Turn(whole, -3, 0, 0) == WXL_DRAWING_DONE);
             }));
@@ -5437,10 +5447,13 @@ namespace
             CHECK(AskedBy(addon, "drawn-i", "picture", art, 4, 1) == "1.0" && AskedBy(addon, "drawn-i", "turn", shared, 125, 0) == "1.0");
             CHECK(AskedBy(addon, "drawn-i", "no picture", shared, 0, 0) == "1.0" && AskedBy(addon, "drawn-i", "picture", text, 4, 1) == "0.0" && g_blocked == notices);
             DrawnSince();
-            CHECK(!As("drawn-i", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-i' is disabled").find("taken back: 2 drawing requests") != std::string::npos);
+            CHECK(!As("drawn-i", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-i' is disabled").find("taken back: 8 drawing requests") != std::string::npos);
             CHECK(DrawnSince() == none);
             Frames(1);
-            CHECK(DrawnSince() == (Lines{ Line('p', art, 0, 0, 1), Line('t', shared, 0, 0, 1) }));
+            Lines back = { Line('p', art, 0, 0, 1), Line('t', shared, 0, 0, 1) };
+            for (const uint64_t one : kept) back.push_back(Line('p', one, 0, 0, 1)), back.push_back(Line('t', one, 0, 0, 1));
+            CHECK(DrawnSince() == back);
+            for (const uint64_t one : kept) CHECK(!At(one).picture && At(one).turn[0] == 0);
             CHECK(!At(art).picture && At(art).turn[0] == 0.75f && At(shared).turn[0] == 0);
             const int asked = g_combatAsked;
             Frames(3);
