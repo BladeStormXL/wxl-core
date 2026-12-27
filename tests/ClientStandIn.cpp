@@ -5587,6 +5587,10 @@ namespace
                 CHECK(api.OwnDrawing(held, 0) == WXL_DRAWING_REFUSED && api.OwnDrawing(art, 0) == WXL_DRAWING_REFUSED);
                 CHECK(At(art).masks.size() == 3 && At(art).effect && At(art).effect->angle_to == 0.75f);
 
+                // The same mask twice is two of them: the client is told both.
+                const WXL_DrawingMask twice[2] = { maskOf(round[0], 1), maskOf(round[0], 2) };
+                CHECK(api.Masks(shared, twice, 2) == WXL_DRAWING_DONE && At(shared).masks.size() == 2 && At(shared).masks[0].texture == round[0] &&
+                      At(shared).masks[1].texture == round[0] && At(shared).masks[0].outside_x == 1 && At(shared).masks[1].outside_x == 2);
                 bad[1] = maskOf(round[1]);
                 // A refusal does not forget what is held either: by its size, by a value, by the client. Nothing is set on them again, and
                 // the end puts all of it back.

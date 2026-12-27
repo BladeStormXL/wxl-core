@@ -358,7 +358,8 @@ extern "C"
     /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
     /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
     /// table grows at its end, by groups of functions that come whole.
-    /// It copies the structs, and calls nothing back.
+    /// It copies the structs and keeps no pointer of the core. A blocked set_clip or set_level tells the interface before it
+    /// returns, and a handler of a script can come back in here meanwhile.
     /// Every client with this table has the held bit (kDrawingHeld) and the keep flag (kLevelKeep): the core counts on both.
     struct ext_drawing_api
     {
