@@ -54,7 +54,8 @@
 //   drawing  wxl.drawing: every answer, dead numbers, protected frames in and out of a combat with and without an addon's taint, a
 //            request that was blocked, two extensions on one thing, a fault in the middle of a script, the end of an extension in
 //            a combat then out of it, a reload, many widgets made and lost
-//   drawing-first, drawing-turnless  a client whose "drawing" table ends before set_picture, before set_turn: what is there is served
+//   drawing-first, drawing-turnless, drawing-maskless, drawing-effectless, drawing-ownless  a client whose "drawing" table ends before
+//            set_picture, set_turn, set_masks, set_effect, set_own_drawing: what is there is served
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
@@ -466,6 +467,9 @@ namespace
         int32_t                level = 0, subLevel = 0;
         std::optional<ext_drawing_picture> picture;
         float                  turn[3] = {}; ///< turns, and the point
+        std::vector<ext_drawing_mask>     masks;
+        std::optional<ext_drawing_effect> effect;
+        bool                              ownOff = false;
     };
     std::deque<WidgetObject> g_widgetObjects; ///< a handle is a place plus one, never given again
 
@@ -1164,12 +1168,47 @@ namespace
             return w.turn[0] = turns, w.turn[1] = originX, w.turn[2] = originY, true;
         });
     }
+    /// Told as the number of masks.
+    int DrawMasks(uint64_t texture, const ext_drawing_mask* masks, uint32_t count)
+    {
+        return DrawJudge(DrawCall{ 'm', texture, int32_t(count), 0, "", 0 }, false, false, [&](WidgetObject& w) {
+            if (w.type != "Texture" || count > 3 || (count && !masks)) return false;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const WidgetObject* mask = WidgetOf(masks[i].texture);
+                if (!mask || mask->type != "Texture" || masks[i].texture == texture || masks[i].outside_x > 3 || masks[i].outside_y > 3) return false;
+            }
+            return w.masks.assign(masks, masks + count), true;
+        });
+    }
+    /// Told as number 1, or 0 for none.
+    int DrawEffect(uint64_t texture, const ext_drawing_effect* effect)
+    {
+        return DrawJudge(DrawCall{ 'e', texture, effect ? 1 : 0, 0, "", 0 }, false, false, [&](WidgetObject& w) {
+            if (w.type != "Texture") return false;
+            if (!effect) return w.effect.reset(), true;
+            const ext_drawing_effect& e = *effect;
+            for (const float part : { e.grey, e.sharp, e.angle_from, e.angle_to, e.angle_soft })
+                if (!(part >= 0 && part <= 1)) return false;
+            for (const float width : { e.soft_left, e.soft_top, e.soft_right, e.soft_bottom })
+                if (!(width >= 0 && width <= 10000)) return false;
+            if (e.struct_size != sizeof e || e.flags || e.zero) return false;
+            return w.effect = e, true;
+        });
+    }
+    int DrawOwn(uint64_t frame, int on)
+    {
+        return DrawJudge(DrawCall{ 'o', frame, on, 0, "", 0 }, true, false, [&](WidgetObject& w) {
+            return w.type == "Cooldown" || w.type == "StatusBar" ? (w.ownOff = !on, true) : false;
+        });
+    }
     /// The table as it is told now, and as a later client's: longer, what follows being none of ours to call.
     struct
     {
         ext_drawing_api now;
         void (*later[10])();
-    } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel, &DrawPicture, &DrawTurn }, {} };
+    } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel, &DrawPicture, &DrawTurn,
+                         &DrawMasks, &DrawEffect, &DrawOwn }, {} };
 
     // ---- the interface ----
 
@@ -5231,15 +5270,18 @@ namespace
         CHECK(g_drawCalls.empty() && g_combatAsked == 0 && g_trapped == 0 && Count("] WARN: ") == 1 /* the name of drawn-a */ && FreeLibrary(g_dll));
     }
 
-    /// A client whose table ends before the pictures, or before the turns alone: the rest is served, these are refused and never
-    /// looked for past the end.
-    void DrawingFirst(bool pictures)
+    /// A client whose table ends at `size`, before one of the functions that came after the first ones: what is before it is
+    /// served, the rest is refused and never looked for past the end.
+    void DrawingFirst(size_t size)
     {
         g_draws = true;
-        g_drawingApi.now.struct_size = pictures ? offsetof(ext_drawing_api, set_turn) : offsetof(ext_drawing_api, set_picture);
+        g_drawProgram = true;
+        g_drawingApi.now.struct_size = uint32_t(size);
         void (*const trap)() = &Trap;
-        if (!pictures) std::memcpy(&g_drawingApi.now.set_picture, &trap, sizeof trap);
-        std::memcpy(&g_drawingApi.now.set_turn, &trap, sizeof trap);
+        for (size_t at = size; at < sizeof(ext_drawing_api); at += sizeof trap)
+            std::memcpy(reinterpret_cast<char*>(&g_drawingApi.now) + at, &trap, sizeof trap);
+        const bool pictures = size > offsetof(ext_drawing_api, set_picture), turns = size > offsetof(ext_drawing_api, set_turn),
+                   masks = size > offsetof(ext_drawing_api, set_masks), effects = size > offsetof(ext_drawing_api, set_effect);
         StageDrawn("drawn-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
@@ -5249,17 +5291,23 @@ namespace
         if (!get || !get()) return;
         const WXL_DrawingApi& api = *get();
         CHECK(api.Can(WXL_DRAWING_CLIPPING) && api.Can(WXL_DRAWING_LEVELS) && api.Can(WXL_DRAWING_SUB_LEVELS));
-        CHECK(!api.Can(WXL_DRAWING_PICTURES) == !pictures && !api.Can(WXL_DRAWING_TURNS));
+        CHECK(!api.Can(WXL_DRAWING_PICTURES) == !pictures && !api.Can(WXL_DRAWING_TURNS) == !turns);
+        CHECK(!api.Can(WXL_DRAWING_MASKS) == !masks && !api.Can(WXL_DRAWING_EFFECTS) == !effects && !api.Can(WXL_DRAWING_OWN_DRAWING));
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
-        const uint64_t frame = MakeWidget("Frame", "Frame"), art = MakeWidget("", "Texture", frame);
+        const uint64_t frame = MakeWidget("Frame", "Frame"), art = MakeWidget("", "Texture", frame), over = MakeWidget("", "Texture", frame),
+                       bar = MakeWidget("", "StatusBar", frame);
+        const auto     done = [](bool there) { return there ? WXL_DRAWING_DONE : WXL_DRAWING_REFUSED; };
+        const WXL_DrawingMask   mask = { sizeof mask, 0, 0, 0, over };
+        const WXL_DrawingEffect grey = { sizeof grey, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
         const WXL_DrawingPicture whole = { sizeof whole, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0 };
         CHECK(As("drawn-a", [&] {
             CHECK(api.Clip(frame, 1) == WXL_DRAWING_DONE && api.SubLevel(art, 2) == WXL_DRAWING_DONE);
-            CHECK(api.Picture(art, &whole) == (pictures ? WXL_DRAWING_DONE : WXL_DRAWING_REFUSED) && api.Turn(art, 0.25f, 0, 0) == WXL_DRAWING_REFUSED);
+            CHECK(api.Picture(art, &whole) == done(pictures) && api.Turn(art, 0.25f, 0, 0) == done(turns));
+            CHECK(api.Masks(art, &mask, 1) == done(masks) && api.Effect(art, &grey) == done(effects) && api.OwnDrawing(bar, 0) == WXL_DRAWING_REFUSED);
         }));
-        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged(pictures ? "taken back: 3 drawing requests" : "taken back: 2 drawing requests"));
+        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects) + " drawing requests"));
         Frames(2);
-        CHECK(At(frame).clip == 0 && At(art).subLevel == 0 && !At(art).picture);
+        CHECK(At(frame).clip == 0 && At(art).subLevel == 0 && !At(art).picture && At(art).turn[0] == 0 && At(art).masks.empty() && !At(art).effect);
         g_stage(3);
         PoisonTables();
         g_stop();
@@ -5276,7 +5324,7 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5288,7 +5336,7 @@ namespace
         CHECK(api.structSize == sizeof(WXL_DrawingApi) && api.apiVersion == 1);
         // By name; what this core does not know is not promised, whatever the client's table holds.
         CHECK(api.Can(WXL_DRAWING_CLIPPING) && api.Can(WXL_DRAWING_LEVELS) && api.Can(WXL_DRAWING_SUB_LEVELS));
-        CHECK(!api.Can("masks") && !api.Can("") && !api.Can(nullptr) && !api.Can("Clipping"));
+        CHECK(!api.Can("mask") && !api.Can("") && !api.Can(nullptr) && !api.Can("Clipping"));
         CHECK(Count("wxl-drawing: clipping: yes") == 1 && Count("wxl-drawing: sub-levels: yes") == 1);
 
         // ---- the login screens: every answer ----
@@ -5461,6 +5509,133 @@ namespace
             Fight(false);
         }
 
+        // ---- masks, effects and what a frame draws itself: looks, as the two above ----
+        {
+            // The programs come and go here as no client does it: the answer is that of the moment.
+            const bool program = g_drawProgram;
+            for (const bool there : { true, false })
+            {
+                g_drawProgram = there;
+                CHECK(!api.Can(WXL_DRAWING_MASKS) == !there && !api.Can(WXL_DRAWING_EFFECTS) == !there && api.Can(WXL_DRAWING_OWN_DRAWING) && api.Can(WXL_DRAWING_TURNS));
+            }
+            // A combat is another bit.
+            Fight(true);
+            CHECK(!api.Can(WXL_DRAWING_MASKS) && !api.Can(WXL_DRAWING_EFFECTS));
+            Fight(false);
+
+            const uint64_t held = newFrame(true), art = MakeWidget("", "Texture", held), shared = MakeWidget("", "Texture", held),
+                           text = MakeWidget("", "FontString", held), cooldown = MakeWidget("", "Cooldown", held), bar = MakeWidget("", "StatusBar", held);
+            const uint64_t round[] = { MakeWidget("", "Texture", held), MakeWidget("", "Texture", held), MakeWidget("", "Texture", held) };
+            const uint64_t kept[] = { MakeWidget("", "Texture", held), MakeWidget("", "Texture", held), MakeWidget("", "Texture", held) }; // see the refusals
+            g_widgetObjects[size_t(cooldown - 1)].isProtected = true;
+            const auto maskOf = [](uint64_t texture, uint32_t x = 0, uint32_t y = 0) { return WXL_DrawingMask{ sizeof(WXL_DrawingMask), x, y, 0, texture }; };
+            const WXL_DrawingEffect sweep = { sizeof sweep, 0, 0.5f, 0.25f, 0.125f, 0.75f, 0.0625f, 0, 1, 2, 3, 4 };
+            DrawnSince();
+            CHECK(As("drawn-j", [&] {
+                // Served without the programs too: the client keeps it. The step from one mask to the next is the caller's.
+                struct
+                {
+                    WXL_DrawingMask known;
+                    uint64_t        later;
+                } longer[3] = { { maskOf(round[0], 0, 1), ~0ull }, { maskOf(round[1], 2, 3), ~0ull }, { maskOf(round[2], 3, 0), ~0ull } };
+                for (auto& one : longer) one.known.structSize = sizeof one;
+                CHECK(api.Masks(art, &longer[0].known, 3) == WXL_DRAWING_DONE && At(art).masks.size() == 3);
+                for (size_t i = 0; i < At(art).masks.size(); ++i)
+                    CHECK(At(art).masks[i].texture == round[i] && At(art).masks[i].outside_x == longer[i].known.outsideX && At(art).masks[i].outside_y == longer[i].known.outsideY);
+                struct
+                {
+                    WXL_DrawingEffect known;
+                    uint32_t          later[4];
+                } wider = { sweep, { ~0u, ~0u, ~0u, ~0u } };
+                wider.known.structSize = sizeof wider;
+                CHECK(api.Effect(art, &wider.known) == WXL_DRAWING_DONE && At(art).effect);
+                const ext_drawing_effect got = At(art).effect.value_or(ext_drawing_effect{});
+                CHECK(got.struct_size == sizeof got && got.flags == 0 && got.grey == 0.5f && got.sharp == 0.25f && got.angle_from == 0.125f && got.angle_to == 0.75f);
+                CHECK(got.angle_soft == 0.0625f && got.zero == 0 && got.soft_left == 1 && got.soft_top == 2 && got.soft_right == 3 && got.soft_bottom == 4);
+                CHECK(api.OwnDrawing(cooldown, 0) == WXL_DRAWING_DONE && At(cooldown).ownOff && api.OwnDrawing(bar, 0) == WXL_DRAWING_DONE);
+                CHECK(DrawnSince() == (Lines{ Line('m', art, 3, 0, 1), Line('e', art, 1, 0, 1), Line('o', cooldown, 0, 0, 1), Line('o', bar, 0, 0, 1) }));
+
+                // Refused before the client is asked.
+                WXL_DrawingMask bad[4] = { maskOf(round[0]), maskOf(round[1]), maskOf(round[2]), maskOf(shared) };
+                CHECK(api.Masks(art, bad, 4) == WXL_DRAWING_REFUSED && api.Masks(art, nullptr, 1) == WXL_DRAWING_REFUSED);
+                for (int at = 0; at < 2; ++at)
+                {
+                    bad[at].structSize = sizeof bad[0] - 8;
+                    CHECK(api.Masks(art, bad, 2) == WXL_DRAWING_REFUSED);
+                    bad[at] = maskOf(round[at], 4);
+                    CHECK(api.Masks(art, bad, 2) == WXL_DRAWING_REFUSED);
+                    bad[at] = maskOf(round[at], 0, 4);
+                    CHECK(api.Masks(art, bad, 2) == WXL_DRAWING_REFUSED);
+                    bad[at] = maskOf(round[at]), bad[at].reserved = 1;
+                    CHECK(api.Masks(art, bad, 2) == WXL_DRAWING_REFUSED);
+                    bad[at] = maskOf(round[at]);
+                }
+                WXL_DrawingEffect wrong = sweep;
+                wrong.structSize = sizeof wrong - 4;
+                CHECK(api.Effect(art, &wrong) == WXL_DRAWING_REFUSED);
+                wrong = sweep, wrong.flags = 1;
+                CHECK(api.Effect(art, &wrong) == WXL_DRAWING_REFUSED && DrawnSince() == none);
+                // Refused by the client.
+                bad[1] = maskOf(art);
+                CHECK(api.Masks(art, bad, 2) == WXL_DRAWING_REFUSED);
+                bad[1] = maskOf(text);
+                CHECK(api.Masks(art, bad, 2) == WXL_DRAWING_REFUSED && api.Masks(text, bad, 1) == WXL_DRAWING_REFUSED);
+                wrong = sweep, wrong.reserved = 1;
+                CHECK(api.Effect(art, &wrong) == WXL_DRAWING_REFUSED);
+                wrong = sweep, wrong.angleTo = 1.5f;
+                CHECK(api.Effect(art, &wrong) == WXL_DRAWING_REFUSED && api.Effect(text, &sweep) == WXL_DRAWING_REFUSED);
+                CHECK(api.OwnDrawing(held, 0) == WXL_DRAWING_REFUSED && api.OwnDrawing(art, 0) == WXL_DRAWING_REFUSED);
+                CHECK(At(art).masks.size() == 3 && At(art).effect && At(art).effect->angle_to == 0.75f);
+
+                bad[1] = maskOf(round[1]);
+                // A refusal does not forget what is held either: by its size, by a value, by the client. Nothing is set on them again, and
+                // the end puts all of it back.
+                WXL_DrawingMask   refused[3] = { bad[0], maskOf(round[0], 4), maskOf(text) };
+                WXL_DrawingEffect undone[3]  = { sweep, sweep, sweep };
+                refused[0].structSize = 8, undone[0].structSize = 8, undone[1].flags = 1, undone[2].grey = 2;
+                for (int i = 0; i < 3; ++i)
+                {
+                    CHECK(api.Masks(kept[i], bad, 1) == WXL_DRAWING_DONE && api.Effect(kept[i], &sweep) == WXL_DRAWING_DONE);
+                    CHECK(api.Masks(kept[i], &refused[i], 1) == WXL_DRAWING_REFUSED && api.Effect(kept[i], &undone[i]) == WXL_DRAWING_REFUSED);
+                    CHECK(api.Masks(kept[i], bad, 4) == WXL_DRAWING_REFUSED);
+                }
+                api.Masks(shared, bad, 2), api.Effect(shared, &sweep);
+                // The stock state holds nothing; any value but 0 is it.
+                CHECK(api.OwnDrawing(bar, 7) == WXL_DRAWING_DONE && !At(bar).ownOff && g_drawCalls.back().number == 1);
+            }));
+            int answers = 1;
+            CHECK(OnThread([&] { answers = api.Masks(art, nullptr, 0) + api.Effect(art, nullptr) + api.OwnDrawing(bar, 1) + api.Can(WXL_DRAWING_OWN_DRAWING); }) &&
+                  answers == 0 && g_drawWrong == 0);
+            // Another extension takes the masks of one, and gives the effect of it back.
+            CHECK(As("drawn-a", [&] {
+                const WXL_DrawingMask one = maskOf(round[2]);
+                api.Masks(shared, &one, 1), api.Effect(shared, nullptr);
+            }));
+            // An addon in a combat, on what a protected frame holds and on a protected cooldown: never blocked.
+            Fight(true);
+            const int notices = g_blocked;
+            CHECK(AskedBy(addon, "drawn-j", "masks", art, int32_t(round[1]), 3) == "1.0" && At(art).masks.size() == 1 && At(art).masks[0].texture == round[1] && At(art).masks[0].outside_y == 3);
+            CHECK(AskedBy(addon, "drawn-j", "effect", art, 250, 0) == "1.0" && At(art).effect->angle_to == 0.25f);
+            CHECK(AskedBy(addon, "drawn-j", "own", cooldown, 1, 0) == "1.0" && !At(cooldown).ownOff && AskedBy(addon, "drawn-j", "own", cooldown, 0, 0) == "1.0" && g_blocked == notices);
+            // One mask ends: the end of the extension still puts the rest back.
+            g_widgetObjects[size_t(round[1] - 1)].alive = false;
+            DrawnSince();
+            CHECK(!As("drawn-j", [] { *g_absent = 1; }) && LineWith("extensions: 'drawn-j' is disabled").find("taken back: 9 drawing requests") != std::string::npos);
+            CHECK(DrawnSince() == none);
+            const int asked = g_combatAsked;
+            Frames(1);
+            Lines back = { Line('m', art, 0, 0, 1), Line('e', art, 0, 0, 1), Line('o', cooldown, 1, 0, 1) };
+            for (const uint64_t one : kept) back.push_back(Line('m', one, 0, 0, 1)), back.push_back(Line('e', one, 0, 0, 1));
+            CHECK(DrawnSince() == back);
+            for (const uint64_t one : kept) CHECK(At(one).masks.empty() && !At(one).effect);
+            CHECK(At(art).masks.empty() && !At(art).effect && !At(cooldown).ownOff && At(shared).masks.size() == 1 && !At(shared).effect);
+            CHECK(g_combatAsked == asked + 1);
+            Frames(3);
+            CHECK(DrawnSince() == none && g_combatAsked == asked + 1); // nothing waits for the end of the combat
+            Fight(false);
+            g_drawProgram = program;
+        }
+
         // ---- two extensions on one thing: the last one holds ----
         {
             const uint64_t both = newFrame(false), taken = newFrame(false), art = MakeWidget("", "Texture", both);
@@ -5576,6 +5751,8 @@ namespace
             CHECK(api.Clip(last, 1) == WXL_DRAWING_REFUSED && api.Level(last, 1, 0) == WXL_DRAWING_REFUSED && api.SubLevel(last, 1) == WXL_DRAWING_REFUSED &&
                   !api.Can(WXL_DRAWING_CLIPPING) && !api.Can(WXL_DRAWING_PICTURES) && !api.Can(WXL_DRAWING_TURNS) &&
                   api.Picture(last, nullptr) == WXL_DRAWING_REFUSED && api.Turn(last, 0, 0, 0) == WXL_DRAWING_REFUSED);
+            CHECK(!api.Can(WXL_DRAWING_MASKS) && !api.Can(WXL_DRAWING_EFFECTS) && !api.Can(WXL_DRAWING_OWN_DRAWING) && api.Masks(last, nullptr, 0) == WXL_DRAWING_REFUSED &&
+                  api.Effect(last, nullptr) == WXL_DRAWING_REFUSED && api.OwnDrawing(last, 1) == WXL_DRAWING_REFUSED);
             Frames(2);
             g_stop();
             CHECK(g_trapped == 0 && g_drawWrong == 0 && FreeLibrary(g_dll));
@@ -6765,8 +6942,11 @@ int main(int argc, char** argv)
     else if (mode == "dbc-given") skipped = Tables(given, true);
     else if (mode == "drawing") Drawing(false);
     else if (mode == "drawing-longer") Drawing(true);
-    else if (mode == "drawing-first") DrawingFirst(false);
-    else if (mode == "drawing-turnless") DrawingFirst(true);
+    else if (mode == "drawing-first") DrawingFirst(offsetof(ext_drawing_api, set_picture));
+    else if (mode == "drawing-turnless") DrawingFirst(offsetof(ext_drawing_api, set_turn));
+    else if (mode == "drawing-maskless") DrawingFirst(offsetof(ext_drawing_api, set_masks));
+    else if (mode == "drawing-effectless") DrawingFirst(offsetof(ext_drawing_api, set_effect));
+    else if (mode == "drawing-ownless") DrawingFirst(offsetof(ext_drawing_api, set_own_drawing));
     else if (mode == "drawing-short") DrawingNone(true);
     else if (mode == "drawing-none") DrawingNone(false);
     else if (mode == "given") skipped = Given(given);

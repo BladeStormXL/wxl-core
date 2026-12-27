@@ -50,6 +50,12 @@ namespace
         if (!std::strcmp(what, "picture")) answer.number = g_drawing->Picture(widget, &picture);
         if (!std::strcmp(what, "no picture")) answer.number = g_drawing->Picture(widget, nullptr);
         if (!std::strcmp(what, "turn")) answer.number = g_drawing->Turn(widget, float(number) / 1000, 0.5f, 0.5f);
+        // The number is the mask, the end of a sweep in thousandths of a turn, or nonzero for the stock state.
+        const WXL_DrawingMask   mask   = { sizeof mask, flags, flags, 0, static_cast<WXL_Widget>(number) };
+        const WXL_DrawingEffect effect = { sizeof effect, 0, 0, 0, 0, float(number) / 1000, 0, 0, 0, 0, 0, 0 };
+        if (!std::strcmp(what, "masks")) answer.number = g_drawing->Masks(widget, &mask, 1);
+        if (!std::strcmp(what, "effect")) answer.number = g_drawing->Effect(widget, &effect);
+        if (!std::strcmp(what, "own")) answer.number = g_drawing->OwnDrawing(widget, number);
         if (!std::strcmp(what, "fault"))
         {
             g_drawing->Clip(widget, flags);

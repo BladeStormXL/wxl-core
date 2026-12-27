@@ -51,8 +51,9 @@ namespace
     static_assert(client::kClipChildren == WXL_CLIP_CHILDREN && client::kClipOwn == WXL_CLIP_OWN && client::kClipMouse == WXL_CLIP_MOUSE);
     static_assert(client::kLevelFixed == WXL_LEVEL_FIXED && client::kStrataFixed == WXL_STRATA_FIXED);
     static_assert(client::kPictureRepeatX == WXL_PICTURE_REPEAT_X && client::kPictureRepeatY == WXL_PICTURE_REPEAT_Y);
+    static_assert(client::kMasksMost == WXL_MASKS_MAX && client::kMaskOutsideLast == WXL_MASK_NOTHING_SHOWS);
 
-    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn };
+    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing };
     /// What the client refuses a script in combat, on a protected frame. The rest is a look, set and put back at any time.
     bool Waits(Kind kind) { return kind == Kind::Clip || kind == Kind::Level; }
     using Thing = std::pair<WXL_Widget, Kind>;
@@ -127,6 +128,11 @@ namespace
             if (!std::strcmp(what, known)) return cd::HasOrder() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_PICTURES)) return cd::HasPictures() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_TURNS)) return cd::HasTurns() ? 1 : 0;
+        // Asked of the client each time: its programs come after the start, or never. The calls are served without them too, since
+        // the client keeps what it is told and draws it once they are there.
+        if (!std::strcmp(what, WXL_DRAWING_MASKS)) return cd::HasMasks() && cd::ProgramReady() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_EFFECTS)) return cd::HasEffects() && cd::ProgramReady() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_OWN_DRAWING)) return cd::HasOwnDrawing() ? 1 : 0;
         return 0;
     }
 
@@ -150,8 +156,10 @@ namespace
         return Settle(cd::SetSubLevel(region, subLevel), region, Kind::SubLevel, subLevel == 0);
     }
 
-    /// The size of the struct in the first version: what a caller left out of it since would be stock.
+    /// The sizes of the structs in the first version: what a caller left out of them since would be stock.
     constexpr uint32_t kPictureFirst = offsetof(WXL_DrawingPicture, reserved) + sizeof(uint32_t);
+    constexpr uint32_t kMaskFirst    = offsetof(WXL_DrawingMask, texture) + sizeof(WXL_Widget);
+    constexpr uint32_t kEffectFirst  = offsetof(WXL_DrawingEffect, softBottom) + sizeof(float);
 
     int __cdecl ApiPicture(WXL_Widget texture, const WXL_DrawingPicture* picture)
     {
@@ -169,6 +177,42 @@ namespace
     {
         if (!Allowed("Turn")) return WXL_DRAWING_REFUSED;
         return Settle(cd::SetTurn(texture, turns, originX, originY), texture, Kind::Turn, turns == std::floor(turns));
+    }
+
+    int __cdecl ApiMasks(WXL_Widget texture, const WXL_DrawingMask* masks, uint32_t count)
+    {
+        if (!Allowed("Masks") || count > WXL_MASKS_MAX || (count && !masks)) return WXL_DRAWING_REFUSED;
+        ext_drawing_mask asked[WXL_MASKS_MAX] = {};
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            // The caller's own size is the step from one to the next.
+            const uint32_t  step = masks->structSize;
+            WXL_DrawingMask mask;
+            if (step < kMaskFirst) return WXL_DRAWING_REFUSED;
+            std::memcpy(&mask, reinterpret_cast<const char*>(masks) + size_t(i) * step, kMaskFirst);
+            if (mask.structSize != step || mask.reserved || mask.outsideX > WXL_MASK_NOTHING_SHOWS || mask.outsideY > WXL_MASK_NOTHING_SHOWS)
+                return WXL_DRAWING_REFUSED;
+            asked[i] = ext_drawing_mask{ mask.texture, mask.outsideX, mask.outsideY };
+        }
+        return Settle(cd::SetMasks(texture, count ? asked : nullptr, count), texture, Kind::Masks, count == 0);
+    }
+
+    int __cdecl ApiEffect(WXL_Widget texture, const WXL_DrawingEffect* effect)
+    {
+        if (!Allowed("Effect")) return WXL_DRAWING_REFUSED;
+        if (!effect) return Settle(cd::SetEffect(texture, nullptr), texture, Kind::Effect, true);
+        if (effect->structSize < kEffectFirst || effect->flags) return WXL_DRAWING_REFUSED;
+        const ext_drawing_effect asked = {
+            sizeof(ext_drawing_effect), effect->flags, effect->grey, effect->sharp, effect->angleFrom, effect->angleTo,
+            effect->angleSoft, effect->reserved, effect->softLeft, effect->softTop, effect->softRight, effect->softBottom,
+        };
+        return Settle(cd::SetEffect(texture, &asked), texture, Kind::Effect, false);
+    }
+
+    int __cdecl ApiOwnDrawing(WXL_Widget frame, int on)
+    {
+        if (!Allowed("OwnDrawing")) return WXL_DRAWING_REFUSED;
+        return Settle(cd::SetOwnDrawing(frame, on != 0), frame, Kind::OwnDrawing, on != 0);
     }
 
     // ---- the end of an extension ----------------------------------------------------------------------------------------
@@ -201,6 +245,9 @@ namespace
             case Kind::SubLevel: return cd::SetSubLevel(widget, 0);
             case Kind::Picture: return cd::SetPicture(widget, nullptr);
             case Kind::Turn: return cd::SetTurn(widget, 0, 0, 0);
+            case Kind::Masks: return cd::SetMasks(widget, nullptr, 0);
+            case Kind::Effect: return cd::SetEffect(widget, nullptr);
+            case Kind::OwnDrawing: return cd::SetOwnDrawing(widget, true);
         }
         return client::kDrawRefused;
     }
@@ -223,6 +270,7 @@ namespace
 
     const WXL_DrawingApi g_api = {
         sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel, &ApiPicture, &ApiTurn,
+        &ApiMasks, &ApiEffect, &ApiOwnDrawing,
     };
 }
 

@@ -337,9 +337,28 @@ extern "C"
         uint32_t zero;
     };
 
+    struct ext_drawing_mask
+    {
+        uint64_t texture;
+        uint32_t outside_x;
+        uint32_t outside_y;
+    };
+
+    /// How a texture is drawn: grey, sharp pixels, a sweep in turns, soft edges in units of the interface.
+    struct ext_drawing_effect
+    {
+        uint32_t struct_size;
+        uint32_t flags;
+        float    grey, sharp;
+        float    angle_from, angle_to, angle_soft;
+        uint32_t zero;
+        float    soft_left, soft_top, soft_right, soft_bottom;
+    };
+
     /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
     /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
     /// table grows at its end, by groups of functions that come whole.
+    /// It copies the structs, and calls nothing back.
     /// Every client with this table has the held bit (kDrawingHeld) and the keep flag (kLevelKeep): the core counts on both.
     struct ext_drawing_api
     {
@@ -352,6 +371,10 @@ extern "C"
         // A client may end before these.
         int (*set_picture)(uint64_t texture, const ext_drawing_picture* picture);
         int (*set_turn)(uint64_t texture, float turns, float origin_x, float origin_y);
+        // Or before these.
+        int (*set_masks)(uint64_t texture, const ext_drawing_mask* masks, uint32_t count);
+        int (*set_effect)(uint64_t texture, const ext_drawing_effect* effect);
+        int (*set_own_drawing)(uint64_t frame, int on); ///< a cooldown or a status bar; 1 the stock state
     };
 }
 
@@ -382,9 +405,14 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
-static_assert(sizeof(ext_drawing_api) == 56 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+static_assert(sizeof(ext_drawing_api) == 80 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
               offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
-              offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48);
+              offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48 &&
+              offsetof(ext_drawing_api, set_masks) == 56 && offsetof(ext_drawing_api, set_effect) == 64 &&
+              offsetof(ext_drawing_api, set_own_drawing) == 72);
+static_assert(sizeof(ext_drawing_mask) == 16 && offsetof(ext_drawing_mask, outside_x) == 8 && sizeof(ext_drawing_effect) == 48 &&
+              offsetof(ext_drawing_effect, grey) == 8 && offsetof(ext_drawing_effect, angle_from) == 16 &&
+              offsetof(ext_drawing_effect, angle_soft) == 24 && offsetof(ext_drawing_effect, soft_left) == 32);
 static_assert(sizeof(ext_drawing_picture) == 48 && offsetof(ext_drawing_picture, left) == 8 &&
               offsetof(ext_drawing_picture, margin_left) == 24 && offsetof(ext_drawing_picture, scale) == 40);
 
@@ -415,8 +443,10 @@ namespace wxl::host::client
     constexpr uint32_t kClipChildren = 1, kClipOwn = 2, kClipMouse = 4;
     constexpr uint32_t kLevelFixed = 1, kStrataFixed = 2, kLevelKeep = 4;
     constexpr uint32_t kPictureRepeatX = 1, kPictureRepeatY = 2;
-    /// The bit of ext_drawing_api::can that tells a combat; bit 1 is another thing, the files of the player.
-    constexpr uint32_t kDrawingHeld = 2;
+    constexpr uint32_t kMasksMost = 3, kMaskOutsideLast = 3;
+    /// The bits of ext_drawing_api::can: the programs of masks and effects, from the files of the player, are there now and stay; a
+    /// combat runs.
+    constexpr uint32_t kDrawingProgram = 1, kDrawingHeld = 2;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -495,7 +525,7 @@ namespace wxl::host::client
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
-        // Taken without its last two functions too: drawing::HasPictures and drawing::HasTurns say which.
+        // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
@@ -1658,8 +1688,18 @@ namespace wxl::host::client
         /// Whether the client can clip, order and level: these came together.
         inline bool HasOrder() { return g_drawing != nullptr; }
         inline bool HasPictures() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_turn); }
-        inline bool HasTurns() { return g_drawing && g_drawing->struct_size >= sizeof(ext_drawing_api); }
+        inline bool HasTurns() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_masks); }
+        inline bool HasMasks() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_effect); }
+        inline bool HasEffects() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_own_drawing); }
+        inline bool HasOwnDrawing() { return g_drawing && g_drawing->struct_size >= sizeof(ext_drawing_api); }
 
+        /// Whether masks and effects would be drawn now. Not so at the start, nor ever without the files.
+        inline bool ProgramReady()
+        {
+            if (!g_drawing) return false;
+            const Into into;
+            return (g_drawing->can() & kDrawingProgram) != 0;
+        }
         /// Whether the client holds its protected frames now: a combat, as a script would be told.
         inline bool ProtectedHeld()
         {
@@ -1704,6 +1744,27 @@ namespace wxl::host::client
             if (!HasTurns()) return kDrawRefused;
             const Into into;
             return g_drawing->set_turn(texture, turns, originX, originY);
+        }
+        /// In place of those the texture had; none is the stock state. Allowed at any time, as the two below.
+        inline int SetMasks(uint64_t texture, const ext_drawing_mask* masks, uint32_t count)
+        {
+            if (!HasMasks()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_masks(texture, masks, count);
+        }
+        /// Null is the stock state.
+        inline int SetEffect(uint64_t texture, const ext_drawing_effect* effect)
+        {
+            if (!HasEffects()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_effect(texture, effect);
+        }
+        /// For a cooldown or a status bar; true is the stock state.
+        inline int SetOwnDrawing(uint64_t frame, bool on)
+        {
+            if (!HasOwnDrawing()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_own_drawing(frame, on ? 1 : 0);
         }
     }
 }
