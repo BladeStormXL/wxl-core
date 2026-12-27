@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ctest: Windows executables, run under wine from Linux (CMAKE_CROSSCOMPILING_EMULATOR).
 
+# A folder of the 3.3.5a game's own table files ("<name>.dbc"), for the tests of wxl.dbc; none: over made files alone.
+set(WXL_TEST_DBC_DIR "" CACHE PATH "A folder of .dbc files of the 3.3.5a client, for the tests of wxl.dbc")
+
 # The test extensions never go into the client folder.
 set(CLIENT_PATH "")
 
@@ -173,13 +176,17 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-test-looked
             SOURCES extensions/host/Looked.cpp
             OUTPUT_DIRECTORY "${client_built}/wxl-test-looked")
-        add_executable(wxl-client-stand-in ClientStandIn.cpp)
+        # wxl.dbc: an extension over the C++ names.
+        wxl_add_extension(wxl-test-tabled
+            SOURCES extensions/host/Tabled.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-tabled")
+        add_executable(wxl-client-stand-in ClientStandIn.cpp "${PROJECT_SOURCE_DIR}/src/runtime/dbc/Catalog.gen.cpp")
         target_include_directories(wxl-client-stand-in PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
         target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
                          wxl-storage wxl-test-worded wxl-test-filed wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
-                         wxl-test-looked wxl-test-current)
+                         wxl-test-looked wxl-test-tabled wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
             "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
@@ -187,10 +194,12 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      entities-client-fault refused missing older settings storage storage-end storage-older
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
                      progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
-                     xml-moments given)
+                     xml-moments dbc dbc-none dbc-given given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
                 set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")
+            elseif(mode STREQUAL "dbc-given")
+                set(given_extension "${WXL_TEST_DBC_DIR}")
             endif()
             add_test(NAME extension-host-${mode}
                      COMMAND wxl-client-stand-in ${mode} "$<TARGET_FILE:WarcraftXL>" "${client_built}"
@@ -322,6 +331,18 @@ target_include_directories(wxl-storage-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(wxl-storage-test PRIVATE WarcraftXL::sdk)
 target_compile_definitions(wxl-storage-test PRIVATE ${WXL_DEFS})
 add_test(NAME storage COMMAND wxl-storage-test)
+
+# --- the game's tables over stores laid out as the client's: every column of the catalogue, records plain and packed ---
+add_executable(wxl-dbc-test
+    DbcTest.cpp
+    "${PROJECT_SOURCE_DIR}/src/engine/dbc/ClientRows.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/dbc/Stores.gen.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/dbc/Catalog.gen.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/dbc/Dbc.cpp")
+target_include_directories(wxl-dbc-test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}")
+target_link_libraries(wxl-dbc-test PRIVATE WarcraftXL::sdk)
+target_compile_definitions(wxl-dbc-test PRIVATE ${WXL_DEFS})
+add_test(NAME dbc COMMAND wxl-dbc-test "${WXL_TEST_DBC_DIR}")
 
 # --- the patch folders' listing on a real tree: names present and absent, changes seen, several threads ---
 add_executable(wxl-folder-index-test FolderIndexTest.cpp "${PROJECT_SOURCE_DIR}/src/runtime/archives/FolderIndex.cpp")

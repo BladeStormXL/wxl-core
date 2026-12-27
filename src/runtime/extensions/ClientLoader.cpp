@@ -4,6 +4,7 @@
 
 #include "client/CGxDevice/FrameHooks.hpp"
 #include "common/Log.hpp"
+#include "engine/dbc/ClientRows.hpp"
 #include "engine/events/Event.hpp"
 #include "engine/hook/Hook.hpp"
 #include "engine/patch/Patch.hpp"
@@ -12,6 +13,7 @@
 #include "engine/storage/StorageHook.hpp"
 #include "runtime/HookPoints.hpp"
 #include "runtime/Owners.hpp"
+#include "runtime/dbc/Dbc.hpp"
 #include "runtime/extensions/Extensions.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/net/Messages.hpp"
@@ -116,6 +118,8 @@ namespace wxl::runtime::extensions
         owners::OnDisable("services", &WithdrawServices);
         storage::Publish();
         PublishInterface(WXL_FILES_API_NAME, WXL_FILES_API_VERSION, const_cast<WXL_FilesApi*>(storage::files::Api()));
+        dbc::Use(::wxl::dbc::ClientRows());
+        PublishInterface(WXL_DBC_API_NAME, WXL_DBC_API_VERSION, const_cast<WXL_DbcApi*>(dbc::Api()));
         objects::Publish();
         net::Publish();
         settings::OnDeclared(&settings::PublishSet);

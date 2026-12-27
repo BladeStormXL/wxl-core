@@ -139,6 +139,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishFiles(), "wxl.files", "the \"files\" table");
     Missing(wxl::host::PublishStorage(), "wxl.storage", "the \"files\" table");
     Missing(wxl::host::PublishProgress(), "wxl.progress", "the \"progress\" table");
+    Missing(wxl::host::PublishDbc(), "wxl.dbc", "the \"rows\" table");
     // No warning: an extension may be the one that publishes it, and those that use it do without.
     if (!wxl::host::PublishLooks())
         WLOG_INFO("host: wxl.character-look is not published by the core: the client lacks the \"looks\" table");

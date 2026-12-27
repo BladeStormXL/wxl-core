@@ -11,12 +11,14 @@ target_compile_definitions(wxl_common PRIVATE ${WXL_DEFS})
 
 # The common part: the log and the configuration, the owners and their guard, the event bus, the manifest and its
 # JSON, the loader and its stages, the services, the WXL_Api table, the settings store and service, the interface
-# service's registry, the net service's table. It includes no
+# service's registry, the net service's table, the names and columns of wxl.dbc. It includes no
 # client address and nothing of client/: a host that links it calls the load stages itself
 # (runtime/extensions/Extensions.hpp).
 set(WXL_CORE_COMMON_SRC
     engine/events/Event.cpp
     runtime/Owners.cpp
+    runtime/dbc/Catalog.gen.cpp
+    runtime/dbc/Dbc.cpp
     runtime/extensions/Api.cpp
     runtime/extensions/Extensions.cpp
     runtime/extensions/Json.cpp

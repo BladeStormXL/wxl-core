@@ -47,6 +47,9 @@ namespace wxl::host
     /// before the client's tables are let go: the lists still set go with those.
     void WithdrawLooks();
 
+    /// wxl.dbc: over the "rows" table. Its functions answer on any thread.
+    bool PublishDbc();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

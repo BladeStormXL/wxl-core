@@ -48,9 +48,13 @@
 //   xml-files  the files of wxl.xml: the rules of XmlFileRules.hpp through three extensions; the client is given a function while
 //            one hears, and none before the first and after the last
 //   xml-short, xml-moments  a client whose "xml" table ends before `moments`, one that tells no Base: no service
+//   dbc      wxl.dbc over a file made for each table, the rules of DbcFiles.hpp, before the client reads its tables and after it ends
+//   dbc-none a client without the "rows" table: no service
+//   dbc-given  the same comparison over a folder of the game's files; skipped (77) without one
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
+#include "tests/DbcFiles.hpp"
 #include "tests/FakeLua.hpp"
 #include "tests/XmlFileRules.hpp"
 #include "wxl/abi/CharacterLook.h"
@@ -2304,6 +2308,99 @@ namespace
     void           SetFrame(void (*fn)(void)) { g_frame = fn; ++g_setCalls; }
     int32_t        InHostCode() { return t_hostDepth != 0; }
     void           SetStage(void (*fn)(uint32_t)) { g_stage = fn; ++g_setCalls; }
+
+    // ---- "rows": the tables of the game, read from the files the test gives ----
+    struct HeldTable
+    {
+        const dbcfiles::Table*             table;
+        dbcfiles::File                     file;
+        std::vector<dbcfiles::Place>       places;
+        std::unordered_map<int32_t, uint32_t> last; ///< the last place of each id
+    };
+    std::vector<std::unique_ptr<HeldTable>> g_held; ///< none before the client reads its tables
+    uint32_t                                g_rowsWrong = 0; ///< calls with a table that find did not give
+
+    const HeldTable* HeldBy(const void* table)
+    {
+        for (const auto& held : g_held)
+            if (held.get() == table) return held.get();
+        ++g_rowsWrong;
+        return nullptr;
+    }
+    const void* RowsFind(const char* name, ext_rows_table* out)
+    {
+        for (const auto& held : g_held)
+            if (!_stricmp(held->table->name, name))
+            {
+                if (out && out->struct_size < sizeof *out) return nullptr;
+                if (!out) return held.get();
+                *out = { sizeof *out, held->file.rows, held->table->columns, 0, 0, 0 };
+                for (uint32_t row = 0; row < held->file.rows; ++row)
+                {
+                    const int32_t id = held->file.Id(*held->table, row);
+                    if (!row || id < out->least_id) out->least_id = id;
+                    if (!row || id > out->most_id) out->most_id = id;
+                }
+                return held.get();
+            }
+        return nullptr;
+    }
+    uint32_t RowsPlace(const void* table, int32_t id)
+    {
+        const HeldTable* held = HeldBy(table);
+        const auto       at   = held ? held->last.find(id) : decltype(held->last.find(id)){};
+        return held && at != held->last.end() ? at->second : 0xFFFFFFFFu;
+    }
+    int RowsId(const void* table, uint32_t place, int32_t* out)
+    {
+        const HeldTable* held = HeldBy(table);
+        if (!held || !out || place >= held->file.rows) return 0;
+        *out = held->file.Id(*held->table, place);
+        return 1;
+    }
+    /// Where a value is in the file; null for a place or a column there is not.
+    const char* RowsAt(const HeldTable* held, uint32_t place, uint32_t column)
+    {
+        return held && place < held->file.rows && column < held->places.size() ? held->file.Row(*held->table, place) + held->places[column].offset : nullptr;
+    }
+    int RowsNumber(const void* table, uint32_t place, uint32_t column, uint32_t* out)
+    {
+        const HeldTable* held = HeldBy(table);
+        const char*      at   = RowsAt(held, place, column);
+        if (!at || !out) return 0;
+        const auto kind = held->places[column].kind;
+        if (kind == dbcfiles::Kind::Text || kind == dbcfiles::Kind::Localised) return 0;
+        *out = kind == dbcfiles::Kind::Byte ? uint8_t(*at) : dbcfiles::Word(at);
+        return 1;
+    }
+    constexpr uint32_t kRowsLanguage = 2;
+    const char* RowsText(const void* table, uint32_t place, uint32_t column)
+    {
+        const HeldTable* held = HeldBy(table);
+        const char*      at   = RowsAt(held, place, column);
+        if (!at) return nullptr;
+        const auto& where = held->places[column];
+        if (where.kind != dbcfiles::Kind::Text && where.kind != dbcfiles::Kind::Localised) return nullptr;
+        if (where.kind == dbcfiles::Kind::Localised) at += int(where.first + 4 * kRowsLanguage) - int(where.offset);
+        const uint32_t text = dbcfiles::Word(at);
+        return text < held->file.textBytes ? held->file.texts + text : "";
+    }
+    ext_rows_api g_rowsApi = { sizeof(ext_rows_api), 1, &RowsFind, &RowsPlace, &RowsId, &RowsNumber, &RowsText };
+
+    /// The client reads its tables: `files`, one for each table of the catalogue, stay with the caller.
+    void ReadTables(const std::vector<std::string>& files)
+    {
+        for (uint32_t i = 0; i < dbcfiles::kTableCount; ++i)
+        {
+            if (files[i].empty()) continue;
+            const dbcfiles::Table& table = dbcfiles::kTables[i];
+            auto held = std::make_unique<HeldTable>(HeldTable{ &table, dbcfiles::File(table, files[i]), dbcfiles::Places(table), {} });
+            if (!held->file.fault.empty()) { std::printf("FAIL %s: %s\n", table.name, held->file.fault.c_str()); ++g_failures; continue; }
+            for (uint32_t row = 0; row < held->file.rows; ++row) held->last[held->file.Id(table, row)] = row;
+            g_held.push_back(std::move(held));
+        }
+    }
+
     bool           g_older = false; ///< a client of before: its tables are given whatever the version asked for
     std::map<std::string, uint32_t> g_asked; ///< the version each table was asked with
     const void*    Get(const char* name, uint32_t version)
@@ -2321,6 +2418,7 @@ namespace
         if (!std::strcmp(name, "widgets") && !g_noWidgets) table = &g_widgets, has = g_widgets.version;
         if (!std::strcmp(name, "objects") && !g_noObjects) table = &g_objectsApi, has = g_objectsApi.version;
         if (!std::strcmp(name, "xml")) table = &g_xmlApi, has = g_xmlApi.version;
+        if (!std::strcmp(name, "rows")) table = &g_rowsApi, has = g_rowsApi.version;
         return g_older || version == has ? table : nullptr;
     }
     ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
@@ -2343,6 +2441,7 @@ namespace
         Poison(g_xmlApi);
         Poison(g_widgets);
         Poison(g_looksApi);
+        Poison(g_rowsApi);
     }
 
     HMODULE g_dll = nullptr;
@@ -5898,6 +5997,85 @@ namespace
         g_stop();
     }
 
+    // ---- wxl.dbc ----
+
+    int Tables(const std::string& folder, bool given)
+    {
+        std::vector<std::string> files;
+        uint32_t                 found = dbcfiles::kTableCount;
+        if (given)
+        {
+            files = dbcfiles::ReadAll(folder, found);
+            if (folder.empty() || !found)
+            {
+                std::printf("no folder of files given: skipped\n");
+                return 77;
+            }
+        }
+        else files = dbcfiles::MakeAll(), dbcfiles::Plant(files);
+        Stage("tabled", g_built + "\\wxl-test-tabled\\wxl-test-tabled.dll", ManifestOf(g_built + "\\wxl-test-tabled\\wxl.json"));
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Logged("tabled: the service found, Spell refused: Spell: the client has not read it yet"));
+        const auto get = reinterpret_cast<const WXL_DbcApi* (*)()>(GetProcAddress(GetModuleHandleA("tabled.dll"), "Test_Dbc"));
+        const WXL_DbcApi* api = get ? get() : nullptr;
+        CHECK(api);
+        if (!api) return 0;
+        // One the client holds with other columns, one it does not hold.
+        char                   why[160];
+        const dbcfiles::Table& map = dbcfiles::Named("Map");
+        const uint32_t         at  = uint32_t(&map - dbcfiles::kTables);
+        if (!given)
+        {
+            std::vector<std::string> spell(dbcfiles::kTableCount);
+            spell[&dbcfiles::Named("Spell") - dbcfiles::kTables] = files[&dbcfiles::Named("Spell") - dbcfiles::kTables];
+            spell[at] = files[at];
+            ReadTables(spell);
+            dbcfiles::Table shorter = map;
+            --shorter.columns;
+            for (auto& held : g_held)
+                if (held->table == &map) held->table = &shorter;
+            CHECK(!api->Open("Map", why, sizeof why) && !std::strcmp(why, "Map: this client holds it with other columns"));
+            CHECK(!api->Open("Faction", why, sizeof why) && !std::strcmp(why, "Faction: this client does not hold it"));
+            g_held.clear();
+        }
+        ReadTables(files);
+        if (!given) dbcfiles::Rules(*api, kRowsLanguage, [](bool right, const char* what) {
+            if (!right) std::printf("FAIL %s\n", what), ++g_failures;
+        });
+        // From two threads at once.
+        uint32_t    other = 0;
+        std::thread second([&] { other = dbcfiles::CompareAll(*api, files, kRowsLanguage, "a second thread"); });
+        CHECK(dbcfiles::CompareAll(*api, files, kRowsLanguage, "the main thread") == found);
+        second.join();
+        CHECK(other == found && g_rowsWrong == 0);
+        const WXL_DbcTable held = api->Open("Map", nullptr, 0);
+        CHECK(held && api->RowCount(held));
+        // The client ends: its table is gone, a handle still held answers nothing.
+        g_stage(3);
+        PoisonTables();
+        CHECK(!api->Open("Map", why, sizeof why) && !std::strcmp(why, "Map: the client has not read it yet"));
+        int32_t id = 77;
+        CHECK(!api->RowCount(held) && !api->LowestId(held) && !api->HighestId(held) && api->PlaceOf(held, 1) == WXL_DBC_NONE && !api->IdAt(held, 0, &id) &&
+              id == 77 && !api->Value(held, 0, 0) && !api->Text(held, 0, 1));
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+        return 0;
+    }
+
+    void TablesNone()
+    {
+        g_lacks = "rows";
+        Stage("tabled", g_built + "\\wxl-test-tabled\\wxl-test-tabled.dll", ManifestOf(g_built + "\\wxl-test-tabled\\wxl.json"));
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Logged("tabled: the service missing, Spell refused"));
+        g_stage(3);
+        g_stop();
+    }
+
     // ---- an extension given by path ----
 
     int Given(const std::string& path)
@@ -5949,7 +6127,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -6055,6 +6233,9 @@ int main(int argc, char** argv)
     else if (mode == "xml-files") Files();
     else if (mode == "xml-short") WordsOlder(true);
     else if (mode == "xml-moments") WordsOlder(false);
+    else if (mode == "dbc") Tables("", false);
+    else if (mode == "dbc-none") TablesNone();
+    else if (mode == "dbc-given") skipped = Tables(given, true);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

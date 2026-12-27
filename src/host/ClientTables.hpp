@@ -6,7 +6,7 @@
 //
 // Every function of every table is called on the main thread, the one that called ext_host_start; from another one
 // the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files", and so
-// is every function of "progress", two threads at once. The functions given to `set_resolver` and `set_provider` of
+// is every function of "progress" and of "rows", two threads at once. The functions given to `set_resolver` and `set_provider` of
 // "files" are called by the client on any thread. What `get` answered works until the call of the closing stage has
 // returned (until ext_host_stop when that stage is never told): the tables are then let go (Release), and each
 // function below does nothing and answers 0, null, or what it says.
@@ -300,6 +300,31 @@ extern "C"
         uint32_t (*shown)(uint64_t subject, ext_look_choice* out, uint32_t capacity);
         void (*set_shown)(void (*fn)(uint64_t subject, uint32_t revision));
     };
+
+    /// What `find` of "rows" tells of a table.
+    struct ext_rows_table
+    {
+        uint32_t struct_size; ///< set before the call
+        uint32_t rows;
+        uint32_t columns;  ///< of the 3.3.5 file, a localised text counted as its 17
+        int32_t  least_id; ///< both 0 without rows
+        int32_t  most_id;
+        int32_t  newer; ///< 1 when the client also took a .db2 file of this name, whose rows are not here
+    };
+
+    /// The 3.3.5 tables of the game as the client holds them, read only: a row by its place in the file, a column by its
+    /// number there. Every function is for any thread, without a lock. `find` answers null until the client has read its
+    /// tables, before its login screen; from then on a table, a place and a text hold until the client closes.
+    struct ext_rows_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        const void* (*find)(const char* name, ext_rows_table* out);
+        uint32_t (*place)(const void* table, int32_t id);
+        int (*id)(const void* table, uint32_t place, int32_t* out);
+        int (*number)(const void* table, uint32_t place, uint32_t column, uint32_t* out);
+        const char* (*text)(const void* table, uint32_t place, uint32_t column);
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -326,6 +351,9 @@ static_assert(sizeof(ext_look_state) == 40 && offsetof(ext_look_state, newer) ==
               offsetof(ext_look_state, class_id) == 28 && offsetof(ext_look_state, kept_count) == 36);
 static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 && offsetof(ext_looks_api, state) == 24 &&
               offsetof(ext_looks_api, shown) == 40 && offsetof(ext_looks_api, set_shown) == 48);
+static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
+static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
+              offsetof(ext_rows_api, text) == 40);
 
 namespace wxl::host::client
 {
@@ -333,7 +361,10 @@ namespace wxl::host::client
 
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
-                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1;
+                       kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1;
+
+    /// What "rows" answers for a row there is not.
+    constexpr uint32_t kNoRow = 0xFFFFFFFFu;
 
     /// Flags of ext_progress_desc, and the most bytes the client copies of each of its texts.
     constexpr uint32_t kProgressCancel = 1, kProgressNoTotal = 2;
@@ -362,6 +393,7 @@ namespace wxl::host::client
     inline const ext_looks_api*     g_looks     = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
+    inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
 
     // Whose fault a fault is. A fault raised while a function of the client runs is the client's, whoever called
     // that function: unwinding the client from the middle of it would leave what it was doing half done. So each
@@ -423,6 +455,7 @@ namespace wxl::host::client
         // Taken without its last function too: HasProvider says which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
+        g_rows.store(Get<ext_rows_api>("rows", kRowsVersion), std::memory_order_release);
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
@@ -431,6 +464,7 @@ namespace wxl::host::client
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
+        g_rows.store(nullptr, std::memory_order_release);
     }
 
     inline void Unbind()
@@ -1458,6 +1492,58 @@ namespace wxl::host::client
             if (!table) return 0;
             const Into into;
             return table->close(handle);
+        }
+    }
+
+    namespace rows
+    {
+        // Any thread, two at once. Each reads the table once. A table of the client, a place and a column are held against
+        // what there is by the client itself.
+
+        /// Whether the client gives its rows, read or not yet.
+        inline bool Serving() { return g_rows.load(std::memory_order_acquire) != nullptr; }
+
+        /// The table of a name, in either case; null when the client does not hold it or has not read its tables.
+        inline const void* Find(const char* name, ext_rows_table& out)
+        {
+            out               = ext_rows_table{};
+            out.struct_size   = sizeof out;
+            const auto* table = g_rows.load(std::memory_order_acquire);
+            if (!table) return nullptr;
+            const Into into;
+            return table->find(name, &out);
+        }
+        /// The place of the last row of a number, or kNoRow.
+        inline uint32_t Place(const void* held, int32_t id)
+        {
+            const auto* table = g_rows.load(std::memory_order_acquire);
+            if (!table) return kNoRow;
+            const Into into;
+            return table->place(held, id);
+        }
+        /// The number of the row at a place, which is the place in a file without a column for it.
+        inline bool Id(const void* held, uint32_t place, int32_t& out)
+        {
+            const auto* table = g_rows.load(std::memory_order_acquire);
+            if (!table) return false;
+            const Into into;
+            return table->id(held, place, &out) != 0;
+        }
+        /// The 32 bits of a column, one of a byte widened without its sign; false for a text.
+        inline bool Number(const void* held, uint32_t place, uint32_t column, uint32_t& out)
+        {
+            const auto* table = g_rows.load(std::memory_order_acquire);
+            if (!table) return false;
+            const Into into;
+            return table->number(held, place, column, &out) != 0;
+        }
+        /// "" for an empty text, null for a column that is none. Any column of a localised text gives the client's language.
+        inline const char* Text(const void* held, uint32_t place, uint32_t column)
+        {
+            const auto* table = g_rows.load(std::memory_order_acquire);
+            if (!table) return nullptr;
+            const Into into;
+            return table->text(held, place, column);
         }
     }
 
