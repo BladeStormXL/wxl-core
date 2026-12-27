@@ -67,10 +67,9 @@ namespace wxl::dbc
         {
             if (At(table).loaded) return svc::Held::Yes;
             if (kLayouts[table].late) return svc::Held::NotYet;
-            // A store whose file has no row is never marked: the others say whether the files were read. Any of them has
-            // rows, and Spell is read late.
-            const uint32_t spell = svc::FindTable("Spell");
-            return At(spell).loaded ? svc::Held::Yes : svc::Held::NotYet;
+            // A store whose file has no row is never marked. It is empty once the client has read the last file of its order
+            // (StaticDBLoadAll 0x006337D0), which has rows; before that, nothing tells it from one that is still to be read.
+            return At(svc::FindTable("SoundFilterElem")).loaded ? svc::Held::Yes : svc::Held::NotYet;
         }
 
         bool Ends(uint32_t table, int32_t& lowest, int32_t& highest)
@@ -94,7 +93,8 @@ namespace wxl::dbc
                 const uint32_t  size = kLayouts[table].recordBytes;
                 return from / size < rows && from % size == 0 ? uint32_t(from / size) : WXL_DBC_NONE;
             }
-            // The records of an RLE store follow each other in its block: the pointers to them grow.
+            // The client lays the records of an RLE store one after another in its block, so the pointers to them grow. Rows
+            // that something else put there may be in any order: what the first search misses is looked for one by one.
             const auto* records = static_cast<const uint8_t* const*>(store.records);
             uint32_t    low = 0, high = rows;
             while (low < high)
@@ -103,7 +103,10 @@ namespace wxl::dbc
                 if (reinterpret_cast<uintptr_t>(records[middle]) < at) low = middle + 1;
                 else high = middle;
             }
-            return low < rows && records[low] == record ? low : WXL_DBC_NONE;
+            if (low < rows && records[low] == record) return low;
+            for (uint32_t i = 0; i < rows; ++i)
+                if (records[i] == record) return i;
+            return WXL_DBC_NONE;
         }
 
         bool Id(uint32_t table, uint32_t place, int32_t& id)

@@ -160,11 +160,18 @@ int main(int argc, char** argv)
     CHECK(!api.Open("Spell", why, sizeof why) && !std::strcmp(why, "Spell: the client has not read it yet"));
     CHECK(!api.Open("Map", why, sizeof why) && !std::strcmp(why, "Map: the client has not read it yet"));
 
-    // Once the client has read them: a file without rows is an empty table, one read at its first use is not there yet.
+    // While it reads them: what is read opens, and a table still to be read is not taken for one without rows.
     std::vector<std::string> some(kTableCount);
     some[&Named("Spell") - kTables] = Make(Named("Spell"), 3);
     Client early(some, false);
     wxl::dbc::UseStores(early.list.data(), &packed);
+    CHECK(api.RowCount(api.Open("Spell", nullptr, 0)) == 3);
+    CHECK(!api.Open("Vehicle", why, sizeof why) && !std::strcmp(why, "Vehicle: the client has not read it yet"));
+    CHECK(!api.Open("WorldChunkSounds", why, sizeof why) && !std::strcmp(why, "WorldChunkSounds: the client has not read it yet"));
+    // Once the last file is read: one without rows is an empty table, one read at its first use is not there yet.
+    some[&Named("SoundFilterElem") - kTables] = Make(Named("SoundFilterElem"), 3);
+    Client read(some, false);
+    wxl::dbc::UseStores(read.list.data(), &packed);
     CHECK(!api.Open("DeclinedWord", why, sizeof why) && !std::strcmp(why, "DeclinedWord: the client has not read it yet"));
     const WXL_DbcTable chunks = api.Open("WorldChunkSounds", nullptr, 0);
     CHECK(chunks && !api.RowCount(chunks));
@@ -179,6 +186,39 @@ int main(int argc, char** argv)
     wxl::dbc::UseStores(dense.list.data(), &packed);
     CHECK(CompareAll(api, files, kLanguage, "packed") == kTableCount);
     Unpacked();
+
+    // A packed table whose records something else put there in another order: every id has its row all the same. A pointer
+    // that is none of the records has no place.
+    {
+        const Table&             spells = Named("Spell");
+        std::vector<std::string> one(kTableCount);
+        one[&spells - kTables] = Make(spells, 50);
+        Client             other(one, true);
+        Store&             store  = other.stores[&spells - kTables];
+        void**             places = static_cast<void**>(store.records);
+        const File         file(spells, one[&spells - kTables]);
+        const WXL_DbcTable spell  = api.Open("Spell", nullptr, 0);
+        wxl::dbc::UseStores(other.list.data(), &packed);
+        std::reverse(places, places + 50);
+        for (uint32_t row = 3; row < 50; ++row)
+        {
+            const uint32_t place = api.PlaceOf(spell, file.Id(spells, row));
+            int32_t        found = 0;
+            CHECK(api.IdAt(spell, place, &found) && found == file.Id(spells, row));
+        }
+        std::reverse(places, places + 50);
+        const int32_t id    = file.Id(spells, 20);
+        void*&        there = const_cast<void*&>(store.byId[id - store.lowest]);
+        CHECK(api.PlaceOf(spell, id) == 20);
+        there = static_cast<uint8_t*>(there) + 1;
+        CHECK(api.PlaceOf(spell, id) == WXL_DBC_NONE);
+        // The rows as the client leaves them when it lets a table go (Free): still marked, still counted, no longer there.
+        store.records = nullptr, store.byId = nullptr, store.texts = nullptr;
+        int32_t none = 77;
+        CHECK(!api.RowCount(spell) && !api.LowestId(spell) && !api.HighestId(spell) && api.PlaceOf(spell, id) == WXL_DBC_NONE &&
+              !api.IdAt(spell, 0, &none) && none == 77 && !api.Value(spell, 0, 0) && !api.Text(spell, 0, api.Column(spell, "Name_lang", 0)));
+        wxl::dbc::UseStores(dense.list.data(), &packed);
+    }
 
     // The rows of a table replaced under a handle that is held: a longer file, then a shorter one.
     const Table&       map  = Named("Map");

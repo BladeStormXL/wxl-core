@@ -476,7 +476,7 @@ namespace wxl::dbc
             0x0, 0x4, 0x8, 0xC, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x40, 0x44,
             0x48, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68, 0x6C, 0x70, 0x74, 0x78, 0x7C, 0x80, 0x84,
             0x88, 0x8C, 0x90, 0x94, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4, 0xB8, 0xBC, 0xC0, 0xC4,
-            0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4,
+            0xC8, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4,
             // VehicleUIIndicator
             0x0, 0x4,
             // VehicleUIIndSeat
@@ -738,24 +738,24 @@ namespace wxl::dbc
         { off::g_unitBloodLevelsDB, 0x10, 0x0, false, false, kAll + 1387 }, // UnitBloodLevels
         { off::g_vehicleDB, 0xA0, 0x0, false, false, kAll + 1389 }, // Vehicle
         { off::g_vehicleSeatDB, 0xE8, 0x0, false, false, kAll + 1418 }, // VehicleSeat
-        { off::g_vehicleUIIndicatorDB, 0x8, 0x0, false, false, kAll + 1474 }, // VehicleUIIndicator
-        { off::g_vehicleUIIndSeatDB, 0x14, 0x0, false, false, kAll + 1476 }, // VehicleUIIndSeat
-        { off::g_videoHardwareDB, 0x5C, 0x0, false, false, kAll + 1481 }, // VideoHardware
-        { off::g_vocalUISoundsDB, 0x1C, 0x0, false, false, kAll + 1504 }, // VocalUISounds
-        { off::g_weaponImpactSoundsDB, 0x5C, 0x0, false, false, kAll + 1509 }, // WeaponImpactSounds
-        { off::g_weaponSwingSounds2DB, 0x10, 0x0, false, false, kAll + 1514 }, // WeaponSwingSounds2
-        { off::g_weatherDB, 0x20, 0x0, false, false, kAll + 1518 }, // Weather
-        { off::g_wmoAreaTableDB, 0x30, 0x0, false, false, kAll + 1524 }, // WMOAreaTable
-        { off::g_worldChunkSoundsDB, 0x28, 0x24, false, false, kAll + 1536 }, // WorldChunkSounds
-        { off::g_worldMapAreaDB, 0x2C, 0x0, false, false, kAll + 1545 }, // WorldMapArea
-        { off::g_worldMapContinentDB, 0x38, 0x0, false, false, kAll + 1556 }, // WorldMapContinent
-        { off::g_worldMapOverlayDB, 0x44, 0x0, false, false, kAll + 1567 }, // WorldMapOverlay
-        { off::g_worldMapTransformsDB, 0x28, 0x0, false, false, kAll + 1581 }, // WorldMapTransforms
-        { off::g_worldSafeLocsDB, 0x18, 0x0, false, false, kAll + 1588 }, // WorldSafeLocs
-        { off::g_worldStateUIDB, 0x3C, 0x0, false, false, kAll + 1592 }, // WorldStateUI
-        { off::g_worldStateZoneSoundsDB, 0x24, 0x20, false, false, kAll + 1605 }, // WorldStateZoneSounds
-        { off::g_zoneIntroMusicTableDB, 0x14, 0x0, false, false, kAll + 1613 }, // ZoneIntroMusicTable
-        { off::g_zoneMusicDB, 0x20, 0x0, false, false, kAll + 1618 }, // ZoneMusic
+        { off::g_vehicleUIIndicatorDB, 0x8, 0x0, false, false, kAll + 1472 }, // VehicleUIIndicator
+        { off::g_vehicleUIIndSeatDB, 0x14, 0x0, false, false, kAll + 1474 }, // VehicleUIIndSeat
+        { off::g_videoHardwareDB, 0x5C, 0x0, false, false, kAll + 1479 }, // VideoHardware
+        { off::g_vocalUISoundsDB, 0x1C, 0x0, false, false, kAll + 1502 }, // VocalUISounds
+        { off::g_weaponImpactSoundsDB, 0x5C, 0x0, false, false, kAll + 1507 }, // WeaponImpactSounds
+        { off::g_weaponSwingSounds2DB, 0x10, 0x0, false, false, kAll + 1512 }, // WeaponSwingSounds2
+        { off::g_weatherDB, 0x20, 0x0, false, false, kAll + 1516 }, // Weather
+        { off::g_wmoAreaTableDB, 0x30, 0x0, false, false, kAll + 1522 }, // WMOAreaTable
+        { off::g_worldChunkSoundsDB, 0x28, 0x24, false, false, kAll + 1534 }, // WorldChunkSounds
+        { off::g_worldMapAreaDB, 0x2C, 0x0, false, false, kAll + 1543 }, // WorldMapArea
+        { off::g_worldMapContinentDB, 0x38, 0x0, false, false, kAll + 1554 }, // WorldMapContinent
+        { off::g_worldMapOverlayDB, 0x44, 0x0, false, false, kAll + 1565 }, // WorldMapOverlay
+        { off::g_worldMapTransformsDB, 0x28, 0x0, false, false, kAll + 1579 }, // WorldMapTransforms
+        { off::g_worldSafeLocsDB, 0x18, 0x0, false, false, kAll + 1586 }, // WorldSafeLocs
+        { off::g_worldStateUIDB, 0x3C, 0x0, false, false, kAll + 1590 }, // WorldStateUI
+        { off::g_worldStateZoneSoundsDB, 0x24, 0x20, false, false, kAll + 1603 }, // WorldStateZoneSounds
+        { off::g_zoneIntroMusicTableDB, 0x14, 0x0, false, false, kAll + 1611 }, // ZoneIntroMusicTable
+        { off::g_zoneMusicDB, 0x20, 0x0, false, false, kAll + 1616 }, // ZoneMusic
     };
     static_assert(sizeof(kLayouts) / sizeof(kLayouts[0]) == runtime::dbc::kTableCount);
 }

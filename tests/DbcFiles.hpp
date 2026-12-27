@@ -306,6 +306,8 @@ namespace dbcfiles
             {
                 const uint32_t language = (places[column].offset - places[column].first) / 4;
                 if (language < 16) second[places[column].offset] = char(1 + language * 2);
+                if (language == 0) first[places[column].offset] = 1; // a text in the first language alone
+                if (language == 16) second[places[column].offset] = 0x7F;
             }
         std::string texts(1, '\0');
         for (char c = 'a'; c < 'a' + 16; ++c) texts += c, texts += '\0';
@@ -355,6 +357,16 @@ namespace dbcfiles
               "an array and its end");
         check(name != WXL_DBC_NONE && api.Column(spell, "Name_lang", 1) == WXL_DBC_NONE, "a localised text is one column by its name");
 
+        // A seat of a vehicle, whose columns the catalogue names itself: the bones and the vector of the camera.
+        const WXL_DbcTable seat = api.Open("VehicleSeat", nullptr, 0);
+        check(api.Column(seat, "VehicleRideAnimLoop", 0) == 35 && api.Column(seat, "VehicleEnterAnimBone", 0) == 36 &&
+                  api.Column(seat, "VehicleExitAnimBone", 0) == 37 && api.Column(seat, "VehicleRideAnimLoopBone", 0) == 38 &&
+                  api.Column(seat, "VehicleEnterAnimDelay", 0) == 39,
+              "the bones of a seat");
+        check(api.Column(seat, "CameraExitingDuration", 0) == 49 && api.Column(seat, "CameraOffset", 0) == 50 && api.Column(seat, "CameraOffset", 2) == 52 &&
+                  api.Column(seat, "CameraOffset", 3) == WXL_DBC_NONE && api.Column(seat, "CameraPosChaseRate", 0) == 53,
+              "the camera of a seat");
+
         // The rows of the condition, every value as written in Plant.
         const WXL_DbcTable condition = api.Open("SpellItemEnchantmentCondition", nullptr, 0);
         const auto value = [&](const char* column, uint32_t element) { return api.Value(condition, 0, api.Column(condition, column, element)); };
@@ -371,9 +383,10 @@ namespace dbcfiles
         check(api.RowCount(sub) == 2 && api.LowestId(sub) == 0 && api.HighestId(sub) == 1 && api.PlaceOf(sub, 1) == 1 && api.PlaceOf(sub, 4) == WXL_DBC_NONE &&
                   api.IdAt(sub, 1, &id) && id == 1 && !api.IdAt(sub, 2, &id) && id == 1,
               "rows without an id are numbered by their place");
-        check(api.Value(sub, 1, 0) == 4 && api.Value(sub, 1, 1) == 7 && !std::strcmp(api.Text(sub, 0, text), ""), "their columns");
+        check(api.Value(sub, 1, 0) == 4 && api.Value(sub, 1, 1) == 7 && !std::strcmp(api.Text(sub, 0, text), ""), "their columns, and no text in the language of the client");
         const char want[2] = { char('a' + language), 0 };
         for (uint32_t i = 0; i < 17; ++i) check(!std::strcmp(api.Text(sub, 1, text + i), want), "a localised text");
+        check(!api.Value(sub, 1, text + 16), "the flags of a localised text are no number");
         // A file without rows.
         const WXL_DbcTable empty = api.Open("Startup_Strings", why, sizeof why);
         check(empty && !*why && !api.RowCount(empty) && !api.LowestId(empty) && !api.HighestId(empty) && api.PlaceOf(empty, 0) == WXL_DBC_NONE &&
