@@ -355,6 +355,18 @@ extern "C"
         float    soft_left, soft_top, soft_right, soft_bottom;
     };
 
+    /// What an animation does in place of what its class does.
+    struct ext_drawing_animation
+    {
+        uint32_t struct_size;
+        uint32_t property;           ///< kAnimate*
+        uint64_t target;             ///< 0: what its group is on
+        float    from[4], to[4];
+        float    origin_x, origin_y; ///< in the rectangle of the target, for a scale and a turn
+        uint32_t flags;
+        uint32_t columns, rows, frames; ///< of a sheet
+    };
+
     /// What the client draws for the interface beside its own methods, on the frames and the regions of "widgets". Every
     /// function that sets answers 1 done, 0 refused, or -1: a protected frame in combat, with an addon's taint in place. The
     /// table grows at its end, by groups of functions that come whole.
@@ -376,6 +388,9 @@ extern "C"
         int (*set_masks)(uint64_t texture, const ext_drawing_mask* masks, uint32_t count);
         int (*set_effect)(uint64_t texture, const ext_drawing_effect* effect);
         int (*set_own_drawing)(uint64_t frame, int on); ///< a cooldown or a status bar; 1 the stock state
+        // Or before these.
+        int (*set_animation)(uint64_t animation, const ext_drawing_animation* change);
+        int (*set_group_end)(uint64_t group, uint32_t flags);
     };
 }
 
@@ -406,11 +421,16 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
-static_assert(sizeof(ext_drawing_api) == 80 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+static_assert(sizeof(ext_drawing_api) == 96 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
               offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
               offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48 &&
               offsetof(ext_drawing_api, set_masks) == 56 && offsetof(ext_drawing_api, set_effect) == 64 &&
-              offsetof(ext_drawing_api, set_own_drawing) == 72);
+              offsetof(ext_drawing_api, set_own_drawing) == 72 && offsetof(ext_drawing_api, set_animation) == 80 &&
+              offsetof(ext_drawing_api, set_group_end) == 88);
+static_assert(sizeof(ext_drawing_animation) == 72 && offsetof(ext_drawing_animation, target) == 8 &&
+              offsetof(ext_drawing_animation, from) == 16 && offsetof(ext_drawing_animation, to) == 32 &&
+              offsetof(ext_drawing_animation, origin_x) == 48 && offsetof(ext_drawing_animation, flags) == 56 &&
+              offsetof(ext_drawing_animation, columns) == 60 && offsetof(ext_drawing_animation, frames) == 68);
 static_assert(sizeof(ext_drawing_mask) == 16 && offsetof(ext_drawing_mask, outside_x) == 8 && sizeof(ext_drawing_effect) == 48 &&
               offsetof(ext_drawing_effect, grey) == 8 && offsetof(ext_drawing_effect, angle_from) == 16 &&
               offsetof(ext_drawing_effect, angle_soft) == 24 && offsetof(ext_drawing_effect, soft_left) == 32);
@@ -445,6 +465,9 @@ namespace wxl::host::client
     constexpr uint32_t kLevelFixed = 1, kStrataFixed = 2, kLevelKeep = 4;
     constexpr uint32_t kPictureRepeatX = 1, kPictureRepeatY = 2;
     constexpr uint32_t kMasksMost = 3, kMaskOutsideLast = 3;
+    constexpr uint32_t kAnimateAlpha = 1, kAnimateScale = 2, kAnimateMove = 3, kAnimateTurn = 4, kAnimateCoordinates = 5,
+                       kAnimateFrames = 6, kAnimateAngles = 7, kAnimateColour = 8;
+    constexpr uint32_t kAnimationAdd = 1, kGroupKeepAlpha = 1;
     /// The bits of ext_drawing_api::can: the programs of masks and effects, from the files of the player, are there now and stay; a
     /// combat runs.
     constexpr uint32_t kDrawingProgram = 1, kDrawingHeld = 2;
@@ -1692,7 +1715,12 @@ namespace wxl::host::client
         inline bool HasTurns() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_masks); }
         inline bool HasMasks() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_effect); }
         inline bool HasEffects() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_own_drawing); }
-        inline bool HasOwnDrawing() { return g_drawing && g_drawing->struct_size >= sizeof(ext_drawing_api); }
+        inline bool HasOwnDrawing() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_animation); }
+        /// Both functions, the end of the second: a table that grows again changes nothing here.
+        inline bool HasAnimations()
+        {
+            return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_group_end) + sizeof g_drawing->set_group_end;
+        }
 
         /// Whether masks and effects would be drawn now. Not so at the start, nor ever without the files.
         inline bool ProgramReady()
@@ -1766,6 +1794,20 @@ namespace wxl::host::client
             if (!HasOwnDrawing()) return kDrawRefused;
             const Into into;
             return g_drawing->set_own_drawing(frame, on ? 1 : 0);
+        }
+        /// Null: what its class does. Allowed at any time, whatever the taint, also while the group plays; as the one below.
+        inline int SetAnimation(uint64_t animation, const ext_drawing_animation* change)
+        {
+            if (!HasAnimations()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_animation(animation, change);
+        }
+        /// kGroup* flags, 0 for the stock end.
+        inline int SetGroupEnd(uint64_t group, uint32_t flags)
+        {
+            if (!HasAnimations()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_group_end(group, flags);
         }
     }
 }

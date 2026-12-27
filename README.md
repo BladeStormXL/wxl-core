@@ -32,8 +32,8 @@ themselves before they are loaded, when it tells each one it reads, through `wxl
 the characters when the client draws them, through `wxl.dbc` the rows of the game's own tables, when the client gives
 them, and through `wxl.drawing` what the client can draw for the interface beside its own methods, when it can: frames that
 cut what they hold, levels, an order inside a layer, borders of a texture that do not stretch, textures that are turned,
-masks and sweeps where the player has the newer files they need. The hooks, the patches and everything under `src/client` stay the
-32-bit client's.
+masks and sweeps where the player has the newer files they need, animations of another piece than the one their group is
+on. The hooks, the patches and everything under `src/client` stay the 32-bit client's.
 
 Documentation: wxl_docs/core
 

@@ -202,7 +202,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
                      progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
                      xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless
-                     drawing-effectless drawing-ownless drawing-short drawing-none
+                     drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-short drawing-none
                      given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")

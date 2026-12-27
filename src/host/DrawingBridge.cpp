@@ -18,6 +18,10 @@
 //
 // The end of a level. The ties to the parent come back alone, and the level stays the one the frame has at that moment.
 //
+// The end in the middle of a play. The client gives an animation its class back where it stands, and its target is as before; the
+// group plays on. The target of an animation is not kept here: when it ends the client keeps the animation, which changes nothing
+// then, and its class still comes back with the end of the extension.
+//
 // What is kept is a few words for each widget something was done to. All of it goes with the interface, and that of widgets
 // that ended is dropped each time the count has doubled.
 
@@ -52,8 +56,13 @@ namespace
     static_assert(client::kLevelFixed == WXL_LEVEL_FIXED && client::kStrataFixed == WXL_STRATA_FIXED);
     static_assert(client::kPictureRepeatX == WXL_PICTURE_REPEAT_X && client::kPictureRepeatY == WXL_PICTURE_REPEAT_Y);
     static_assert(client::kMasksMost == WXL_MASKS_MAX && client::kMaskOutsideLast == WXL_MASK_NOTHING_SHOWS);
+    static_assert(client::kAnimateAlpha == WXL_ANIMATE_ALPHA && client::kAnimateScale == WXL_ANIMATE_SCALE &&
+                  client::kAnimateMove == WXL_ANIMATE_MOVE && client::kAnimateTurn == WXL_ANIMATE_TURN &&
+                  client::kAnimateCoordinates == WXL_ANIMATE_COORDINATES && client::kAnimateFrames == WXL_ANIMATE_FRAMES &&
+                  client::kAnimateAngles == WXL_ANIMATE_ANGLES && client::kAnimateColour == WXL_ANIMATE_COLOUR);
+    static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
 
-    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing };
+    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing, Animation, GroupEnd };
     /// What the client refuses a script in combat, on a protected frame. The rest is a look, set and put back at any time.
     bool Waits(Kind kind) { return kind == Kind::Clip || kind == Kind::Level; }
     using Thing = std::pair<WXL_Widget, Kind>;
@@ -133,6 +142,7 @@ namespace
         if (!std::strcmp(what, WXL_DRAWING_MASKS)) return cd::HasMasks() && cd::ProgramReady() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_EFFECTS)) return cd::HasEffects() && cd::ProgramReady() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_OWN_DRAWING)) return cd::HasOwnDrawing() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_ANIMATIONS)) return cd::HasAnimations() ? 1 : 0;
         return 0;
     }
 
@@ -157,9 +167,10 @@ namespace
     }
 
     /// The sizes of the structs in the first version: what a caller left out of them since would be stock.
-    constexpr uint32_t kPictureFirst = offsetof(WXL_DrawingPicture, reserved) + sizeof(uint32_t);
-    constexpr uint32_t kMaskFirst    = offsetof(WXL_DrawingMask, texture) + sizeof(WXL_Widget);
-    constexpr uint32_t kEffectFirst  = offsetof(WXL_DrawingEffect, softBottom) + sizeof(float);
+    constexpr uint32_t kPictureFirst   = offsetof(WXL_DrawingPicture, reserved) + sizeof(uint32_t);
+    constexpr uint32_t kMaskFirst      = offsetof(WXL_DrawingMask, texture) + sizeof(WXL_Widget);
+    constexpr uint32_t kEffectFirst    = offsetof(WXL_DrawingEffect, softBottom) + sizeof(float);
+    constexpr uint32_t kAnimationFirst = offsetof(WXL_DrawingAnimation, frames) + sizeof(uint32_t);
 
     int __cdecl ApiPicture(WXL_Widget texture, const WXL_DrawingPicture* picture)
     {
@@ -215,6 +226,28 @@ namespace
         return Settle(cd::SetOwnDrawing(frame, on != 0), frame, Kind::OwnDrawing, on != 0);
     }
 
+    int __cdecl ApiAnimation(WXL_Widget animation, const WXL_DrawingAnimation* change)
+    {
+        if (!Allowed("Animation")) return WXL_DRAWING_REFUSED;
+        if (!change) return Settle(cd::SetAnimation(animation, nullptr), animation, Kind::Animation, true);
+        // A property of a later client is refused as a flag of one.
+        if (change->structSize < kAnimationFirst || change->property < WXL_ANIMATE_ALPHA || change->property > WXL_ANIMATE_COLOUR ||
+            change->flags & ~WXL_ANIMATION_ADD)
+            return WXL_DRAWING_REFUSED;
+        const float (&from)[4] = change->from, (&to)[4] = change->to;
+        const ext_drawing_animation asked = {
+            sizeof(ext_drawing_animation), change->property, change->target, { from[0], from[1], from[2], from[3] },
+            { to[0], to[1], to[2], to[3] }, change->originX, change->originY, change->flags, change->columns, change->rows, change->frames,
+        };
+        return Settle(cd::SetAnimation(animation, &asked), animation, Kind::Animation, false);
+    }
+
+    int __cdecl ApiGroupEnd(WXL_Widget group, uint32_t flags)
+    {
+        if (!Allowed("GroupEnd") || flags & ~WXL_GROUP_KEEP_ALPHA) return WXL_DRAWING_REFUSED;
+        return Settle(cd::SetGroupEnd(group, flags), group, Kind::GroupEnd, flags == 0);
+    }
+
     // ---- the end of an extension ----------------------------------------------------------------------------------------
 
     uint32_t DropOwner(owners::Id owner)
@@ -248,6 +281,8 @@ namespace
             case Kind::Masks: return cd::SetMasks(widget, nullptr, 0);
             case Kind::Effect: return cd::SetEffect(widget, nullptr);
             case Kind::OwnDrawing: return cd::SetOwnDrawing(widget, true);
+            case Kind::Animation: return cd::SetAnimation(widget, nullptr);
+            case Kind::GroupEnd: return cd::SetGroupEnd(widget, 0);
         }
         return client::kDrawRefused;
     }
@@ -270,7 +305,7 @@ namespace
 
     const WXL_DrawingApi g_api = {
         sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel, &ApiPicture, &ApiTurn,
-        &ApiMasks, &ApiEffect, &ApiOwnDrawing,
+        &ApiMasks, &ApiEffect, &ApiOwnDrawing, &ApiAnimation, &ApiGroupEnd,
     };
 }
 

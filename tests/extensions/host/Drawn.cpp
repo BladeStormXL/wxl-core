@@ -56,6 +56,11 @@ namespace
         if (!std::strcmp(what, "masks")) answer.number = g_drawing->Masks(widget, &mask, 1);
         if (!std::strcmp(what, "effect")) answer.number = g_drawing->Effect(widget, &effect);
         if (!std::strcmp(what, "own")) answer.number = g_drawing->OwnDrawing(widget, number);
+        // The number is the target, the flags the property.
+        const WXL_DrawingAnimation change = { sizeof change, flags, static_cast<WXL_Widget>(number), {}, { 1, 1 }, 0.5f, 0.5f, 0, 0, 0, 0 };
+        if (!std::strcmp(what, "animate")) answer.number = g_drawing->Animation(widget, &change);
+        if (!std::strcmp(what, "no animation")) answer.number = g_drawing->Animation(widget, nullptr);
+        if (!std::strcmp(what, "group end")) answer.number = g_drawing->GroupEnd(widget, flags);
         if (!std::strcmp(what, "fault"))
         {
             g_drawing->Clip(widget, flags);
