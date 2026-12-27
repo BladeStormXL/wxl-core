@@ -1073,10 +1073,8 @@ namespace
     bool        g_combat       = false; ///< the client holds its protected frames
     int         g_drawWrong    = 0;     ///< calls off the main thread
     int         g_blocked      = 0;     ///< notices to the interface of an action that was blocked
-    bool        g_combatUntold = false; ///< the script function that tells a combat raises
-    std::function<double(uint64_t)> g_levelMethod; ///< what an addon put in place of GetFrameLevel
-    std::function<void()> g_inCombatAsked; ///< what else runs while a combat is asked for
-    int         g_combatAsked  = 0;
+    bool        g_drawProgram  = false; ///< the other bit of what the table can: files of the player, no combat
+    int         g_combatAsked  = 0;     ///< looks at what the table can
 
     /// One call of the table: with the taint in place.
     struct DrawCall
@@ -1108,7 +1106,12 @@ namespace
         g_drawCalls.push_back(call);
         return call.answer;
     }
-    uint32_t DrawCan() { return 0; }
+    uint32_t DrawCan()
+    {
+        if (GetCurrentThreadId() != g_mainThread) return ++g_drawWrong, 0;
+        ++g_combatAsked;
+        return (g_drawProgram ? 1 : 0) | (g_combat ? 2 : 0);
+    }
     int DrawClip(uint64_t frame, uint32_t flags)
     {
         return DrawJudge(DrawCall{ 'c', frame, 0, flags, "", 0 }, true, true, [&](WidgetObject& w) { return flags > 7 ? false : (w.clip = flags, true); });
@@ -1116,11 +1119,14 @@ namespace
     int DrawLevel(uint64_t frame, int32_t level, uint32_t flags)
     {
         return DrawJudge(DrawCall{ 'l', frame, level, flags, "", 0 }, true, true, [&](WidgetObject& w) {
-            if (level < 0 || level > 10000 || flags > 3) return false;
+            const bool kept = flags & 4; // the ties alone: the level is told to be 0 and none moves
+            if (level < 0 || level > (kept ? 0 : 10000) || flags > 7) return false;
+            w.ties = flags & 3;
+            if (kept) return true;
             const int32_t step = level - w.level;
             for (WidgetObject& other : g_widgetObjects)
                 if (other.alive && other.parent == frame && !(other.ties & 1)) other.level += step;
-            w.level = level, w.ties = flags;
+            w.level = level;
             return true;
         });
     }
@@ -1135,33 +1141,6 @@ namespace
         ext_drawing_api now;
         void (*later[10])();
     } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel }, {} };
-
-    /// What the text of host/DrawingSteps.hpp says, done here: the client's own functions were taken before any addon ran.
-    Value DrawingStepsTable()
-    {
-        const std::function<bool(const Args&)> steps[] = {
-            [](const Args& a) {
-                ++g_combatAsked;
-                if (g_inCombatAsked) g_inCombatAsked();
-                if (g_combatUntold) return false;
-                return Answer(a, fakelua::Number(g_combat ? 1 : 0)), true;
-            },
-            [](const Args& a) {
-                for (size_t i = 0; i < g_widgetObjects.size(); ++i)
-                    if (g_widgetObjects[i].object.table == a[1].table)
-                        Answer(a, fakelua::Number(g_levelMethod ? g_levelMethod(i + 1) : g_widgetObjects[i].level));
-                return true;
-            },
-        };
-        const Value table = fakelua::NewTable();
-        for (int i = 0; i < 2; ++i)
-        {
-            const Value step = FunctionValue(steps[i]);
-            static_cast<ScriptFn*>(step.function)->step = true;
-            fakelua::Set(table, fakelua::Number(i + 1), step);
-        }
-        return table;
-    }
 
     // ---- the interface ----
 
@@ -1207,10 +1186,10 @@ namespace
     {
         if (g_xmlUnder) ++g_xmlAside;
         // The texts of the core's own steps: no script runs here, so each table is made by hand.
-        const bool words = !std::strcmp(name, "WXL_XmlSteps"), drawing = !std::strcmp(name, "WXL_DrawingSteps");
-        if (!words && !drawing) g_executed.push_back(std::string(name) + "|" + source);
+        const bool words = !std::strcmp(name, "WXL_XmlSteps");
+        if (!words) g_executed.push_back(std::string(name) + "|" + source);
         else if (std::strstr(source, "= nil")) g_globals.erase(name);
-        else g_globals[name] = words ? StepsTable() : DrawingStepsTable();
+        else g_globals[name] = StepsTable();
     }
 
     ext_interface_api g_interface = { sizeof(ext_interface_api), 2, &RegisterFunction, &SetEventNames, &EventIndex,
@@ -5215,7 +5194,7 @@ namespace
         CHECK(Logged("wxl-drawing: no wxl.drawing service, nothing more is drawn"));
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
         const uint64_t frame = MakeWidget("Frame", "Frame");
-        CHECK(Call("WxlDrawing_Clip", { At(frame).object }).Printed() == "'refused'" && !g_globals.count("WXL_DrawingSteps"));
+        CHECK(Call("WxlDrawing_Clip", { At(frame).object }).Printed() == "'refused'");
         Frames(3);
         g_stage(3);
         PoisonTables();
@@ -5226,13 +5205,14 @@ namespace
     void Drawing(bool longer)
     {
         g_draws = true;
+        g_drawProgram = !longer; // no combat, whatever it says
         if (longer)
         {
             g_drawingApi.now.struct_size = sizeof g_drawingApi;
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5249,7 +5229,7 @@ namespace
 
         // ---- the login screens: every answer ----
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
-        CHECK(g_keptFns.size() == 7 && !g_globals.count("WXL_DrawingSteps") && !Logged("were not made")); // five of the words, two here
+        CHECK(g_keptFns.size() == 5); // those of the words: the drawing keeps no script function
         {
             const uint64_t frame = MakeWidget("Frame", "Frame"), button = MakeWidget("Button", "Button", frame), art = MakeWidget("", "Texture", frame),
                            text = MakeWidget("", "FontString", frame), moves = MakeWidget("", "Alpha", art), gone = MakeWidget("", "Frame");
@@ -5334,25 +5314,16 @@ namespace
             Frames(5);
             CHECK(DrawnSince() == none && At(held).clip == 3);
 
-            // ---- while the end of an extension asks for the combat, another takes one of its things and puts another back ----
-            const uint64_t taken = newFrame(false), given = newFrame(false), high = newFrame(false);
-            CHECK(As("drawn-h", [&] { api.Clip(taken, 1), api.Level(high, 40, 1); }) && As("drawn-i", [&] { api.Clip(given, 1); }));
-            // Put back in the middle of the question asked for it: nothing is left to put back, nor to look at.
-            CHECK(!As("drawn-i", [] { *g_absent = 1; }));
-            g_inCombatAsked = [&] { As("drawn-a", [&] { api.Clip(given, 0); }); };
-            DrawnSince();
-            Frames(1);
-            CHECK(DrawnSince() == (Lines{ Line('c', given, 0, 0, 1) }) && At(given).clip == 0);
-            // Taken: held is the one the question is asked for, taken comes after it.
+            // ---- a level past what may be asked for stays when the ties come back; the flag for it is none of an extension's ----
+            const uint64_t high = newFrame(false);
+            CHECK(As("drawn-h", [&] { CHECK(api.Level(high, 40, 1) == WXL_DRAWING_DONE && api.Level(high, 0, 4) == WXL_DRAWING_REFUSED); }));
+            CHECK(At(high).ties == 1 && At(high).level == 40);
+            g_widgetObjects[size_t(high - 1)].level = 12000;
             CHECK(!As("drawn-h", [] { *g_absent = 1; }));
-            g_inCombatAsked = [&] { As("drawn-a", [&] { api.Clip(held, 5), api.Clip(taken, 6); }); };
-            g_widgetObjects[size_t(high - 1)].level = 12000; // above what the table takes: the nearest it does
             DrawnSince();
-            Frames(1);
-            g_inCombatAsked = nullptr;
             Frames(3);
-            CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 5, 1), Line('c', taken, 0, 6, 1), Line('l', high, 10000, 0, 1) }));
-            CHECK(At(held).clip == 5 && At(taken).clip == 6 && At(high).ties == 0);
+            CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 0, 1), Line('l', high, 0, 4, 1) }));
+            CHECK(At(held).clip == 0 && At(high).ties == 0 && At(high).level == 12000);
         }
 
         // ---- two extensions on one thing: the last one holds ----
@@ -5369,7 +5340,7 @@ namespace
             Frames(3);
             // The end of the first: the level it alone had set, whose ties come back at the level the frame has now. The rest is
             // the other's, or was put back by it.
-            CHECK(DrawnSince() == (Lines{ Line('l', both, 35, 0, 1) }) && At(both).ties == 0 && At(both).clip == 2 && At(art).subLevel == 4 && At(taken).clip == 0);
+            CHECK(DrawnSince() == (Lines{ Line('l', both, 0, 4, 1) }) && At(both).ties == 0 && At(both).level == 35 && At(both).clip == 2 && At(art).subLevel == 4 && At(taken).clip == 0);
         }
 
         // ---- a fault in the middle of an addon's script, in a combat ----
@@ -5395,27 +5366,13 @@ namespace
             // Meanwhile another takes the place of one of them; it is blocked on another, which waits as before.
             CHECK(AskedBy(addon, "drawn-a", "clip", other, 0, 6) == "1.0" && AskedBy(addon, "drawn-a", "clip", held, 0, 2) == "-1.0");
             DrawnSince();
-            // The combat is not told: it still waits. The script function raises to the client's handler, never here.
-            g_combatUntold = true;
             Fight(false);
-            Frames(2);
-            CHECK(DrawnSince() == none && At(held).clip == 3);
-            g_combatUntold = false;
-            // An addon's GetFrameLevel answers what is no level, and for the other frame ends what is being put back.
-            g_levelMethod = [&](uint64_t widget) -> double {
-                if (widget == held) return -7;
-                const char* const before = std::exchange(g_taint, nullptr);
-                CHECK(As("drawn-a", [&] { api.Level(other, 61, 3); }));
-                g_taint = before;
-                return 5;
-            };
             Frames(1);
-            CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 0, 1), Line('l', held, 50, 0, 1), Line('c', plain, 0, 0, 1), Line('l', other, 61, 3, 1) }));
-            CHECK(At(held).clip == 0 && At(held).ties == 0 && At(other).clip == 6 && At(other).ties == 3 && At(free).level == 70);
-            g_levelMethod    = nullptr;
-            const int last   = g_combatAsked;
+            CHECK(DrawnSince() == (Lines{ Line('c', held, 0, 0, 1), Line('l', held, 0, 4, 1), Line('c', plain, 0, 0, 1), Line('l', other, 0, 4, 1) }));
+            CHECK(At(held).clip == 0 && At(held).ties == 0 && At(held).level == 50 && At(other).clip == 6 && At(other).ties == 0 && At(free).level == 70);
+            const int last = g_combatAsked;
             Frames(5);
-            CHECK(DrawnSince() == none && g_combatAsked == last); // nothing left: the client's scripts are not asked
+            CHECK(DrawnSince() == none && g_combatAsked == last); // nothing left: the client is not asked
         }
 
         // ---- an extension that faults on a thread of its own while its code runs on the main one ----

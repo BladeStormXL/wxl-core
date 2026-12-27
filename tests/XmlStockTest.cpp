@@ -22,7 +22,6 @@
 #include "engine/script/ScriptSeams.hpp"
 #include "engine/script/Taint.hpp"
 #include "engine/script/XmlSeams.hpp"
-#include "host/DrawingSteps.hpp"
 #include "host/XmlSteps.hpp"
 #include "common/Log.hpp"
 #include "runtime/HookPoints.hpp"
@@ -994,8 +993,7 @@ namespace
         room[0] = room[1];
     }
 
-    /// host/XmlSteps.hpp and host/DrawingSteps.hpp in this client's Lua, with its base library: what each function hands out, and as
-    /// whose.
+    /// host/XmlSteps.hpp in this client's Lua, with its base library: what each function hands out, and as whose.
     void CheckSteps()
     {
         Native<off::lua_pushcclosureFn>(off::lua_pushcclosure)(g_state, reinterpret_cast<void*>(off::luaopen_base), 0);
@@ -1004,17 +1002,14 @@ namespace
         gs::PushNumber(g_state, 8);
         gs::RawSet(g_state, gs::kGlobalsIndex);
         // The client reads a number of a script with a part of its runtime this test does not start: each is a global here.
-        const auto named = [](const char* source) {
-            std::string text;
-            for (const char* at = source; *at; ++at)
-            {
-                const char before = at == source ? ' ' : at[-1];
-                if (*at >= '0' && *at <= '9' && !std::isalnum(static_cast<unsigned char>(before))) text += 'n';
-                text += *at;
-            }
-            return text;
-        };
-        CHECK(Run(named(wxl::host::kXmlSteps)) == "ok");
+        std::string text;
+        for (const char* at = wxl::host::kXmlSteps; *at; ++at)
+        {
+            const char before = at == wxl::host::kXmlSteps ? ' ' : at[-1];
+            if (*at >= '0' && *at <= '9' && !std::isalnum(static_cast<unsigned char>(before))) text += 'n';
+            text += *at;
+        }
+        CHECK(Run(text) == "ok");
         Widget& out = New("Frame", nullptr); // its table is the one the answers are written in
         gs::PushString(g_state, "Out");
         wxl::script::PushWidgetTable(g_state, wxl::script::WidgetOf(&out));
@@ -1054,23 +1049,6 @@ namespace
         CHECK(Run(call + "'Bad', true, false)") == "error");
         CHECK(taken((call + "'Use'" + caught).c_str(), 2) == "true/AddonA" &&
               taken((call + "'Use'" + caught).c_str(), 3).find("/AddonA") != std::string::npos);
-
-        // The two of wxl.drawing: a combat as the client's own function tells it, whatever an addon puts in its place after,
-        // and the level of a frame by the method of its type, whatever the frame holds under that name.
-        CHECK(Run("Combat = nil InCombatLockdown = function() if Combat then return n1 end return nil end") == "ok");
-        CHECK(Run(named(wxl::host::kDrawingSteps)) == "ok" && Run("InCombatLockdown = function() return nil end", "AddonA") == "ok");
-        CHECK(taken("WXL_DrawingSteps[n1](Out)", 1) == "0/clean");
-        CHECK(taken("Combat = true WXL_DrawingSteps[n1](Out)", 1) == "1/clean");
-        CHECK(Run("Framed = setmetatable({ GetFrameLevel = function() return n1 end }, { __index = { GetFrameLevel = function(self) return self.level end } }) "
-                  "Framed.level = n5") == "ok");
-        CHECK(taken("WXL_DrawingSteps[n2](Out, Framed)", 1) == "5/clean");
-        CHECK(taken("WXL_DrawingSteps[n2](Out, Looked)", 1) == "nil/clean" && taken("WXL_DrawingSteps[n2](Out, Acting)", 1) == "nil/clean");
-        // An addon that takes the place of the method in the type of the frame runs as itself there, never as the client.
-        CHECK(Run("getmetatable(Framed).__index.GetFrameLevel = function() Ran = 'yes' return n3 end", "AddonA") == "ok");
-        CHECK(taken("WXL_DrawingSteps[n2](Out, Framed)", 1) == "3/AddonA" && taken("Out[n1] = Ran", 1) == "yes/AddonA");
-        // Without the client's function there is no answer, and no error.
-        CHECK(Run("InCombatLockdown = nil") == "ok" && Run(named(wxl::host::kDrawingSteps)) == "ok");
-        CHECK(taken("WXL_DrawingSteps[n1](Out)", 1) == "nil/clean");
     }
 
     /// How many lines of the core's log hold the text.

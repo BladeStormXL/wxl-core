@@ -167,7 +167,7 @@ namespace
         {
             wxl::runtime::script::InterfaceEnded();
             wxl::host::XmlInterfaceBegins();
-            wxl::host::DrawingInterfaceBegins(where == ui::kGame);
+            wxl::host::DrawingInterfaceBegins();
         }
         iface::Load(where, after ? WXL_INTERFACE_AFTER_LOAD : WXL_INTERFACE_BEFORE_LOAD, toc, addon);
     }

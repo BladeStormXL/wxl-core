@@ -50,11 +50,11 @@ namespace wxl::host
     /// wxl.dbc: over the "rows" table. Its functions answer on any thread.
     bool PublishDbc();
 
-    /// wxl.drawing: over the "drawing", "widgets", "lua" and "interface" tables. After PublishInterface.
+    /// wxl.drawing: over the "drawing", "widgets" and "interface" tables. After PublishInterface.
     bool PublishDrawing();
     /// The files of an interface, the game's or that of the login screens, are about to be read: what was set on the
     /// widgets of the one before went with them.
-    void DrawingInterfaceBegins(bool game);
+    void DrawingInterfaceBegins();
     /// Once in a frame, outside of any script: the stock state of what the extensions that ended had set.
     void DrawingFrame();
     /// Every request is refused from here on. What is still set goes with the client's tables.

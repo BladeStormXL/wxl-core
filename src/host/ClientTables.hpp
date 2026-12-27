@@ -395,7 +395,9 @@ namespace wxl::host::client
     /// What the functions of "drawing" that set something answer, and their flags.
     constexpr int      kDrawDone = 1, kDrawRefused = 0, kDrawBlocked = -1;
     constexpr uint32_t kClipChildren = 1, kClipOwn = 2, kClipMouse = 4;
-    constexpr uint32_t kLevelFixed = 1, kStrataFixed = 2;
+    constexpr uint32_t kLevelFixed = 1, kStrataFixed = 2, kLevelKeep = 4;
+    /// The bit of ext_drawing_api::can that tells a combat; bit 1 is another thing, the files of the player.
+    constexpr uint32_t kDrawingHeld = 2;
 
     /// Stages of the client's start and end, told once each; a number not known is ignored.
     constexpr uint32_t kStageArchives = 1; ///< the archives are about to be opened
@@ -1636,6 +1638,14 @@ namespace wxl::host::client
         /// Whether the client can clip, order and level: these came together.
         inline bool HasOrder() { return g_drawing != nullptr; }
 
+        /// Whether the client holds its protected frames now: a combat, as a script would be told.
+        inline bool ProtectedHeld()
+        {
+            if (!g_drawing) return false;
+            const Into into;
+            return (g_drawing->can() & kDrawingHeld) != 0;
+        }
+
         /// kClip* flags, 0 for the stock state.
         inline int SetClip(uint64_t frame, uint32_t flags)
         {
@@ -1650,6 +1660,8 @@ namespace wxl::host::client
             const Into into;
             return g_drawing->set_level(frame, level, flags);
         }
+        /// The flags of SetLevel alone, 0 for the ties of a stock frame: no level moves.
+        inline int KeepLevel(uint64_t frame, uint32_t flags) { return SetLevel(frame, 0, flags | kLevelKeep); }
         /// Allowed at any time, whatever the taint; 0 is the stock state.
         inline int SetSubLevel(uint64_t region, int32_t subLevel)
         {
