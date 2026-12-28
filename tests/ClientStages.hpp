@@ -143,7 +143,7 @@ namespace
     {
         SweepShown();
         for (const auto& [model, what, keyBone] : std::exchange(g_stageNotices, {}))
-            if (g_stageTold && g_shownModels.contains(model)) ByClient([&] { g_stageTold(model, what, keyBone); });
+            if (g_stageTold && (what == 4 || g_shownModels.contains(model))) ByClient([&] { g_stageTold(model, what, keyBone); });
         g_frame();
     }
 
@@ -409,16 +409,16 @@ namespace
             Told();
             const uint64_t unread = put("served-a", stage);
             CHECK(on("served-a", unread, base) == WXL_OK && many("served-a", stage, 40) == 27);
-            // Three leave, with one that is not read and goes at once; none of the numbers is good.
+            // Three leave, with one that is not read and goes at once, which nobody tells; none of the numbers is good.
             CHECK(remove("served-a", base, WXL_STAGE_LET_END) == WXL_OK && g_shownLeaving.size() == 3 && !g_shownModels.contains(unread));
             for (const uint64_t gone : { base, held, tip, unread }) CHECK(on("served-a", gone, 0) == WXL_E_DENIED);
-            CHECK(put("served-a", stage) && !put("served-a", stage));
+            CHECK(!put("served-a", stage));
             g_shownLeaving.clear(); // the client has let them go: it does not tell
             CHECK(!put("served-a", stage));
             g_later = 29000;
             CHECK(!put("served-a", stage));
             g_later = 30001;
-            CHECK(many("served-a", stage, 9) == 3);
+            CHECK(many("served-a", stage, 9) == 4);
             // In a frame that is hidden the client lets go of them at once.
             ReadShown();
             StageFrame();
@@ -433,6 +433,43 @@ namespace
             // Moved to the stage it stands by itself: it does not go with the one it stood on.
             CHECK(on("served-a", alone, 0) == WXL_OK && remove("served-a", alone) == WXL_OK && put("served-a", stage));
             CHECK(close("served-a", stage) == WXL_OK && g_shownModels.size() == 1);
+        }
+
+        // A client that tells when they are gone, by the number that was removed: the whole branch gives its places back, once each.
+        {
+            const uint64_t stage = open("served-a", window()), base = put("served-a", stage), held = put("served-a", stage),
+                           tip = put("served-a", stage), other = put("served-a", stage);
+            CHECK(on("served-a", held, base) == WXL_OK && on("served-a", tip, held) == WXL_OK && many("served-a", stage, 40) == 28);
+            ReadShown();
+            StageFrame();
+            Told();
+            CHECK(remove("served-a", tip, WXL_STAGE_LET_END) == WXL_OK && remove("served-a", base, WXL_STAGE_LET_END) == WXL_OK &&
+                  remove("served-a", other, WXL_STAGE_LET_END) == WXL_OK && !put("served-a", stage));
+            g_shownLeaving.clear();
+            g_stageNotices.push_back({ held, 4, -1 }); // not removed by itself: nothing is freed by its number
+            StageFrame();
+            CHECK(!put("served-a", stage));
+            g_stageNotices.push_back({ base, 4, -1 });
+            StageFrame();
+            CHECK(many("served-a", stage, 9) == 2);
+            g_stageNotices.push_back({ tip, 4, -1 }), g_stageNotices.push_back({ other, 4, -1 });
+            // What a later client may add is told to nobody.
+            const uint64_t last = g_shownModels.rbegin()->first;
+            g_stageNotices.push_back({ last, 5, -1 }), g_stageNotices.push_back({ last, 0, -1 }), g_stageNotices.push_back({ last, 4, -1 });
+            StageFrame();
+            CHECK(many("served-a", stage, 9) == 2 && Told().empty() && close("served-a", stage) == WXL_OK);
+        }
+        // One that is ready, though that is told after the other's notice where it is taken away.
+        {
+            const uint64_t stage = open("served-a", window()), one = put("served-a", stage), two = put("served-a", stage);
+            ReadShown();
+            a.with = [&](uint64_t model, uint32_t, int) {
+                if (model == one && g_shownModels.contains(two)) CHECK(api.Remove(two, WXL_STAGE_LET_END) == WXL_OK);
+            };
+            StageFrame();
+            a.with = nullptr;
+            CHECK(g_shownLeaving.size() == 1 && many("served-a", stage, 40) == 30 && close("served-a", stage) == WXL_OK);
+            Told();
         }
 
         // ---- the stages have their places too ----
@@ -470,10 +507,12 @@ namespace
 
         // ---- the end of an extension: its stages close at the next frame, nobody is told ----
         const uint64_t last = open("served-b", window()), model = put("served-b", last);
-        CHECK(put("served-a", g_shownStages.begin()->first));
+        const uint64_t lost = put("served-a", g_shownStages.begin()->first);
         ReadShown();
         Told();
-        CHECK(Has(kill("served-a"), "2 stages") && g_shownStages.size() == 3);
+        // Its code further out may still run then: it reads nothing any more.
+        CHECK(As("served-a", [&] { CHECK(api.HasBone(lost, 26) && Has(kill("served-a"), "2 stages") && !api.HasBone(lost, 26)); }));
+        CHECK(g_shownStages.size() == 3);
         StageFrame();
         CHECK(Told() == All(text("b", model, 1)) && g_shownStages.size() == 1 && g_shownStages.contains(last));
         // Inside its own notice.

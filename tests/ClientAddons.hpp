@@ -199,6 +199,29 @@ namespace
             CHECK(ask("served-a", [&] { return api.Add("Bare", &bare, nullptr); }) == WXL_OK && AddonState("bare") == 1 &&
                   AddonRefusal("bare", 1).empty() && !LoadAddOn("bare") && AddonLine("bare", "Title") == "(none)");
         }
+        // One that has the client ask it the same again, by itself or through another: no answer there, and an end. Another question is
+        // answered.
+        for (int twice = 0; twice < 2; ++twice)
+        {
+            uint32_t    state = 9;
+            std::string first, second, own, other;
+            a.asked = [&] { return state = AddonState("MINE"), 1u; };
+            CHECK(AddonState("mine") == 1 && state == 0);
+            a.asked    = nullptr;
+            a.loadable = [&](uint32_t*, uint32_t*) { return first = AddonRefusal("Other", 1), 1; };
+            b.loadable = [&](uint32_t*, uint32_t*) { return second = AddonRefusal("mine", 1), 1; };
+            CHECK(AddonRefusal("mine", 1).empty() && first.empty() && second == "0 0");
+            a.loadable = nullptr, b.loadable = nullptr;
+            const auto line = a.line;
+            a.line          = [&](const char* key) {
+                if (!std::strcmp(key, "Notes")) return "The notes";
+                return own = AddonLine("Mine", "TITLE"), other = AddonLine("mine", "Notes"), "The first";
+            };
+            CHECK(AddonLine("mine", "Title") == "The first" && own == "(none)" && other == "The notes");
+            a.line = line;
+        }
+        CHECK(Count("what the client is asking it: no answer there") == 3 &&
+              Logged("addons: 'served-a' asks the client about Mine, in WXL_AddonAnswers::Loadable, what"));
         // A script error of one ends there; a fault stops its extension alone, whose names are unknown at once and free.
         b.asked    = [] { return Error(nullptr, "from the state"), 3u; };
         b.loadable = [](uint32_t* reason, uint32_t*) { return *reason = WXL_ADDON_BANNED, Error(nullptr, "from the answer"), 1; };
@@ -278,6 +301,32 @@ namespace
         CHECK(!LoadAddOn("mine") && g_sourceErrors == 1);
         Frames(2);
         CHECK(g_whoRuns() == 0 && Count("addons: the Load of an addon of 'served-a' let a script error out") == 1);
+
+        // ---- the same further out: who led there goes on as itself, and its clean run still loads no file for an addon ----
+        {
+            static WXL_KeptFunction theirs = 0;
+            CHECK(ask("served-e", [&] {
+                      return script->AddFunction("Try_KeepTheirs", [](WXL_ScriptCall* call) { theirs = sapi->Function(call, 1); });
+                  }) == WXL_OK);
+            CHECK(!Call("Try_KeepTheirs", { FunctionValue([&](const std::vector<Value>&) { return does(), true; }) }).raised && theirs);
+            uint32_t before = 0, after = 0;
+            does = [&] { CHECK(!LoadAddOn("Mine")); };
+            CHECK(As("served-e", [&] {
+                before = g_whoRuns();
+                CHECK(script->FunctionCall(theirs, nullptr, 0) == 1);
+                after = g_whoRuns();
+                CHECK(api.Add("Mine", &kAnswers, &a) == WXL_E_DENIED);
+            }));
+            CHECK(before && after == before);
+            std::vector<int> said;
+            does    = [&] { said.push_back(load()), said.push_back(LoadAddOn("Mine") ? 77 : 0), said.push_back(load()); };
+            g_taint = "Player";
+            CHECK(As("served-e", [&] { CHECK(script->FunctionCallOwn(theirs, nullptr, 0) == 1 && g_whoRuns() == before); }));
+            CHECK(g_taint && load() == WXL_E_DENIED);
+            g_taint = nullptr;
+            CHECK(said == std::vector<int>({ WXL_E_DENIED, 0, WXL_E_DENIED }));
+            Frames(1);
+        }
 
         // ---- a reload in the middle of Load ----
         a.load = [&](const char*) { return BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc"), load() == WXL_OK ? 1 : 0; };

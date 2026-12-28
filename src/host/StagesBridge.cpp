@@ -4,8 +4,9 @@
 //
 // The places. The client counts for all, and the host for each: at most half of them for one, and the last ones for those that hold none,
 // so that one or two extensions do not leave the others without a stage. A model that leaves with its particles is still counted by
-// the client, which does not tell when it is gone: it stays noted for its owner for the longest time the client gives it, or until its
-// frame is hidden, where the client lets go of it. Counted for less, the places the others are promised could be taken.
+// the client: it stays noted for its owner until the client tells that it is gone. One of before tells nothing: then for the longest time
+// it gives such a model, or until its frame is hidden, where it lets go of it. Counted for less, the places the others are promised
+// could be taken.
 //
 // The ends. A stage ends with its frame, which the host asks of the client when it counts, and with the interface. Those of an extension
 // that ended are closed from the frame, since it can end inside a call the client is in.
@@ -57,13 +58,13 @@ namespace
         owners::Id owner;
         uint64_t   stage;
         uint64_t   parent; ///< the model it stands on, 0 for none
-        bool       ready;
     };
-    /// One the client may still show, without a number.
+    /// One the client may still show, whose number is dead for its extension.
     struct Leaving
     {
         owners::Id owner;
         uint64_t   stage;
+        uint64_t   removed; ///< the number given to Remove: its own, or that of the one it stood on
         uint64_t   until; ///< in ms of GetTickCount64
     };
 
@@ -127,11 +128,13 @@ namespace
         return static_cast<uint32_t>(std::ranges::count_if(list, [&](const auto& one) { return ownerOf(one) == owners::Current(); }));
     }
 
+    /// A value a later client adds is not handed on: an extension would take it for one it knows.
     void OnClientTold(uint64_t model, uint32_t what, int32_t keyBone)
     {
+        // Of the number given to Remove alone, for all that stood on it then.
+        if (what == ct::kGone) std::erase_if(g_leaving, [model](const Leaving& one) { return one.removed == model; });
         const auto found = g_models.find(model);
-        if (!g_serving || found == g_models.end()) return;
-        found->second.ready |= what == ct::kReady;
+        if (!g_serving || found == g_models.end() || (what != ct::kReady && what != ct::kNever && what != ct::kEnded)) return;
         g_listeners.EachOf(found->second.owner, "WXL_StagesApi::OnTold",
                            [=](ToldFn fn, void* user) { fn(user, model, what, keyBone); });
     }
@@ -197,7 +200,7 @@ namespace
                                      asked.display, asked.reserved };
         uint64_t              number = 0;
         if (!ct::Add(stage, &given, &number)) return WXL_E_DENIED;
-        g_models[number] = Model{ owners::Current(), stage, 0, false };
+        g_models[number] = Model{ owners::Current(), stage, 0 };
         *model           = number;
         return WXL_OK;
     }
@@ -224,20 +227,18 @@ namespace
 
     int __cdecl Remove(WXL_StageModel model, uint32_t flags)
     {
-        const Model* const own = May("Remove") ? OwnModel(model) : nullptr;
-        if (!own) return WXL_E_DENIED;
-        // One that is not read yet leaves at once, whatever is asked.
-        const bool stays = (flags & ct::kLetEnd) && own->ready;
+        if (!May("Remove") || !OwnModel(model)) return WXL_E_DENIED;
         if (!ct::Remove(model, flags)) return WXL_E_DENIED;
-        // With what stands on it, one on the other.
+        // With what stands on it, one on the other. The client lets go at once of those it cannot draw yet, but tells which can be drawn
+        // later than it knows it: they are noted as the others.
         const uint64_t        until = GetTickCount64() + ct::kLeaveMost;
         std::vector<uint64_t> gone{ model };
         for (size_t i = 0; i < gone.size(); ++i)
         {
             for (const auto& [number, other] : g_models)
                 if (other.parent == gone[i]) gone.push_back(number);
-            const auto one = g_models.find(gone[i]);
-            if (stays && one->second.ready) g_leaving.push_back(Leaving{ one->second.owner, one->second.stage, until });
+            const Model& one = g_models.at(gone[i]);
+            if (flags & ct::kLetEnd) g_leaving.push_back(Leaving{ one.owner, one.stage, model, until });
         }
         for (const uint64_t number : gone) g_models.erase(number);
         return WXL_OK;
@@ -253,7 +254,10 @@ namespace
 
     // ---- the readers: the answer is written once the client is left -------------------------------------------------------
 
-    bool Reads(uint64_t model) { return wxl::runtime::iface::IsMainThread() && g_serving && OwnModel(model); }
+    bool Reads(uint64_t model)
+    {
+        return wxl::runtime::iface::IsMainThread() && g_serving && owners::Running(owners::Current()) && OwnModel(model);
+    }
 
     int __cdecl Camera(WXL_StageModel model, uint32_t index, WXL_StageCamera* camera)
     {

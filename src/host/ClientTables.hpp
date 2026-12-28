@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "runtime/Owners.hpp"
+
 extern "C"
 {
     /// The table of one extension in the client's world of entities. The host opens one, its own, for the events of
@@ -856,14 +858,18 @@ namespace wxl::host::client
     // it faults on ends the client with it. A script error jumps from inside the client over frames of this DLL
     // without running a destructor: the function that entered the protected call is the one that puts the mark back,
     // when that call returns. A fault the guard catches was raised with the mark off, which is how the guard found it.
+    //
+    // Into puts back whose code runs too (owners::Current). The client may end a script error itself, one that jumped over a
+    // Call of the owners' guard: whoever called the client goes on as itself all the same.
     inline thread_local bool t_inClient = false;
 
     /// Around one call of a function of the client.
     struct Into
     {
-        const bool before = t_inClient;
+        const bool                before = t_inClient;
+        const runtime::owners::Id caller = runtime::owners::Current();
         Into() { t_inClient = true; }
-        ~Into() { t_inClient = before; }
+        ~Into() { t_inClient = before, runtime::owners::Resume(caller); }
         Into(const Into&)            = delete;
         Into& operator=(const Into&) = delete;
     };
@@ -2628,13 +2634,7 @@ namespace wxl::host::client
             inline int OnLoad(const char* name)
             {
                 const Back back;
-                // What an AsOwn further out has found is not of this call: the client itself says who may load a file from here on, and
-                // refuses it in an AsOwn, in a protected call and in what a script calls.
-                const bool aside           = lua::detail::g_taintAside;
-                lua::detail::g_taintAside  = false;
-                const bool loaded          = g_source && name && g_source->load(name);
-                lua::detail::g_taintAside  = aside;
-                return loaded ? 1 : 0;
+                return g_source && name && g_source->load(name) ? 1 : 0;
             }
             inline const char* OnMetadata(const char* name, const char* key)
             {
@@ -2660,8 +2660,9 @@ namespace wxl::host::client
 
     namespace stages
     {
-        /// What is told, the flags and the bounds, the same as those of wxl.stages.
-        constexpr uint32_t kReady = 1, kNever = 2, kEnded = 3, kHidden = 1, kBlend = 1, kOnce = 2, kLetEnd = 1;
+        /// What is told, the flags and the bounds, the same as those of wxl.stages. It has no kGone: a model that left with its particles
+        /// is no longer counted, nor what stood on it. An older client does not tell it.
+        constexpr uint32_t kReady = 1, kNever = 2, kEnded = 3, kGone = 4, kHidden = 1, kBlend = 1, kOnce = 2, kLetEnd = 1;
         constexpr float    kFarthest = 100000, kSmallest = 0.0001f, kLargest = 1000;
         /// The most stages and the most models of all of them held at once, the longest time in ms a model without a number is still
         /// counted, and the room for a path with its zero.
