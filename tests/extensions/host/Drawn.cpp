@@ -66,6 +66,7 @@ namespace
         if (!std::strcmp(what, "text")) answer.number = g_drawing->Text(widget, &text);
         if (!std::strcmp(what, "look")) answer.number = g_drawing->Look(widget, flags);
         if (!std::strcmp(what, "scale")) answer.number = g_drawing->Scale(widget, float(number) / 1000);
+        if (!std::strcmp(what, "play")) answer.number = g_drawing->PlayFrom(widget, float(number) / 1000);
         if (!std::strcmp(what, "fault"))
         {
             g_drawing->Clip(widget, flags);

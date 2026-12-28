@@ -61,7 +61,7 @@ namespace
                   client::kAnimateMove == WXL_ANIMATE_MOVE && client::kAnimateTurn == WXL_ANIMATE_TURN &&
                   client::kAnimateCoordinates == WXL_ANIMATE_COORDINATES && client::kAnimateFrames == WXL_ANIMATE_FRAMES &&
                   client::kAnimateAngles == WXL_ANIMATE_ANGLES && client::kAnimateColour == WXL_ANIMATE_COLOUR);
-    static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
+    static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kAnimationHoldStart == WXL_ANIMATION_HOLD_START && client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
     static_assert(client::kLookOwnAlpha == WXL_LOOK_OWN_ALPHA && client::kLookFlat == WXL_LOOK_FLAT &&
                   client::kLookWholePixels == WXL_LOOK_WHOLE_PIXELS);
 
@@ -151,6 +151,7 @@ namespace
         if (!std::strcmp(what, WXL_DRAWING_EFFECTS)) return cd::HasEffects() && cd::ProgramReady() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_OWN_DRAWING)) return cd::HasOwnDrawing() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_ANIMATIONS)) return cd::HasAnimations() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_ANIMATION_STARTS)) return cd::HasStarts() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_TEXT)) return cd::HasText() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_LOOKS)) return cd::HasLooks() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_SCALE)) return cd::HasScale() ? 1 : 0;
@@ -244,7 +245,7 @@ namespace
         if (!change) return Settle(cd::SetAnimation(animation, nullptr), animation, Kind::Animation, true);
         // A property of a later client is refused as a flag of one.
         if (change->structSize < kAnimationFirst || change->property < WXL_ANIMATE_ALPHA || change->property > WXL_ANIMATE_COLOUR ||
-            change->flags & ~WXL_ANIMATION_ADD)
+            change->flags & ~(WXL_ANIMATION_ADD | WXL_ANIMATION_HOLD_START))
             return WXL_DRAWING_REFUSED;
         const float (&from)[4] = change->from, (&to)[4] = change->to;
         const ext_drawing_animation asked = {
@@ -281,6 +282,13 @@ namespace
     {
         if (!Allowed("Scale")) return WXL_DRAWING_REFUSED;
         return Settle(cd::SetScale(region, scale), region, Kind::Scale, scale == 1.0f);
+    }
+
+    /// Scripts run inside: this extension may have ended when it returns. A group that plays is nothing to put back.
+    int __cdecl ApiPlayFrom(WXL_Widget group, float seconds)
+    {
+        if (!Allowed("PlayFrom")) return WXL_DRAWING_REFUSED;
+        return cd::PlayFrom(group, seconds) == client::kDrawDone ? WXL_DRAWING_DONE : WXL_DRAWING_REFUSED;
     }
 
     // ---- the end of an extension ----------------------------------------------------------------------------------------
@@ -354,7 +362,7 @@ namespace
     const WXL_DrawingApi g_api = {
         sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel, &ApiPicture, &ApiTurn,
         &ApiMasks, &ApiEffect, &ApiOwnDrawing, &ApiAnimation, &ApiGroupEnd,
-        &ApiText, &ApiLook, &ApiScale,
+        &ApiText, &ApiLook, &ApiScale, &ApiPlayFrom,
     };
 }
 

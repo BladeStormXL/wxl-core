@@ -55,9 +55,9 @@
 //            request that was blocked, two extensions on one thing, a fault in the middle of a script, the end of an extension in
 //            a combat then out of it, a reload, many widgets made and lost
 //   drawing-first, drawing-turnless, drawing-maskless, drawing-effectless, drawing-ownless, drawing-animationless,
-//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless
+//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless, drawing-startless
 //            a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
-//            set_animation, set_group_end, set_text, set_look, set_scale: what is there is served, the animations and the ends of
+//            set_animation, set_group_end, set_text, set_look, set_scale, play_from: what is there is served, the animations and the ends of
 //            groups together or not at all
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
 //   login    the files, the end and the tooltips of the login screens, a folder of the archives, the frame under the mouse
@@ -72,6 +72,9 @@
 //   spells-short, spells-none  a client whose "spells" table ends before set_attack_policy, one without it: no service
 //   tooltips  a line of a tooltip, its size told before its layout, the widgets that ended told from the frame and before a load
 //   tooltips-older, tooltips-endless  a client whose "widgets" table ends before tooltip_line, one whose ends before set_ended
+//   models   wxl.script: the display and the outfit of a model frame, of several extensions, with a script that runs inside the call, their
+//            ends, a reload, many frames made and lost
+//   models-older  a client whose "widgets" table ends before set_model_display
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -490,6 +493,11 @@ namespace
         std::optional<ext_drawing_text>      text;
         uint32_t                             look = 0;
         float                                ownScale = 1;
+        bool                                 plays = false; ///< of a group
+        float                                playedFrom = -1;
+        uint32_t                             display = 0; ///< of a model frame
+        std::optional<ext_model_outfit>      outfit;
+        std::function<void()>                script; ///< its OnPlay, or its OnUpdateModel: run once
     };
     std::deque<WidgetObject> g_widgetObjects; ///< a handle is a place plus one, never given again
 
@@ -607,9 +615,40 @@ namespace
         object->alive = false;
         if (g_widgetEnded) g_widgetEnded(widget);
     }
+    void RunScript(WidgetObject& w)
+    {
+        if (const auto script = std::exchange(w.script, nullptr)) script();
+    }
+    int g_modelSets = 0;
+    WidgetObject* ModelOf(uint64_t widget)
+    {
+        ++g_modelSets;
+        WidgetObject* const object = WidgetOf(widget);
+        return object && (object->type == "PlayerModel" || object->type == "DressUpModel") ? object : nullptr;
+    }
+    int WidgetDisplay(uint64_t widget, uint32_t display)
+    {
+        WidgetObject* const w = ModelOf(widget);
+        if (!w || display > 1000) return 0;
+        w->display = display;
+        RunScript(*w);
+        return 1;
+    }
+    /// Race 9: the memory runs out inside, after the script of the frame has run.
+    int WidgetOutfit(uint64_t widget, const ext_model_outfit* outfit)
+    {
+        WidgetObject* const w = ModelOf(widget);
+        if (!w || (outfit && (outfit->struct_size < sizeof *outfit || !outfit->display || outfit->display > 1000 || !outfit->race || outfit->race > 11))) return 0;
+        const bool lost = outfit && outfit->race == 9;
+        if (outfit && !lost) w->outfit = *outfit;
+        if (!outfit) w->outfit.reset();
+        RunScript(*w);
+        return lost ? 0 : 1;
+    }
     ext_widgets_api g_widgets = { sizeof(ext_widgets_api), 1, &WidgetFromScript, &WidgetPush, &WidgetAlive, &WidgetType,
                                   &WidgetIsType, &WidgetName, &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect,
-                                  &WidgetScale, &WidgetAlpha, &WidgetMouse, &WidgetLine, &WidgetSized, &WidgetEnds };
+                                  &WidgetScale, &WidgetAlpha, &WidgetMouse, &WidgetLine, &WidgetSized, &WidgetEnds,
+                                  &WidgetDisplay, &WidgetOutfit };
     bool g_noWidgets = false; ///< a client of before the "widgets" table
 
     // ---- the objects: userdata with methods, ended by a collection the test runs, and when the state is made anew ----
@@ -1256,12 +1295,12 @@ namespace
             const ext_drawing_animation& c = *change;
             const WidgetObject* const group  = WidgetOf(w.parent);
             const WidgetObject* const target = WidgetOf(c.target ? c.target : group ? group->parent : 0);
-            if (c.struct_size != sizeof c || c.property < 1 || c.property > 8 || c.flags > 1 || !target) return false;
+            if (c.struct_size != sizeof c || c.property < 1 || c.property > 8 || c.flags > 3 || !target || (c.flags & 2 && c.property != 1)) return false;
             const bool texture = target->type == "Texture", text = target->type == "FontString", colour = c.property == 1 || c.property == 8;
             if (target->type == "Alpha" || target->type == "Translation" || target->type == "AnimationGroup") return false;
             if (!texture && !(text ? colour || c.property == 3 : c.property <= 4)) return false;
             if (c.property == 6) return c.columns && c.rows && c.frames && c.frames <= uint64_t(c.columns) * c.rows ? (w.change = c, true) : false;
-            const float least = colour ? (c.flags ? -1.0f : 0.0f) : -10000.0f, most = colour ? 1.0f : 10000.0f;
+            const float least = colour ? (c.flags & 1 ? -1.0f : 0.0f) : -10000.0f, most = colour ? 1.0f : 10000.0f;
             for (int i = 0; i < (c.property == 8 ? 4 : c.property == 1 || c.property == 4 ? 1 : 2); ++i)
                 if (!(c.from[i] >= least && c.from[i] <= most && c.to[i] >= least && c.to[i] <= most)) return false;
             if ((c.property == 2 || c.property == 4) && !(std::fabs(c.origin_x) <= 10000 && std::fabs(c.origin_y) <= 10000)) return false;
@@ -1299,6 +1338,17 @@ namespace
         return DrawJudge(DrawCall{ 'z', region, known ? int32_t(std::lround(scale * 1000)) : 0, 0, "", 0 }, kRegions, known,
                          [&](WidgetObject& w) { return known ? (w.ownScale = scale, true) : false; });
     }
+    /// Told in thousandths.
+    int DrawPlay(uint64_t group, float seconds)
+    {
+        const bool known = seconds >= 0 && seconds <= 86400;
+        return DrawJudge(DrawCall{ 'f', group, known ? int32_t(std::lround(seconds * 1000)) : 0, 0, "", 0 }, kGroups, false, [&](WidgetObject& w) {
+            if (!known || w.plays) return false;
+            w.plays = true, w.playedFrom = seconds;
+            RunScript(w);
+            return true;
+        });
+    }
     /// The table as it is told now, and as a later client's: longer, what follows being none of ours to call.
     struct
     {
@@ -1306,7 +1356,7 @@ namespace
         void (*later[10])();
     } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel, &DrawPicture, &DrawTurn,
                          &DrawMasks, &DrawEffect, &DrawOwn, &DrawAnimation, &DrawGroupEnd,
-                         &DrawWords, &DrawLook, &DrawScale }, {} };
+                         &DrawWords, &DrawLook, &DrawScale, &DrawPlay }, {} };
 
     // ---- the interface ----
 
@@ -5477,7 +5527,8 @@ namespace
         const bool pictures = size > offsetof(ext_drawing_api, set_picture), turns = size > offsetof(ext_drawing_api, set_turn),
                    masks = size > offsetof(ext_drawing_api, set_masks), effects = size > offsetof(ext_drawing_api, set_effect),
                    own = size > offsetof(ext_drawing_api, set_own_drawing), animations = size > offsetof(ext_drawing_api, set_group_end),
-                   texts = size > offsetof(ext_drawing_api, set_text), looks = size > offsetof(ext_drawing_api, set_look);
+                   texts = size > offsetof(ext_drawing_api, set_text), looks = size > offsetof(ext_drawing_api, set_look),
+                   scales = size > offsetof(ext_drawing_api, set_scale);
         StageDrawn("drawn-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
@@ -5490,7 +5541,8 @@ namespace
         CHECK(!api.Can(WXL_DRAWING_PICTURES) == !pictures && !api.Can(WXL_DRAWING_TURNS) == !turns);
         CHECK(!api.Can(WXL_DRAWING_MASKS) == !masks && !api.Can(WXL_DRAWING_EFFECTS) == !effects && !api.Can(WXL_DRAWING_OWN_DRAWING) == !own &&
               !api.Can(WXL_DRAWING_ANIMATIONS) == !animations);
-        CHECK(!api.Can(WXL_DRAWING_TEXT) == !texts && !api.Can(WXL_DRAWING_LOOKS) == !looks && !api.Can(WXL_DRAWING_SCALE));
+        CHECK(!api.Can(WXL_DRAWING_TEXT) == !texts && !api.Can(WXL_DRAWING_LOOKS) == !looks && !api.Can(WXL_DRAWING_SCALE) == !scales &&
+              !api.Can(WXL_DRAWING_ANIMATION_STARTS));
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
         const uint64_t frame = MakeWidget("Frame", "Frame"), art = MakeWidget("", "Texture", frame), over = MakeWidget("", "Texture", frame),
                        bar = MakeWidget("", "StatusBar", frame), group = MakeWidget("", "AnimationGroup", frame), moves = MakeWidget("", "Alpha", group),
@@ -5510,12 +5562,13 @@ namespace
                   api.GroupEnd(group, 0) == done(animations) && api.GroupEnd(group, 1) == done(animations) && DrawnSince().empty() == !animations);
             const WXL_DrawingText two = { sizeof two, 2, 1, -1, 0, 0 };
             CHECK(api.Text(words, nullptr) == done(texts) && api.Text(words, &two) == done(texts) && api.Look(art, 0) == done(looks) && api.Look(art, 1) == done(looks));
-            CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 2) == WXL_DRAWING_REFUSED && api.Scale(art, 1) == WXL_DRAWING_REFUSED && DrawnSince().empty());
+            CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 1) == done(scales) && api.Scale(art, 2) == done(scales) && DrawnSince().size() == size_t(2 * scales));
+            CHECK(api.PlayFrom(group, 1) == WXL_DRAWING_REFUSED && DrawnSince().empty());
         }));
-        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects + own + 2 * animations + texts + looks) + " drawing requests"));
+        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects + own + 2 * animations + texts + looks + scales) + " drawing requests"));
         Frames(2);
         CHECK(At(frame).clip == 0 && At(art).subLevel == 0 && !At(art).picture && At(art).turn[0] == 0 && At(art).masks.empty() && !At(art).effect && !At(bar).ownOff);
-        CHECK(!At(moves).change && At(group).end == 0 && !At(words).text && At(art).look == 0);
+        CHECK(!At(moves).change && At(group).end == 0 && !At(words).text && At(art).look == 0 && At(art).ownScale == 1);
         g_stage(3);
         PoisonTables();
         g_stop();
@@ -5532,7 +5585,7 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p", "drawn-q" }) StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -5899,7 +5952,7 @@ namespace
                 CHECK(api.Animation(kept[1], &change) == WXL_DRAWING_REFUSED);
                 change.property = WXL_ANIMATE_COLOUR + 1;
                 CHECK(api.Animation(kept[1], &change) == WXL_DRAWING_REFUSED);
-                change = turn, change.flags = 2;
+                change = turn, change.flags = 4;
                 CHECK(api.Animation(kept[2], &change) == WXL_DRAWING_REFUSED && api.GroupEnd(keptGroup, 2) == WXL_DRAWING_REFUSED && DrawnSince() == none);
                 // Refused by the client: a number, a target that is gone, is no target, or has no such thing. None of these forgets what is
                 // held: nothing is set on `kept` again, and the end puts all of it back.
@@ -5980,6 +6033,55 @@ namespace
             CHECK(left >= 1 && left <= 512);
             Frames(1);
             CHECK(!At(stays).change);
+            DrawnSince();
+        }
+
+        // ---- the start of an animation, and of a group ----
+        {
+            CHECK(api.Can(WXL_DRAWING_ANIMATION_STARTS) && !api.Can("animation-start"));
+            const uint64_t held = newFrame(true), group = MakeWidget("", "AnimationGroup", held), second = MakeWidget("", "AnimationGroup", held),
+                           fade = MakeWidget("", "Alpha", group), gone = MakeWidget("", "AnimationGroup", held);
+            g_widgetObjects[size_t(gone - 1)].alive = false;
+            const WXL_DrawingAnimation waits = { sizeof waits, WXL_ANIMATE_ALPHA, 0, { 0.25f }, { 1 }, 0, 0, WXL_ANIMATION_HOLD_START, 0, 0, 0 };
+            DrawnSince();
+            CHECK(As("drawn-q", [&] {
+                CHECK(api.Animation(fade, &waits) == WXL_DRAWING_DONE && At(fade).change->flags == 2 && At(fade).change->from[0] == 0.25f);
+                WXL_DrawingAnimation change = waits;
+                change.flags = WXL_ANIMATION_HOLD_START | WXL_ANIMATION_ADD;
+                CHECK(api.Animation(fade, &change) == WXL_DRAWING_DONE && At(fade).change->flags == 3);
+                change = waits, change.property = WXL_ANIMATE_TURN; // refused by the client, with what was there kept
+                CHECK(api.Animation(fade, &change) == WXL_DRAWING_REFUSED && At(fade).change->flags == 3);
+                DrawnSince();
+                CHECK(api.PlayFrom(group, 2.5f) == WXL_DRAWING_DONE && At(group).playedFrom == 2.5f && DrawnSince() == (Lines{ Line('f', group, 2500, 0, 1) }));
+                CHECK(api.PlayFrom(group, 0) == WXL_DRAWING_REFUSED); // it plays
+                for (const float wrong : { -0.5f, 86401.0f, NAN, INFINITY }) CHECK(api.PlayFrom(second, wrong) == WXL_DRAWING_REFUSED);
+                for (const uint64_t wrong : { uint64_t(0), gone, uint64_t(1) << 40, held, fade }) CHECK(api.PlayFrom(wrong, 1) == WXL_DRAWING_REFUSED);
+                CHECK(!At(second).plays);
+                // Its OnPlay leads back here, on the group that plays now and on another.
+                int inside[2] = { -1, -1 };
+                g_widgetObjects[size_t(second - 1)].script = [&] {
+                    g_widgetObjects[size_t(group - 1)].plays = false;
+                    inside[0] = api.PlayFrom(second, 3), inside[1] = api.PlayFrom(group, 4);
+                };
+                CHECK(api.PlayFrom(second, 86400) == WXL_DRAWING_DONE && inside[0] == WXL_DRAWING_REFUSED && inside[1] == WXL_DRAWING_DONE && At(group).playedFrom == 4);
+            }));
+            int answers = 1;
+            CHECK(OnThread([&] { answers = api.PlayFrom(group, 0) + api.Can(WXL_DRAWING_ANIMATION_STARTS); }) && answers == 0 && g_drawWrong == 0);
+            // An addon, in a combat, on a protected frame: as Play. The OnPlay ends the extension that asked: the play goes on.
+            Fight(true);
+            const auto stop = [&] { g_widgetObjects[size_t(group - 1)].plays = false; };
+            const int  notices = g_blocked;
+            stop();
+            CHECK(AskedBy(addon, "drawn-q", "play", group, 1500, 0) == "1.0" && At(group).playedFrom == 1.5f && g_blocked == notices);
+            stop();
+            g_widgetObjects[size_t(group - 1)].script = [&] { CHECK(Call("TD_drawn-q", { fakelua::String("fault"), At(held).object, fakelua::Number(0), fakelua::Number(0) }).raised); };
+            DrawnSince();
+            CHECK(AskedBy(nullptr, "drawn-q", "play", group, 7000, 0) == "1.0");
+            CHECK(At(group).plays && At(group).playedFrom == 7 && LineWith("extensions: 'drawn-q' is disabled").find("taken back: 1 drawing requests") != std::string::npos);
+            Frames(1);
+            CHECK(!At(fade).change && At(group).plays && api.PlayFrom(second, 1) == WXL_DRAWING_REFUSED);
+            Fight(false);
+            Frames(2);
             DrawnSince();
         }
 
@@ -7316,6 +7418,8 @@ namespace
 
 #include "tests/ClientSpells.hpp"
 
+#include "tests/ClientModels.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7445,6 +7549,7 @@ int main(int argc, char** argv)
     else if (mode == "drawing-textless") DrawingFirst(offsetof(ext_drawing_api, set_text));
     else if (mode == "drawing-lookless") DrawingFirst(offsetof(ext_drawing_api, set_look));
     else if (mode == "drawing-scaleless") DrawingFirst(offsetof(ext_drawing_api, set_scale));
+    else if (mode == "drawing-startless") DrawingFirst(offsetof(ext_drawing_api, play_from));
     else if (mode == "drawing-short") DrawingNone(true);
     else if (mode == "drawing-none") DrawingNone(false);
     else if (mode == "login") Login();
@@ -7462,6 +7567,8 @@ int main(int argc, char** argv)
     else if (mode == "tooltips") Tooltips();
     else if (mode == "tooltips-older") TooltipsOlder(true);
     else if (mode == "tooltips-endless") TooltipsOlder(false);
+    else if (mode == "models") Models();
+    else if (mode == "models-older") ModelsOlder();
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

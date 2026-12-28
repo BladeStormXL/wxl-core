@@ -38,6 +38,11 @@
 // nothing until its notice returns, which an extension that is told would not expect. Its number is noted there, and told from the
 // frame, or when a new interface begins, before its first file. The client has each of the two functions while an extension listens.
 //
+// The outfit of a model frame is one for the frame, and the client does not know who gave it: the core notes that, and takes it off from
+// the frame when that extension has ended. The note is made before the client is asked, since the OnUpdateModel of the frame runs
+// inside: it may give the frame another outfit, or end the extension. The display of a frame is not noted. The client does not
+// tell whether a script has put a unit in its place since, and emptying the frame would take that unit away.
+//
 // A client without "widgets", or whose "lua" table ends before forward_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
@@ -53,6 +58,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -272,6 +279,116 @@ namespace
     int __cdecl ApiOnTooltipSized(WidgetFn fn, void* user) { return Listen(g_sized, fn, user); }
     int __cdecl ApiOnWidgetEnd(WidgetFn fn, void* user) { return Listen(g_ends, fn, user); }
 
+    // ---- the models of a window --------------------------------------------------------------------------------------
+
+    /// The outfit of a frame that an extension gave.
+    struct Worn
+    {
+        owners::Id owner;
+        bool       ended;  ///< its extension is gone: to take off
+        uint64_t   serial; ///< of the call that gave it
+    };
+    std::map<WXL_Widget, Worn> g_worn;
+    uint64_t                   g_wornSerial = 0;
+    bool                       g_wornEnded  = false; ///< one of them is to be taken off
+    constexpr size_t           kWornSweep   = 64;
+    size_t                     g_wornSweepAt = kWornSweep; ///< the count at which those of ended frames are looked for
+
+    void SweepWorn()
+    {
+        if (g_worn.size() < g_wornSweepAt) return;
+        std::erase_if(g_worn, [](const auto& one) { return !widgets::Alive(one.first); });
+        g_wornSweepAt = std::max(kWornSweep, g_worn.size() * 2);
+    }
+
+    /// Whether the outfit of `frame` is still the one of that call.
+    bool StillWorn(WXL_Widget frame, uint64_t serial)
+    {
+        const auto found = g_worn.find(frame);
+        return found != g_worn.end() && found->second.serial == serial;
+    }
+
+    /// Takes the outfit off. One given meanwhile, by a script the client ran, stays noted.
+    bool TakeOff(WXL_Widget frame)
+    {
+        const auto     found  = g_worn.find(frame);
+        const uint64_t serial = found == g_worn.end() ? 0 : found->second.serial;
+        const bool     done   = widgets::SetModelOutfit(frame, nullptr) != 0;
+        if (done && StillWorn(frame, serial)) g_worn.erase(frame);
+        return done;
+    }
+
+    uint32_t DropWorn(owners::Id owner)
+    {
+        uint32_t count = 0;
+        for (auto& [frame, worn] : g_worn)
+            if (worn.owner == owner && !worn.ended) worn.ended = true, ++count;
+        g_wornEnded |= count != 0;
+        return count;
+    }
+
+    void TakeOffEnded()
+    {
+        g_wornEnded = false;
+        std::vector<WXL_Widget> ended;
+        for (const auto& [frame, worn] : g_worn)
+            if (worn.ended) ended.push_back(frame);
+        for (const WXL_Widget frame : ended)
+        {
+            const auto found = g_worn.find(frame);
+            if (found == g_worn.end() || !found->second.ended) continue;
+            // Refused: the frame is gone, or the memory ran out; it is not asked for again.
+            const uint64_t serial = found->second.serial;
+            if (!TakeOff(frame) && StillWorn(frame, serial)) g_worn.erase(frame);
+        }
+    }
+
+    void ForgetWorn()
+    {
+        g_worn.clear();
+        g_wornEnded   = false;
+        g_wornSweepAt = kWornSweep;
+    }
+
+    bool ModelsAllowed() { return wxl::runtime::iface::IsMainThread() && owners::Running(owners::Current()); }
+
+    int __cdecl ApiModelDisplay(WXL_Widget frame, uint32_t display)
+    {
+        return ModelsAllowed() && widgets::SetModelDisplay(frame, display) ? WXL_OK : WXL_E_DENIED;
+    }
+
+    int __cdecl ApiModelOutfit(WXL_Widget frame, const WXL_ModelOutfit* outfit)
+    {
+        if (!ModelsAllowed()) return WXL_E_DENIED;
+        if (!outfit) return TakeOff(frame) ? WXL_OK : WXL_E_DENIED;
+        if (outfit->structSize < offsetof(WXL_ModelOutfit, items) + sizeof outfit->items) return WXL_E_INVALID_ARGUMENT;
+        ext_model_outfit asked = {
+            sizeof(ext_model_outfit), outfit->display, outfit->race, outfit->sex, outfit->classId, outfit->skin,
+            outfit->face, outfit->hairStyle, outfit->hairColour, outfit->facialHair, {},
+        };
+        std::copy_n(outfit->items, WXL_OUTFIT_ITEMS, asked.items);
+
+        SweepWorn();
+        const uint64_t      serial = ++g_wornSerial;
+        const auto          found  = g_worn.find(frame);
+        std::optional<Worn> before;
+        if (found != g_worn.end()) before = found->second;
+        g_worn[frame] = Worn{ owners::Current(), false, serial };
+        if (widgets::SetModelOutfit(frame, &asked)) return WXL_OK;
+        // The one before stays on the frame, whose extension may have ended inside the call.
+        if (StillWorn(frame, serial))
+        {
+            g_worn.erase(frame);
+            if (before)
+            {
+                before->ended |= !owners::Running(before->owner);
+                g_wornEnded |= before->ended;
+                g_worn[frame] = *before;
+            }
+        }
+        return WXL_E_DENIED;
+    }
+
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
         &WidgetAt,        &Keep,            &lua::IsSecure,    &lua::PushNil,      &lua::PushBoolean, &lua::PushNumber,
@@ -306,7 +423,7 @@ namespace wxl::host
             table.MouseFocus   = &ApiMouseFocus;
             table.LoginTooltip = &ApiLoginTooltip;
             owners::OnDisable("requests of login tooltips", &DropTooltip);
-            // Then before TooltipLine, and before OnWidgetEnd, for a client that has not those.
+            // Then before TooltipLine, before OnWidgetEnd and before ModelDisplay, for a client that has not those.
             if (!widgets::HasTooltips()) table.structSize = offsetof(WXL_ScriptApi, TooltipLine);
             else
             {
@@ -318,6 +435,13 @@ namespace wxl::host
                 {
                     table.OnWidgetEnd = &ApiOnWidgetEnd;
                     owners::OnDisable("widget end listeners", [](owners::Id owner) { return g_ends.Drop(owner); });
+                    if (!widgets::HasModels()) table.structSize = offsetof(WXL_ScriptApi, ModelDisplay);
+                    else
+                    {
+                        table.ModelDisplay = &ApiModelDisplay;
+                        table.ModelOutfit  = &ApiModelOutfit;
+                        owners::OnDisable("outfits", &DropWorn);
+                    }
                 }
             }
         }
@@ -333,6 +457,7 @@ namespace wxl::host
         g_ends.Clear();
         SyncWidgets();
         g_ended.clear();
+        ForgetWorn(); // the client takes them off itself when this DLL goes
         script::Bind(nullptr);
     }
 
@@ -341,8 +466,13 @@ namespace wxl::host
         SyncTooltip();
         SyncWidgets();
         TellEnds();
+        if (g_wornEnded) TakeOffEnded();
         script::Frame();
     }
 
-    void ScriptInterfaceBegins() { TellEnds(); }
+    void ScriptInterfaceBegins()
+    {
+        ForgetWorn();
+        TellEnds();
+    }
 }

@@ -115,6 +115,15 @@ extern "C"
     };
 
     /// The widgets of the interface as handles: a handle is never given again to another object.
+    /// What a character of a window looks like: the numbers of a mirror image, in the order of its message.
+    struct ext_model_outfit
+    {
+        uint32_t struct_size;
+        uint32_t display; ///< the models it is for
+        uint32_t race, sex, class_id;
+        uint32_t skin, face, hair_style, hair_colour, facial_hair;
+        uint32_t items[11]; ///< item displays
+    };
     struct ext_widgets_api
     {
         uint32_t struct_size;
@@ -133,12 +142,15 @@ extern "C"
         float (*alpha)(uint64_t widget);
         // These came after the others: a table of 104 bytes ends before them.
         uint64_t (*mouse_focus)(void);
-        // These came later still: a table of 112 bytes ends before them, one of 128 before the last.
+        // These came later still: a table of 112 bytes ends before them, one of 128 before the third, one of 136 before the last two.
         uint64_t (*tooltip_line)(uint64_t tooltip, uint32_t line, int right);
         /// fn is told the size of a tooltip before its layout: it changes that tooltip and its lines, nothing else.
         int (*set_tooltip_sized)(void (*fn)(uint64_t tooltip));
         /// fn is told each number that died. No function of any table answers on the main thread until it returns.
         int (*set_ended)(void (*fn)(uint64_t widget));
+        /// Of a model frame. Both may run the OnUpdateModel of the frame before they return.
+        int (*set_model_display)(uint64_t widget, uint32_t display); ///< 0 empties it
+        int (*set_model_outfit)(uint64_t widget, const ext_model_outfit* outfit); ///< copied and kept with the frame; null takes it off
     };
 
     /// One method of a type of script objects: the client calls fn(state, user) as a function it registered, with
@@ -419,6 +431,8 @@ extern "C"
         int (*set_text)(uint64_t string, const ext_drawing_text* text);
         int (*set_look)(uint64_t widget, uint32_t flags); ///< all of them at once
         int (*set_scale)(uint64_t region, float scale);
+        // With it came kAnimationHoldStart, which a client that ends before it refuses.
+        int (*play_from)(uint64_t group, float seconds); ///< runs scripts, as Play; 1 or 0
     };
     /// One character of a list, and a list, as "characters" tells them; valid during the call only. The step from one character to
     /// the next is `character_size`.
@@ -518,9 +532,12 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
-static_assert(sizeof(ext_widgets_api) == 136 && offsetof(ext_widgets_api, from_script) == 8 && offsetof(ext_widgets_api, mouse_focus) == 104 &&
+static_assert(sizeof(ext_widgets_api) == 152 && offsetof(ext_widgets_api, from_script) == 8 && offsetof(ext_widgets_api, mouse_focus) == 104 &&
               offsetof(ext_widgets_api, tooltip_line) == 112 && offsetof(ext_widgets_api, set_tooltip_sized) == 120 &&
-              offsetof(ext_widgets_api, set_ended) == 128);
+              offsetof(ext_widgets_api, set_ended) == 128 && offsetof(ext_widgets_api, set_model_display) == 136 &&
+              offsetof(ext_widgets_api, set_model_outfit) == 144);
+static_assert(sizeof(ext_model_outfit) == 84 && offsetof(ext_model_outfit, display) == 4 && offsetof(ext_model_outfit, skin) == 20 &&
+              offsetof(ext_model_outfit, items) == 40);
 static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, description) == 8 && offsetof(ext_spells_api, set_held_tools) == 16 &&
               offsetof(ext_spells_api, set_replacements) == 24 && offsetof(ext_spells_api, replacement) == 32 &&
               offsetof(ext_spells_api, set_replacements_changed) == 40 && offsetof(ext_spells_api, set_attack_policy) == 48);
@@ -544,13 +561,14 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
-static_assert(sizeof(ext_drawing_api) == 120 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+static_assert(sizeof(ext_drawing_api) == 128 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
               offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
               offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48 &&
               offsetof(ext_drawing_api, set_masks) == 56 && offsetof(ext_drawing_api, set_effect) == 64 &&
               offsetof(ext_drawing_api, set_own_drawing) == 72 && offsetof(ext_drawing_api, set_animation) == 80 &&
               offsetof(ext_drawing_api, set_group_end) == 88 && offsetof(ext_drawing_api, set_text) == 96 &&
-              offsetof(ext_drawing_api, set_look) == 104 && offsetof(ext_drawing_api, set_scale) == 112);
+              offsetof(ext_drawing_api, set_look) == 104 && offsetof(ext_drawing_api, set_scale) == 112 &&
+              offsetof(ext_drawing_api, play_from) == 120);
 static_assert(sizeof(ext_drawing_text) == 24 && offsetof(ext_drawing_text, max_lines) == 4 && offsetof(ext_drawing_text, scale) == 8 &&
               offsetof(ext_drawing_text, fade_start) == 12 && offsetof(ext_drawing_text, fade_length) == 16);
 static_assert(sizeof(ext_drawing_animation) == 72 && offsetof(ext_drawing_animation, target) == 8 &&
@@ -594,7 +612,7 @@ namespace wxl::host::client
     constexpr uint32_t kMasksMost = 3, kMaskOutsideLast = 3;
     constexpr uint32_t kAnimateAlpha = 1, kAnimateScale = 2, kAnimateMove = 3, kAnimateTurn = 4, kAnimateCoordinates = 5,
                        kAnimateFrames = 6, kAnimateAngles = 7, kAnimateColour = 8;
-    constexpr uint32_t kAnimationAdd = 1, kGroupKeepAlpha = 1;
+    constexpr uint32_t kAnimationAdd = 1, kAnimationHoldStart = 2, kGroupKeepAlpha = 1;
     constexpr uint32_t kLookOwnAlpha = 1, kLookFlat = 2, kLookWholePixels = 4;
     /// The bits of ext_drawing_api::can: the programs of masks and effects, from the files of the player, are there now and stay; a
     /// combat runs.
@@ -1318,6 +1336,26 @@ namespace wxl::host::client
             if (fn) detail::g_ended = fn;
             const Into into;
             return g_widgets->set_ended(fn ? &detail::OnEnded : nullptr);
+        }
+
+        /// Whether this client's table has the two below.
+        inline bool HasModels()
+        {
+            return g_widgets && g_widgets->struct_size >= offsetof(ext_widgets_api, set_model_outfit) + sizeof g_widgets->set_model_outfit;
+        }
+        /// What a model frame shows; 0 for nothing. A script of the frame may run inside, as inside the one below.
+        inline int SetModelDisplay(uint64_t frame, uint32_t display)
+        {
+            if (!HasModels()) return 0;
+            const Into into;
+            return g_widgets->set_model_display(frame, display);
+        }
+        /// What the models of outfit->display wear in it; null takes it off.
+        inline int SetModelOutfit(uint64_t frame, const ext_model_outfit* outfit)
+        {
+            if (!HasModels()) return 0;
+            const Into into;
+            return g_widgets->set_model_outfit(frame, outfit);
         }
     }
 
@@ -2180,6 +2218,9 @@ namespace wxl::host::client
         inline bool HasLooks() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_look) + sizeof g_drawing->set_look; }
         inline bool HasScale() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_scale) + sizeof g_drawing->set_scale; }
 
+        /// PlayFrom, and kAnimationHoldStart.
+        inline bool HasStarts() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, play_from) + sizeof g_drawing->play_from; }
+
         /// Whether masks and effects would be drawn now. Not so at the start, nor ever without the files.
         inline bool ProgramReady()
         {
@@ -2287,6 +2328,13 @@ namespace wxl::host::client
             if (!HasScale()) return kDrawRefused;
             const Into into;
             return g_drawing->set_scale(region, scale);
+        }
+        /// Play of a script, `seconds` after the start: OnPlay runs inside. Never blocked, and nothing of it is kept.
+        inline int PlayFrom(uint64_t group, float seconds)
+        {
+            if (!HasStarts()) return kDrawRefused;
+            const Into into;
+            return g_drawing->play_from(group, seconds);
         }
     }
 }

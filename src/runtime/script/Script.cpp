@@ -592,6 +592,7 @@ namespace wxl::runtime::script
             &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease, &ApiFunctionIs,
             &ApiFunctionForward,  &ApiGlobalText,          &ApiFunctionCallOwn,
             nullptr,               nullptr,                nullptr,           nullptr,         nullptr,
+            nullptr,               nullptr,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.
