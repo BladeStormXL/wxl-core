@@ -96,6 +96,17 @@ namespace
         g_outerRuns = [&](WXL_ScriptCall* call) { read = script->Number(call, 1); };
         CHECK(Jumped([] { Call("Try_Inner"); }) && !Call("Try_Outer", { N(6) }).raised && read == 6);
 
+        // Another thread that asks is told nothing, wherever its stack lies, and the call stays that of the main one.
+        for (int i = 0; i < 6; ++i)
+        {
+            double theirs = 1;
+            g_outerRuns   = [&](WXL_ScriptCall* call) {
+                std::thread([&] { theirs = script->Number(call, 1); }).join();
+                read = script->Number(call, 1);
+            };
+            CHECK(!Call("Try_Outer", { N(7 + i) }).raised && theirs == 0 && read == 7 + i);
+        }
+
         // ---- a kept function: let go at the client once it is dropped, also after its calls were jumped over ----
         {
             const size_t held = g_keptFns.size();
@@ -107,6 +118,24 @@ namespace
             CHECK(Jumped([&] { As("served-a", [&] { script->FunctionCall(kept, nullptr, 0); }); }) && nobody());
             Frames(1);
             CHECK(g_keptFns.size() + 1 == held);
+        }
+
+        // ---- the ends of objects: those behind the one that raised are told at the next frame ----
+        {
+            static std::vector<int> s_ends;
+            static int              s_numbers[] = { 1, 2, 3 };
+            CHECK(As("served-a", [&] {
+                const WXL_ScriptMethod method{ "One", [](WXL_ScriptCall*) {} };
+                const WXL_ObjectType   type = script->ObjectType("TryObject", &method, 1, [](void* self) {
+                    s_ends.push_back(*static_cast<int*>(self));
+                    if (s_ends.size() == 1) LeaveByError();
+                });
+                for (int& number : s_numbers) script->ObjectRelease(script->ObjectNew(type, &number));
+            }));
+            CHECK(CollectObjects() == 3 && Jumped([] { Frames(1); }) && s_ends.size() == 1 && nobody());
+            Frames(1);
+            std::ranges::sort(s_ends);
+            CHECK(s_ends == std::vector<int>({ 1, 2, 3 }));
         }
 
         // ---- the ends of widgets: those that were not told yet are, at the next frame ----

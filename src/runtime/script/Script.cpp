@@ -98,8 +98,8 @@ namespace wxl::runtime::script
         };
         std::deque<Type>                   g_types; ///< a type's number is its place plus one
         std::unordered_map<uint64_t, Made> g_made;
-        /// What ObjectEnded noted. Nothing else is touched from there, and Frame takes the list away before it reads it.
-        std::vector<uint64_t> g_ended;
+        /// What ObjectEnded noted. Nothing else is touched from there.
+        std::deque<uint64_t> g_ended;
         bool                  g_toldObjects = false, g_toldTables = false;
 
         std::unordered_set<std::string> g_toldLists; ///< whose refused list the log has named
@@ -116,7 +116,7 @@ namespace wxl::runtime::script
         /// of that other function, so it reads as a call without arguments until the nested one is over.
         Call* g_running = nullptr;
 
-        /// The same, without one left behind (common/Standing.hpp).
+        /// The same, without one left behind (common/Standing.hpp). On the main thread only, whose stack it compares.
         Call* Running()
         {
             while (g_running && !g_running->noted.Stands()) g_running = g_running->outer;
@@ -129,7 +129,7 @@ namespace wxl::runtime::script
         Call* Of(WXL_ScriptCall* call)
         {
             auto* c = reinterpret_cast<Call*>(call);
-            return c && c == Running() && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
+            return Serving() && c && c == Running() && c->busy && c->open && !c->ended ? c : nullptr;
         }
 
         /// Says once for a name that a list it gave is no table.
@@ -844,12 +844,12 @@ namespace wxl::runtime::script
     void Frame()
     {
         LetGoLate();
-        if (g_ended.empty()) return;
-        // Taken away first: an end may make, release or end other objects, and so add notes.
-        std::vector<uint64_t> ended;
-        ended.swap(g_ended);
-        for (const uint64_t object : ended)
+        // Those noted by now: an end may make, release or end other objects, and so add notes, which wait for the next frame. Each is off
+        // the list before it is told: a script error may jump over this, and those behind it are told the next time.
+        for (size_t left = g_ended.size(); left && !g_ended.empty(); --left)
         {
+            const uint64_t object = g_ended.front();
+            g_ended.pop_front();
             const auto found = g_made.find(object);
             if (found == g_made.end()) continue;
             // The record goes first: for the extension the object is over, its number answers nothing.
