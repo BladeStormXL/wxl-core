@@ -67,6 +67,7 @@ namespace
         wxl::host::WithdrawVariables();
         wxl::host::WithdrawSpells();
         wxl::host::WithdrawItems();
+        wxl::host::WithdrawAmounts();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
@@ -115,6 +116,7 @@ namespace
         wxl::host::VariablesFrame();
         wxl::host::SpellsFrame();
         wxl::host::ItemsFrame();
+        wxl::host::AmountsFrame();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -160,6 +162,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     if (!wxl::host::PublishVariables()) WLOG_INFO("host: no wxl.variables: the client lacks the \"variables\" table");
     if (!wxl::host::PublishSpells()) WLOG_INFO("host: no wxl.spells: the client lacks the \"spells\" table");
     if (!wxl::host::PublishItems()) WLOG_INFO("host: no wxl.items: the client lacks the \"items\" table");
+    if (!wxl::host::PublishAmounts()) WLOG_INFO("host: no wxl.amounts: the client lacks the \"amounts\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);

@@ -91,6 +91,13 @@ namespace wxl::host
     /// The client tells and asks nothing more, its range is empty, and every call is refused from here on.
     void WithdrawItems();
 
+    /// wxl.amounts: over the "amounts" table. After PublishInterface.
+    bool PublishAmounts();
+    /// Once in a frame, outside of any call of the client: what nobody holds any more is taken back from it.
+    void AmountsFrame();
+    /// The client shows the real numbers and asks nothing more, and every call is refused from here on.
+    void WithdrawAmounts();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

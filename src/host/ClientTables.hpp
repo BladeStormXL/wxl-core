@@ -523,6 +523,39 @@ extern "C"
         int (*set_volatile)(uint32_t first, uint32_t last);
         int (*set_name_line)(int (*fn)(uint32_t id, char* text, uint32_t size, uint32_t* argb));
     };
+    /// Amounts: the shown numbers, multiplied by a factor for each kind, and what a text of an enchantment or of a spell is made of. Each
+    /// answers 1, or 0 with nothing changed. While one of the two functions runs every table of the main thread refuses.
+    struct ext_amount_factors
+    {
+        uint32_t      struct_size;
+        uint32_t      flags;
+        const double* factors;
+        uint32_t      count;
+        const char*   thousands;
+        const char*   decimal;
+    };
+    struct ext_effect_points
+    {
+        uint32_t struct_size;
+        uint32_t spell;
+        uint32_t stage;
+        uint32_t effect;
+        uint32_t effects;
+        uint32_t stacks;
+        uint32_t pet;
+        uint32_t slot;
+        uint64_t unit;
+        float    lowest;
+        float    highest;
+    };
+    struct ext_amounts_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        int (*set_factors)(const ext_amount_factors* factors);
+        int (*set_enchantment_text)(int (*fn)(uint32_t enchantment, const char* name, int32_t value, char* out, uint32_t size));
+        int (*set_effect_points)(int (*fn)(ext_effect_points* points));
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -553,6 +586,12 @@ static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, descripti
               offsetof(ext_spells_api, set_replacements_changed) == 40 && offsetof(ext_spells_api, set_attack_policy) == 48);
 static_assert(sizeof(ext_items_api) == 32 && offsetof(ext_items_api, set_answer) == 8 && offsetof(ext_items_api, set_volatile) == 16 &&
               offsetof(ext_items_api, set_name_line) == 24);
+static_assert(sizeof(ext_amounts_api) == 32 && offsetof(ext_amounts_api, set_factors) == 8 && offsetof(ext_amounts_api, set_enchantment_text) == 16 &&
+              offsetof(ext_amounts_api, set_effect_points) == 24);
+static_assert(sizeof(ext_amount_factors) == 40 && offsetof(ext_amount_factors, factors) == 8 && offsetof(ext_amount_factors, count) == 16 &&
+              offsetof(ext_amount_factors, thousands) == 24 && offsetof(ext_amount_factors, decimal) == 32);
+static_assert(sizeof(ext_effect_points) == 48 && offsetof(ext_effect_points, slot) == 28 && offsetof(ext_effect_points, unit) == 32 &&
+              offsetof(ext_effect_points, lowest) == 40 && offsetof(ext_effect_points, highest) == 44);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 80 && offsetof(ext_interface_api, execute) == 48 && offsetof(ext_interface_api, load_files) == 56 &&
               offsetof(ext_interface_api, set_login_tooltip) == 64 && offsetof(ext_interface_api, set_login_closing) == 72);
@@ -601,7 +640,7 @@ namespace wxl::host::client
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
                        kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1,
-                       kSpellsVersion = 1, kItemsVersion = 1;
+                       kSpellsVersion = 1, kItemsVersion = 1, kAmountsVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -650,6 +689,7 @@ namespace wxl::host::client
     inline const ext_variables_api* g_variables = nullptr;
     inline const ext_spells_api*    g_spells    = nullptr;
     inline const ext_items_api*     g_items     = nullptr;
+    inline const ext_amounts_api*   g_amounts   = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
@@ -717,6 +757,8 @@ namespace wxl::host::client
         g_variables = Get<ext_variables_api>("variables", kVariablesVersion);
         g_spells    = Get<ext_spells_api>("spells", kSpellsVersion);
         g_items     = Get<ext_items_api>("items", kItemsVersion);
+        // Taken without its last two functions too: amounts::HasItems and amounts::HasPoints say which.
+        g_amounts   = Get<ext_amounts_api>("amounts", kAmountsVersion, offsetof(ext_amounts_api, set_enchantment_text));
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last two functions too: files::HasProvider and files::HasList say which.
@@ -730,7 +772,7 @@ namespace wxl::host::client
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
-        g_items = nullptr;
+        g_items = nullptr, g_amounts = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -2259,6 +2301,62 @@ namespace wxl::host::client
             if (fn) detail::g_line = fn;
             const Into into;
             return g_items->set_name_line(fn ? &detail::OnLine : nullptr);
+        }
+    }
+
+    namespace amounts
+    {
+        /// The same as the wxl.amounts service's.
+        constexpr uint32_t kKinds = 14, kShort = 1, kGrouped = 2, kSeparatorMost = 7;
+        constexpr double   kFactorMost = 1e9;
+        constexpr uint32_t kRead = 0, kFinished = 1, kNoSlot = 0xFFFFFFFFu;
+
+        using TextFn   = int (*)(uint32_t enchantment, const char* name, int32_t value, char* out, uint32_t size);
+        using PointsFn = int (*)(ext_effect_points* points);
+
+        namespace detail
+        {
+            inline TextFn   g_text   = nullptr;
+            inline PointsFn g_points = nullptr;
+
+            inline int OnText(uint32_t enchantment, const char* name, int32_t value, char* out, uint32_t size)
+            {
+                const Back back;
+                return g_text ? g_text(enchantment, name, value, out, size) : 0;
+            }
+            inline int OnPoints(ext_effect_points* points)
+            {
+                const Back back;
+                return g_points ? g_points(points) : 0;
+            }
+        }
+
+        /// The tooltips of the items are multiplied, and the names of enchantments asked: these came together.
+        inline bool HasItems() { return g_amounts && g_amounts->struct_size >= offsetof(ext_amounts_api, set_effect_points); }
+        inline bool HasPoints() { return g_amounts && g_amounts->struct_size >= offsetof(ext_amounts_api, set_effect_points) + sizeof g_amounts->set_effect_points; }
+
+        /// In place of those before, all of it copied; null for the real numbers.
+        inline int SetFactors(const ext_amount_factors* factors)
+        {
+            if (!g_amounts) return 0;
+            const Into into;
+            return g_amounts->set_factors(factors);
+        }
+        /// `fn` answers 1 for the name it wrote. The client refuses its functions of the main thread meanwhile. Null: none.
+        inline int SetEnchantmentText(TextFn fn)
+        {
+            if (!HasItems()) return 0;
+            if (fn) detail::g_text = fn;
+            const Into into;
+            return g_amounts->set_enchantment_text(fn ? &detail::OnText : nullptr);
+        }
+        /// `fn` answers 0 for the numbers as they came, 1 or 2 for those it changed. The rest as above.
+        inline int SetEffectPoints(PointsFn fn)
+        {
+            if (!HasPoints()) return 0;
+            if (fn) detail::g_points = fn;
+            const Into into;
+            return g_amounts->set_effect_points(fn ? &detail::OnPoints : nullptr);
         }
     }
 

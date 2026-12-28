@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Modes of the stand-in for a 64-bit client (ClientStandIn.cpp, which includes this file once, after ClientModels.hpp): items, and a
-// client that refuses its functions of the main thread for the time of one call.
+// client that refuses its functions of the main thread for the time of one call, for ClientAmounts.hpp too.
 
 #pragma once
 
@@ -42,6 +42,42 @@ namespace
         return said;
     }
 
+    // ---- the client's side of the amounts (ClientAmounts.hpp) ----
+
+    using AmountTextFn   = int (*)(uint32_t enchantment, const char* name, int32_t value, char* out, uint32_t size);
+    using AmountPointsFn = int (*)(ext_effect_points* points);
+
+    /// What the client copied of the factors; none, and the numbers are real.
+    struct ShownFactors
+    {
+        std::vector<double> factors;
+        uint32_t            flags = 0;
+        std::string         separators;
+        bool                operator==(const ShownFactors&) const = default;
+    };
+    ShownFactors   g_shownFactors;
+    AmountTextFn   g_amountText   = nullptr;
+    AmountPointsFn g_amountPoints = nullptr;
+    int            g_factorSets = 0, g_amountTextSets = 0, g_amountPointSets = 0;
+    bool           g_amountsRefuse = false;
+
+    ext_amounts_api g_amountsApi = {
+        sizeof(ext_amounts_api), 1,
+        [](const ext_amount_factors* given) {
+            ++g_factorSets;
+            if (g_amountsRefuse) return 0;
+            g_shownFactors = {};
+            if (!given) return 1;
+            CHECK(given->struct_size == sizeof *given && given->count == 14 && given->flags < 4 && given->thousands && given->decimal);
+            g_shownFactors.factors.assign(given->factors, given->factors + given->count);
+            g_shownFactors.flags      = given->flags;
+            g_shownFactors.separators = std::string(given->thousands) + "|" + given->decimal;
+            return 1;
+        },
+        [](AmountTextFn fn) { return ++g_amountTextSets, g_amountsRefuse ? 0 : (g_amountText = fn, 1); },
+        [](AmountPointsFn fn) { return ++g_amountPointSets, g_amountsRefuse ? 0 : (g_amountPoints = fn, 1); },
+    };
+
     // ---- a client that refuses ----
 
     std::map<std::string, int> g_refusals; ///< calls that reached a table while it refused
@@ -73,26 +109,37 @@ namespace
     };
     ItemRow Row(int said, const std::string& text, uint32_t argb) { return ItemRow{ said, text, argb }; }
 
-    /// The tooltip of an item is written: every table refuses but "rows" and "progress".
+    /// While one is there every table refuses but "rows" and "progress".
+    struct RefusingAll
+    {
+        Refusing<decltype(g_lua)>           a{ "lua", g_lua };
+        Refusing<decltype(g_interface)>     b{ "interface", g_interface };
+        Refusing<decltype(g_net)>           c{ "net", g_net };
+        Refusing<decltype(g_files)>         d{ "files", g_files };
+        Refusing<decltype(g_widgets)>       e{ "widgets", g_widgets };
+        Refusing<decltype(g_objectsApi)>    f{ "objects", g_objectsApi };
+        Refusing<decltype(g_xmlApi)>        h{ "xml", g_xmlApi };
+        Refusing<decltype(g_looksApi)>      i{ "looks", g_looksApi };
+        Refusing<decltype(g_drawingApi)>    j{ "drawing", g_drawingApi };
+        Refusing<decltype(g_charactersApi)> k{ "characters", g_charactersApi };
+        Refusing<decltype(g_variablesApi)>  l{ "variables", g_variablesApi };
+        Refusing<decltype(g_spellsApi)>     m{ "spells", g_spellsApi };
+        Refusing<decltype(g_itemsApi)>      n{ "items", g_itemsApi };
+        Refusing<decltype(g_amountsApi)>    o{ "amounts", g_amountsApi };
+
+        RefusingAll()
+        {
+            g_lua.type    = [](void*, int) { return -1; };
+            g_lua.protect = [](void*, int, ext_lua_fn, void*) { return -1; };
+        }
+    };
+
+    /// The tooltip of an item is written.
     ItemRow TooltipOf(uint32_t id)
     {
         ItemRow line;
         if (!g_itemLine) return line;
-        const Refusing a("lua", g_lua);
-        const Refusing b("interface", g_interface);
-        const Refusing c("net", g_net);
-        const Refusing d("files", g_files);
-        const Refusing e("widgets", g_widgets);
-        const Refusing f("objects", g_objectsApi);
-        const Refusing h("xml", g_xmlApi);
-        const Refusing i("looks", g_looksApi);
-        const Refusing j("drawing", g_drawingApi);
-        const Refusing k("characters", g_charactersApi);
-        const Refusing l("variables", g_variablesApi);
-        const Refusing m("spells", g_spellsApi);
-        const Refusing n("items", g_itemsApi);
-        g_lua.type    = [](void*, int) { return -1; };
-        g_lua.protect = [](void*, int, ext_lua_fn, void*) { return -1; };
+        const RefusingAll refusing;
         char text[1024 + 8];
         std::memset(text, '?', sizeof text);
         text[0]   = 0;
