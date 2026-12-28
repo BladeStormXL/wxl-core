@@ -107,6 +107,13 @@ namespace wxl::host
     /// The sounds go with this DLL, and every call is refused from here on.
     void WithdrawSounds();
 
+    /// wxl.addons: over the "addons" table. After PublishInterface.
+    bool PublishAddons();
+    /// Once in a frame, outside of any call of the client: the source is taken back when there is no addon left.
+    void AddonsFrame();
+    /// No name is known from here on, and every call is refused.
+    void WithdrawAddons();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

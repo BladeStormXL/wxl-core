@@ -328,7 +328,8 @@ namespace
 
     // ---- the models of a window --------------------------------------------------------------------------------------
 
-    /// What an extension gave a frame: its outfit, the display it shows, the animation it holds, the keeping of its model.
+    /// What an extension gave a frame: its outfit, the display it shows, the animation it holds, the keeping of its model, what of the
+    /// mouse goes past it.
     struct Given
     {
         owners::Id owner;
@@ -361,7 +362,7 @@ namespace
         void Forget() { clear(), sweepAt = kSweep; }
     };
     GivenOnes g_worn, g_shown; ///< what a script of the client put in the place of a display is not known: it stays in g_shown
-    GivenOnes g_posed, g_keeping;
+    GivenOnes g_posed, g_keeping, g_past;
     uint64_t  g_givenSerial = 0;
     bool      g_givenEnded  = false; ///< one of them is to be taken back
 
@@ -448,11 +449,13 @@ namespace
         });
         TakeBack(g_posed, [](WXL_Widget frame, const Given&) { widgets::SetModelAnimation(frame, -1, -1); });
         TakeBack(g_keeping, [](WXL_Widget frame, const Given&) { widgets::KeepModel(frame, 0); });
+        // From the frame no addon asks: it is never blocked.
+        TakeBack(g_past, [](WXL_Widget frame, const Given&) { widgets::SetMouse(frame, 0, 0); });
     }
 
     void ForgetGiven()
     {
-        for (GivenOnes* const ones : { &g_worn, &g_shown, &g_posed, &g_keeping }) ones->Forget();
+        for (GivenOnes* const ones : { &g_worn, &g_shown, &g_posed, &g_keeping, &g_past }) ones->Forget();
         g_givenEnded = false;
     }
 
@@ -488,6 +491,17 @@ namespace
         const auto ask = [=] { return widgets::KeepModel(frame, on ? 1 : 0); };
         if (!Allowed()) return WXL_E_DENIED;
         return (on ? Give(g_keeping, frame, 0, ask) : Release(g_keeping, frame, ask)) ? WXL_OK : WXL_E_DENIED;
+    }
+
+    /// With the taint in place: whose script asks decides in combat.
+    int __cdecl ApiMousePast(WXL_Widget frame, uint32_t flags, uint32_t buttons)
+    {
+        int        answer = WXL_MOUSE_REFUSED;
+        const auto ask    = [&] { return (answer = widgets::SetMouse(frame, flags, buttons)) == WXL_MOUSE_DONE; };
+        if (!Allowed()) return WXL_MOUSE_REFUSED;
+        if (flags || buttons) Give(g_past, frame, 0, ask);
+        else Release(g_past, frame, ask);
+        return answer;
     }
 
     int __cdecl ApiOnModelReady(WidgetFn fn, void* user) { return Listen(g_ready, fn, user); }
@@ -586,7 +600,7 @@ namespace wxl::host
             table.MouseFocus   = &ApiMouseFocus;
             table.LoginTooltip = &ApiLoginTooltip;
             owners::OnDisable("requests of login tooltips", &DropTooltip);
-            // Then before TooltipLine, before OnWidgetEnd, before ModelDisplay and before ModelAnimation, for a client that has not those.
+            // Then before TooltipLine, OnWidgetEnd, ModelDisplay, ModelAnimation and MousePast, for a client that has not those.
             if (!widgets::HasTooltips()) table.structSize = offsetof(WXL_ScriptApi, TooltipLine);
             else
             {
@@ -618,6 +632,12 @@ namespace wxl::host
                             owners::OnDisable("kept models", [](owners::Id owner) { return DropGiven(g_keeping, owner); });
                             owners::OnDisable("model listeners", [](owners::Id owner) { return g_ready.Drop(owner); });
                             owners::OnDisable("mouse listeners", [](owners::Id owner) { return g_buttons.Drop(owner); });
+                            if (!widgets::HasMousePast()) table.structSize = offsetof(WXL_ScriptApi, MousePast);
+                            else
+                            {
+                                table.MousePast = &ApiMousePast;
+                                owners::OnDisable("frames the mouse goes past", [](owners::Id owner) { return DropGiven(g_past, owner); });
+                            }
                         }
                     }
                 }

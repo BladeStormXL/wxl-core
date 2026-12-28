@@ -17,7 +17,8 @@ namespace
 
     void Types()
     {
-        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f", "served-g", "served-h" })
+        for (const char* name :
+             { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f", "served-g", "served-h", "served-i" })
             StageServed(name);
         CHECK(g_start(&g_api) == 1);
         const auto* const found = Found<WXL_ScriptApi>(WXL_SCRIPT_API_NAME);
@@ -252,6 +253,41 @@ namespace
             CHECK(api.OnModelReady(&OnWidgetTold, &a) == WXL_E_DENIED && api.OnMouseButton(&OnButtonTold, &a) == WXL_E_DENIED);
         }));
 
+        // ---- the mouse past a frame: the last one holds, and goes with its extension, in a combat too ----
+        const auto past = [&](const char* who, uint64_t frame, uint32_t flags, uint32_t buttons) {
+            return ask(who, [&] { return api.MousePast(frame, flags, buttons); });
+        };
+        using Past = std::pair<uint32_t, uint32_t>;
+        const uint64_t over = MakeWidget("", "Button"), both = MakeWidget("", "Frame"), freed = MakeWidget("", "Frame"),
+                       again = MakeWidget("", "Frame"), image = MakeWidget("", "Texture");
+        CHECK(past("served-i", over, WXL_MOUSE_NO_CLICKS, 0) == WXL_MOUSE_DONE && At(over).past == Past(2, 0));
+        CHECK(past("served-i", both, 0, 1) == WXL_MOUSE_DONE && past("served-a", both, 3, 31) == WXL_MOUSE_DONE &&
+              At(both).past == Past(3, 31));
+        CHECK(past("served-i", freed, 1, 0) == WXL_MOUSE_DONE && past("served-i", freed, 0, 0) == WXL_MOUSE_DONE &&
+              At(freed).past == Past());
+        CHECK(past("served-i", over, 4, 0) == WXL_MOUSE_REFUSED && past("served-i", over, 0, 32) == WXL_MOUSE_REFUSED &&
+              past("served-i", image, 1, 0) == WXL_MOUSE_REFUSED && past("served-i", 0, 1, 0) == WXL_MOUSE_REFUSED &&
+              At(over).past == Past(2, 0));
+        g_combat = true, g_taint = "Addon";
+        CHECK(past("served-i", over, 1, 0) == WXL_MOUSE_BLOCKED && past("served-i", over, 0, 0) == WXL_MOUSE_BLOCKED &&
+              At(over).past == Past(2, 0) && std::string(g_taint) == "Addon");
+        // Inside the refusal an extension that is not blocked gives the frame something: it stays.
+        g_onRefusal = [&] {
+            const char* const found = std::exchange(g_taint, nullptr);
+            CHECK(past("served-a", again, 2, 4) == WXL_MOUSE_DONE);
+            g_taint = found;
+        };
+        CHECK(past("served-i", again, 1, 0) == WXL_MOUSE_BLOCKED && At(again).past == Past(2, 4));
+        g_taint = nullptr, g_onRefusal = nullptr;
+        {
+            const int sets = g_pastSets;
+            CHECK(OnThread([&] { CHECK(api.MousePast(over, 0, 0) == WXL_MOUSE_REFUSED); }) && g_pastSets == sets);
+            CHECK(Has(kill("served-i"), "1 frames the mouse goes past") && At(over).past == Past(2, 0));
+            Frames(1);
+            CHECK(At(over).past == Past() && At(both).past == Past(3, 31) && At(again).past == Past(2, 4) && g_pastSets == sets + 1);
+            g_combat = false;
+        }
+
         // ---- the thumb of a slider ----
         const uint64_t slider = MakeWidget("", "Slider");
         CHECK(!api.SliderHeld(slider) && !api.SliderHeld(0) && !api.SliderHeld(stirred));
@@ -263,7 +299,8 @@ namespace
         CHECK(run("served-a", stirred, "OnStirred", { number(1), number(2) }) == 1 && g_gameUp &&
               run("served-a", stirred, "OnStirred") == 0);
         does = nullptr;
-        CHECK(kill("served-a").find("held animations") == std::string::npos);
+        CHECK(kill("served-a").find("held animations") == std::string::npos &&
+              LineWith("'served-a' is disabled").find("mouse goes past") == std::string::npos);
         const uint64_t after = made(), late = MakeWidget("", "Frame");
         give(late, "OnStirred");
         CHECK(run("served-d", late, "OnStirred") == 1 && pose("served-d", after, 9) == WXL_OK && g_scriptTypes.size() == 2);
@@ -289,10 +326,10 @@ namespace
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }
 
-    /// A client whose "widgets" table ends before set_model_animation.
-    void TypesOlder()
+    /// A client whose "widgets" table ends before set_model_animation, or before set_mouse.
+    void TypesOlder(size_t size)
     {
-        const size_t size = offsetof(ext_widgets_api, set_model_animation);
+        const bool types = size > offsetof(ext_widgets_api, set_model_animation);
         void (*const trap)() = &Trap;
         for (size_t at = size; at < sizeof g_widgets; at += sizeof trap)
             std::memcpy(reinterpret_cast<char*>(&g_widgets) + at, &trap, sizeof trap);
@@ -302,8 +339,8 @@ namespace
         g_stage(1);
         g_stage(2);
         const auto* const api = Found<WXL_ScriptApi>(WXL_SCRIPT_API_NAME);
-        CHECK(api && api->ModelGiven && api->structSize == offsetof(WXL_ScriptApi, ModelAnimation) && !api->ModelAnimation &&
-              !api->ModelKeep && !api->OnModelReady && !api->OnMouseButton && !api->SliderHeld && !api->DeclareScript);
+        CHECK(api && api->ModelGiven && !api->MousePast && !api->ModelAnimation == !types && !api->DeclareScript == !types &&
+              api->structSize == (types ? offsetof(WXL_ScriptApi, MousePast) : offsetof(WXL_ScriptApi, ModelAnimation)));
         BuildInterface(1, { "SHOW" }, kGlueToc);
         const uint64_t frame = MakeWidget("", "PlayerModel");
         CHECK(As("served-a", [&] { CHECK(api->ModelDisplay(frame, 49) == WXL_OK && !api->RunScript(frame, "OnStirred", nullptr, 0)); }));

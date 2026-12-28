@@ -162,6 +162,9 @@ extern "C"
         int (*declare_script)(const char* kind, const char* name, const char* arguments);
         /// The `count` values on top of the stack are the arguments, taken off it in any case. The script may do anything.
         int (*run_script)(uint64_t widget, const char* name, int count);
+        /// The movement or some buttons of the mouse go past the frame: 1, 0 refused, -1 for a tainted script in combat, whose refusal is
+        /// told to the interface inside.
+        int (*set_mouse)(uint64_t frame, uint32_t flags, uint32_t buttons);
     };
 
     /// One method of a type of script objects: the client calls fn(state, user) as a function it registered, with
@@ -555,6 +558,25 @@ extern "C"
         /// fn is told each that is over, once, at the start of a frame and never inside a call of this table.
         int (*set_ended)(void (*fn)(uint64_t sound));
     };
+    /// Addons the client does not list, and that a DLL answers for. Each function may be null; a name is good during the call only. They
+    /// run as the client's own code, and must return.
+    struct ext_addon_source
+    {
+        uint32_t struct_size;
+        uint32_t reserved;
+        int (*owns)(const char* name);  ///< 1: left out of the list of the client. Asked as it is made, at each accepted login
+        int (*state)(const char* name); ///< 0 unknown, 1 not loaded, 2 loading, 3 loaded
+        int (*loadable)(const char* name, int demand_load, uint32_t* reason, uint32_t* dependency_reason);
+        /// load_files is taken directly inside it, whoever asks, and neither in as_own or protect nor in what a script calls.
+        int (*load)(const char* name);
+        const char* (*metadata)(const char* name, const char* key);
+    };
+    struct ext_addons_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        int (*set_source)(const ext_addon_source* source); ///< copied; null: none
+    };
     /// Amounts: the shown numbers, multiplied by a factor for each kind, and what a text of an enchantment or of a spell is made of. Each
     /// answers 1, or 0 with nothing changed. While one of the two functions runs every table of the main thread refuses.
     struct ext_amount_factors
@@ -607,14 +629,14 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
-static_assert(sizeof(ext_widgets_api) == 208 && offsetof(ext_widgets_api, from_script) == 8 &&
+static_assert(sizeof(ext_widgets_api) == 216 && offsetof(ext_widgets_api, from_script) == 8 &&
               offsetof(ext_widgets_api, mouse_focus) == 104 && offsetof(ext_widgets_api, tooltip_line) == 112 &&
               offsetof(ext_widgets_api, set_tooltip_sized) == 120 && offsetof(ext_widgets_api, set_ended) == 128 &&
               offsetof(ext_widgets_api, set_model_display) == 136 && offsetof(ext_widgets_api, set_model_outfit) == 144 &&
               offsetof(ext_widgets_api, set_model_animation) == 152 && offsetof(ext_widgets_api, set_model_ready) == 160 &&
               offsetof(ext_widgets_api, keep_model) == 168 && offsetof(ext_widgets_api, set_mouse_button) == 176 &&
               offsetof(ext_widgets_api, thumb_held) == 184 && offsetof(ext_widgets_api, declare_script) == 192 &&
-              offsetof(ext_widgets_api, run_script) == 200);
+              offsetof(ext_widgets_api, run_script) == 200 && offsetof(ext_widgets_api, set_mouse) == 208);
 static_assert(sizeof(ext_model_outfit) == 84 && offsetof(ext_model_outfit, display) == 4 && offsetof(ext_model_outfit, skin) == 20 &&
               offsetof(ext_model_outfit, items) == 40);
 static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, description) == 8 && offsetof(ext_spells_api, set_held_tools) == 16 &&
@@ -627,6 +649,10 @@ static_assert(sizeof(ext_sound) == 32 && offsetof(ext_sound, file) == 8 && offse
 static_assert(sizeof(ext_sound_api) == 48 && offsetof(ext_sound_api, play) == 8 && offsetof(ext_sound_api, stop) == 16 &&
               offsetof(ext_sound_api, playing) == 24 && offsetof(ext_sound_api, set_volume) == 32 &&
               offsetof(ext_sound_api, set_ended) == 40);
+static_assert(sizeof(ext_addon_source) == 48 && offsetof(ext_addon_source, owns) == 8 && offsetof(ext_addon_source, state) == 16 &&
+              offsetof(ext_addon_source, loadable) == 24 && offsetof(ext_addon_source, load) == 32 &&
+              offsetof(ext_addon_source, metadata) == 40);
+static_assert(sizeof(ext_addons_api) == 16 && offsetof(ext_addons_api, set_source) == 8);
 static_assert(sizeof(ext_amounts_api) == 32 && offsetof(ext_amounts_api, set_factors) == 8 &&
               offsetof(ext_amounts_api, set_enchantment_text) == 16 && offsetof(ext_amounts_api, set_effect_points) == 24);
 static_assert(sizeof(ext_amount_factors) == 40 && offsetof(ext_amount_factors, factors) == 8 && offsetof(ext_amount_factors, count) == 16 &&
@@ -681,7 +707,8 @@ namespace wxl::host::client
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
                        kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1,
-                       kSpellsVersion = 1, kItemsVersion = 1, kAmountsVersion = 1, kSoundVersion = 1;
+                       kSpellsVersion = 1, kItemsVersion = 1, kAmountsVersion = 1, kSoundVersion = 1,
+                       kAddonsVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -731,6 +758,7 @@ namespace wxl::host::client
     inline const ext_spells_api*    g_spells    = nullptr;
     inline const ext_items_api*     g_items     = nullptr;
     inline const ext_sound_api*     g_sound     = nullptr;
+    inline const ext_addons_api*    g_addons    = nullptr;
     inline const ext_amounts_api*   g_amounts   = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
@@ -800,6 +828,7 @@ namespace wxl::host::client
         g_spells    = Get<ext_spells_api>("spells", kSpellsVersion);
         g_items     = Get<ext_items_api>("items", kItemsVersion);
         g_sound     = Get<ext_sound_api>("sound", kSoundVersion);
+        g_addons    = Get<ext_addons_api>("addons", kAddonsVersion);
         // Taken without its last two functions too: amounts::HasItems and amounts::HasPoints say which.
         g_amounts   = Get<ext_amounts_api>("amounts", kAmountsVersion, offsetof(ext_amounts_api, set_enchantment_text));
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
@@ -815,7 +844,7 @@ namespace wxl::host::client
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
-        g_items = nullptr, g_amounts = nullptr, g_sound = nullptr;
+        g_items = nullptr, g_amounts = nullptr, g_sound = nullptr, g_addons = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -1516,6 +1545,18 @@ namespace wxl::host::client
             if (!HasTypes()) return 0;
             const Into into;
             return g_widgets->declare_script(kind, name, arguments);
+        }
+        /// Whether this client's table has SetMouse too.
+        inline bool HasMousePast()
+        {
+            return g_widgets && g_widgets->struct_size >= offsetof(ext_widgets_api, set_mouse) + sizeof g_widgets->set_mouse;
+        }
+        /// What of the mouse goes past the frame: 1, 0 or -1, and then the scripts of the refusal have run inside.
+        inline int SetMouse(uint64_t frame, uint32_t flags, uint32_t buttons)
+        {
+            if (!HasMousePast()) return 0;
+            const Into into;
+            return g_widgets->set_mouse(frame, flags, buttons);
         }
         /// Nonzero when a script ran. The `count` values on top of the stack go in any case.
         inline int RunScript(uint64_t frame, const char* name, int count)
@@ -2462,6 +2503,73 @@ namespace wxl::host::client
             if (fn) detail::g_ended = fn;
             const Into into;
             return g_sound->set_ended(fn ? &detail::OnEnded : nullptr);
+        }
+    }
+
+    namespace addons
+    {
+        /// The states and the reasons, the same as those of wxl.addons.
+        constexpr uint32_t kUnknown = 0, kNotLoaded = 1, kLoading = 2, kLoaded = 3, kNoReason = 0, kMissing = 1, kIncompatible = 8;
+
+        /// Who answers for the addons.
+        struct Source
+        {
+            bool (*owns)(const char* name);
+            uint32_t (*state)(const char* name);
+            bool (*loadable)(const char* name, bool demand, uint32_t* reason, uint32_t* dependencyReason);
+            bool (*load)(const char* name);
+            const char* (*metadata)(const char* name, const char* key);
+        };
+
+        namespace detail
+        {
+            inline const Source* g_source = nullptr;
+
+            inline int OnOwns(const char* name)
+            {
+                const Back back;
+                return g_source && name && g_source->owns(name) ? 1 : 0;
+            }
+            inline int OnState(const char* name)
+            {
+                const Back back;
+                return g_source && name ? static_cast<int>(g_source->state(name)) : 0;
+            }
+            inline int OnLoadable(const char* name, int demand, uint32_t* reason, uint32_t* dependencyReason)
+            {
+                const Back back;
+                return g_source && name && g_source->loadable(name, demand != 0, reason, dependencyReason) ? 1 : 0;
+            }
+            inline int OnLoad(const char* name)
+            {
+                const Back back;
+                // What an AsOwn further out has found is not of this call: the client itself says who may load a file from here on, and
+                // refuses it in an AsOwn, in a protected call and in what a script calls.
+                const bool aside           = lua::detail::g_taintAside;
+                lua::detail::g_taintAside  = false;
+                const bool loaded          = g_source && name && g_source->load(name);
+                lua::detail::g_taintAside  = aside;
+                return loaded ? 1 : 0;
+            }
+            inline const char* OnMetadata(const char* name, const char* key)
+            {
+                const Back back;
+                return g_source && name && key ? g_source->metadata(name, key) : nullptr;
+            }
+        }
+
+        /// `source` answers from now on, and stays; null: nobody. 0: the client did not take it.
+        inline int SetSource(const Source* source)
+        {
+            if (!g_addons) return 0;
+            const ext_addon_source given{ sizeof given,          0, &detail::OnOwns, &detail::OnState, &detail::OnLoadable, &detail::OnLoad,
+                                          &detail::OnMetadata };
+            const Source* const    before = detail::g_source;
+            if (source) detail::g_source = source;
+            const Into into;
+            const int  taken = g_addons->set_source(source ? &given : nullptr);
+            detail::g_source = taken ? source : before;
+            return taken;
         }
     }
 

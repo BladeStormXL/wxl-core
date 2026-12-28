@@ -47,6 +47,8 @@ client does by itself in a fight at range.
 `wxl.items` tells the answers of the server about items, keeps some of them off the disk, and adds a line under the name of one.
 `wxl.held-sounds` starts sounds that an extension holds: their volume, loop, fades and end, under the settings of the player, with the
 places shared by all.
+`wxl.addons` has the client leave out the addons that an extension loads by itself, and answer for them all the same to scripts and to
+the addons of the player.
 `wxl.amounts` multiplies the numbers the client shows by a factor for each kind, and lets an extension write the names of enchantments
 and change the points in the texts of spells.
 The hooks, the patches and

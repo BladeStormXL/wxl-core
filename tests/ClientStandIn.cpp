@@ -77,13 +77,16 @@
 //   models-older  a client whose "widgets" table ends before set_model_display
 //   types    wxl.script: the animation and the keeping of a model, the models that can be drawn, the buttons of the mouse, the thumb of
 //            a slider, script types declared and run, of several extensions, their ends, a reload inside a script
-//   types-older  a client whose "widgets" table ends before set_model_animation
+//   types-older, types-pastless  a client whose "widgets" table ends before set_model_animation, before set_mouse
 //   items    wxl.items: the answers, the range and the lines of several extensions, every other service from inside a line, while
 //            the client refuses its functions, a fault there
 //   items-held  from inside a line: the settings, the messages, a table of entities, what a script gave, ranges of the disabled
 //   items-short, items-none  a client whose "items" table ends before set_name_line, one without it: no service
 //   sounds   wxl.held-sounds: sounds of several extensions, the places and the music they share, their ends, a reload, the end of one
 //   sounds-short, sounds-none  a client whose "sound" table ends before set_ended, one without it: no service
+//   addons   wxl.addons: names of several extensions, what is asked of each, files loaded for an addon and refused elsewhere, faults,
+//            a reload
+//   addons-none  a client without the "addons" table: no service
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
 //            faults, the other services from inside, a text of a spell asked through another service
 //   amounts-itemless, amounts-pointless  a client whose "amounts" table ends before set_enchantment_text, before set_effect_points
@@ -236,7 +239,10 @@ namespace
         jmp_buf*    jump;
         const char* taint;
         int         untold;
+        int         aside;
     };
+    /// 1: a taint is set aside; 2: that, directly inside `load` of "addons", which may then load files. No other call passes a 2 on.
+    int g_aside = 0;
     int Protect(void* s, int args, ext_lua_fn fn, void* user)
     {
         static Frame frames[64];
@@ -249,7 +255,8 @@ namespace
             return -1;
         }
         Frame&       frame = frames[depth++];
-        frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint, g_untold };
+        frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint, g_untold, g_aside };
+        g_aside            = g_aside ? 1 : 0;
         jmp_buf here;
         int     answer;
         if (setjmp(here) == 0)
@@ -288,6 +295,7 @@ namespace
         g.base   = frame.base;
         g_jump   = frame.jump;
         g_untold = frame.untold;
+        g_aside  = frame.aside;
         if (frame.taint || !LeavesTaint()) g_taint = frame.taint;
         --depth;
         return answer;
@@ -350,10 +358,12 @@ namespace
     {
         if (g_xmlUnder) ++g_xmlAside;
         const char* found = g_taint;
+        const int   aside = std::exchange(g_aside, g_aside || g_taint ? 1 : 0);
         g_taint           = nullptr;
         ++g_untold;
         fn(user);
         --g_untold;
+        g_aside = aside;
         g_taint = found;
     }
 
@@ -513,6 +523,7 @@ namespace
         std::optional<ext_model_outfit>      outfit;
         int32_t                              animation = -1, variation = -1; ///< held; -1: it stands
         bool                                 kept = false, held = false; ///< its model while hidden; the thumb of a slider
+        std::pair<uint32_t, uint32_t>        past{};                     ///< the flags and the buttons of set_mouse
         std::map<std::string, Value>         handlers; ///< of the script types an extension declared
         std::function<void()>                script; ///< its OnPlay, or its OnUpdateModel: run once
     };
@@ -692,6 +703,23 @@ namespace
         return w && w->type == "Slider" && w->held;
     }
 
+    int g_pastSets = 0;
+    bool InCombat();
+    std::function<void()> g_onRefusal; ///< a handler of the event of a refused action
+    int WidgetPast(uint64_t frame, uint32_t flags, uint32_t buttons)
+    {
+        ++g_pastSets;
+        if (!WidgetIsType(frame, "Frame") || flags > 3 || buttons > 31) return 0;
+        // A tainted script in combat, on any frame: the interface is told inside.
+        if (InCombat() && g_taint)
+        {
+            if (g_onRefusal) g_onRefusal();
+            return -1;
+        }
+        WidgetObject* const w = WidgetOf(frame);
+        return w->past = { flags, buttons }, 1;
+    }
+
     std::string Lower(std::string text)
     {
         for (char& c : text) c = char(std::tolower(uint8_t(c)));
@@ -750,7 +778,7 @@ namespace
                                   &WidgetIsType, &WidgetName, &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect,
                                   &WidgetScale, &WidgetAlpha, &WidgetMouse, &WidgetLine, &WidgetSized, &WidgetEnds,
                                   &WidgetDisplay, &WidgetOutfit, &WidgetAnimation, &WidgetReady, &WidgetKeep, &WidgetButton,
-                                  &WidgetThumb, &WidgetDeclare, &WidgetRun };
+                                  &WidgetThumb, &WidgetDeclare, &WidgetRun, &WidgetPast };
     bool g_noWidgets = false; ///< a client of before the "widgets" table
 
     // ---- the objects: userdata with methods, ended by a collection the test runs, and when the state is made anew ----
@@ -1264,6 +1292,7 @@ namespace
 
     bool        g_draws        = false; ///< the client has the "drawing" table
     bool        g_combat       = false; ///< the client holds its protected frames
+    bool        InCombat() { return g_combat; }
     int         g_drawWrong    = 0;     ///< calls off the main thread
     int         g_blocked      = 0;     ///< notices to the interface of an action that was blocked
     bool        g_drawProgram  = false; ///< the other bit of what the table can: files of the player, no combat
@@ -1528,6 +1557,7 @@ namespace
 
     /// The login screens: up from their first file to the notice of their end. What their files do is the test's.
     bool g_loginUp = false, g_loadStarts = false;
+    bool g_strictLoads = false;                 ///< a client that has "addons": it sees a taint that is set aside
     bool g_gameLoads = false, g_gameUp = false; ///< a client that loads files in the game too, and whether that is up
     int  g_loginTooltip = 0, g_tooltipSets = 0, g_loadDepth = 0;
     void (*g_loginClosing)() = nullptr;
@@ -1536,7 +1566,9 @@ namespace
 
     int LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
     {
-        if (!(g_loginUp || (g_gameLoads && g_gameUp)) || g_loadStarts || g_taint || g_loadDepth == 8 || count > 1024 || (count && !files)) return 0;
+        if (!(g_loginUp || (g_gameLoads && g_gameUp)) || g_loadStarts || g_taint || (g_strictLoads && g_aside == 1) || g_loadDepth == 8 ||
+            count > 1024 || (count && !files))
+            return 0;
         std::vector<std::string> names;
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -7626,6 +7658,8 @@ namespace
 
 #include "tests/ClientSounds.hpp"
 
+#include "tests/ClientAddons.hpp"
+
 #include "tests/ClientAmounts.hpp"
 
 int main(int argc, char** argv)
@@ -7642,8 +7676,9 @@ int main(int argc, char** argv)
             "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
-            "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|amounts|amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
+            "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|amounts|amounts-itemless|amounts-pointless|amounts-short|"
+            "amounts-none|given> "
             "<WarcraftXL64.dll> <built> <current> <scratch> "
             "[extension.dll]\n");
         return 2;
@@ -7786,7 +7821,8 @@ int main(int argc, char** argv)
     else if (mode == "models") Models();
     else if (mode == "models-older") ModelsOlder();
     else if (mode == "types") Types();
-    else if (mode == "types-older") TypesOlder();
+    else if (mode == "types-older") TypesOlder(offsetof(ext_widgets_api, set_model_animation));
+    else if (mode == "types-pastless") TypesOlder(offsetof(ext_widgets_api, set_mouse));
     else if (mode == "items") Items();
     else if (mode == "items-held") ItemsHeld();
     else if (mode == "items-short") ItemsNone(true);
@@ -7794,6 +7830,8 @@ int main(int argc, char** argv)
     else if (mode == "sounds") HeldSoundsServed();
     else if (mode == "sounds-short") HeldSoundsNone(true);
     else if (mode == "sounds-none") HeldSoundsNone(false);
+    else if (mode == "addons") AddonsServed();
+    else if (mode == "addons-none") AddonsNone();
     else if (mode == "amounts") ShownAmounts();
     else if (mode == "amounts-itemless") ShownAmountsFirst(false);
     else if (mode == "amounts-pointless") ShownAmountsFirst(true);

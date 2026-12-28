@@ -15,8 +15,9 @@
 //
 // Files. LoadFiles goes to the client as it comes, with the taint in place: the client refuses it while an addon's code runs, and
 // the host does not set that aside. Where it did, for a Signal or a FunctionCallOwn such code led to, the client sees none, and
-// LoadFiles refuses by itself. The files may end the extension that asked: nothing of its memory is read once the client has
-// the names, and `failed` is written by the call that is still its own.
+// LoadFiles refuses by itself. The Load of an addon starts afresh: the client takes files there (AddonsBridge.cpp). The files may end
+// the extension that asked: nothing of its memory is read once the client has the names, and `failed` is written by the call that is
+// still its own.
 //
 // The client says how many files did not load, not which. It tells each one it has read, though, so one of the list it did not tell is
 // one that was not read, and the log names it. Which of the others stopped on a script error it does not say: the error does.
