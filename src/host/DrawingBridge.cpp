@@ -130,9 +130,9 @@ namespace
     /// Whether the call may go on: the service there, the main thread, and an extension that still runs.
     bool Allowed(const char* what)
     {
-        if (!wxl::runtime::iface::IsMainThread())
+        if (const char* const why = wxl::runtime::iface::Refusal())
         {
-            WLOG_WARN("drawing: %s called by '%s' off the main thread: refused", what, owners::Name(owners::Current()));
+            WLOG_WARN("drawing: %s called by '%s' %s: refused", what, owners::Name(owners::Current()), why);
             return false;
         }
         return g_serving && owners::Running(owners::Current());

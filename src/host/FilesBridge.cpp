@@ -57,8 +57,9 @@ namespace
     int May(const char* what, const char* name)
     {
         if (!g_thread) return WXL_E_NOT_FOUND;
-        if (GetCurrentThreadId() == g_thread) return owners::Running(owners::Current()) ? WXL_OK : WXL_E_DENIED;
-        WLOG_WARN("files: %s of '%s' called by '%s' off the main thread: refused", what, name, owners::Name(owners::Current()));
+        const char* const why = GetCurrentThreadId() != g_thread ? "off the main thread" : owners::Held();
+        if (!why) return owners::Running(owners::Current()) ? WXL_OK : WXL_E_DENIED;
+        WLOG_WARN("files: %s of '%s' called by '%s' %s: refused", what, name, owners::Name(owners::Current()), why);
         return WXL_E_DENIED;
     }
 

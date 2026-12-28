@@ -195,8 +195,9 @@ namespace
     /// Whether the caller may go on: the main thread, an extension that runs.
     bool May(const char* what)
     {
-        if (iface::IsMainThread()) return owners::Running(owners::Current());
-        WLOG_WARN("interface: %s called by '%s' off the main thread: refused", what, owners::Name(owners::Current()));
+        const char* const why = iface::Refusal();
+        if (!why) return owners::Running(owners::Current());
+        WLOG_WARN("interface: %s called by '%s' %s: refused", what, owners::Name(owners::Current()), why);
         return false;
     }
 

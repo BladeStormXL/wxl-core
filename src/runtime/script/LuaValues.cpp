@@ -74,9 +74,9 @@ namespace wxl::runtime::luavalues
         bool Allowed(const char* what)
         {
             if (!g_host) return false;
-            if (!iface::IsMainThread())
+            if (const char* const why = iface::Refusal())
             {
-                WLOG_WARN("lua-values: %s called by '%s' off the main thread: refused", what, owners::Name(owners::Current()));
+                WLOG_WARN("lua-values: %s called by '%s' %s: refused", what, owners::Name(owners::Current()), why);
                 return false;
             }
             return owners::Running(owners::Current());

@@ -100,7 +100,25 @@ namespace wxl::runtime::owners
     /// A host that never calls this takes back on whatever thread disables.
     void MainThread();
 
-    /// Takes back what the owners disabled on another thread hold, one line of the log each. On the main thread;
+    /// For a host whose client refuses the functions of its main thread for the time of one call it makes: while one is alive on
+    /// a thread, the services refuse there and say `why` ("while ...", a text that stays), and a Disable stops the owner at once
+    /// and takes nothing back, for that would call the client too: it waits for TakeBackLate, as after another thread's.
+    class Holding
+    {
+    public:
+        explicit Holding(const char* why);
+        ~Holding();
+        Holding(const Holding&)            = delete;
+        Holding& operator=(const Holding&) = delete;
+
+    private:
+        const char* before_;
+    };
+
+    /// What the innermost Holding of the calling thread says; null for none.
+    const char* Held();
+
+    /// Takes back what the owners that were disabled and still hold everything have, one line of the log each. On the main thread;
     /// answers how many owners.
     uint32_t TakeBackLate();
 }

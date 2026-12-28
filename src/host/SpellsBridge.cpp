@@ -60,8 +60,9 @@ namespace
     /// Whether the caller may go on: the main thread, an extension that runs.
     bool May(const char* what)
     {
-        if (wxl::runtime::iface::IsMainThread()) return g_serving && owners::Running(owners::Current());
-        WLOG_WARN("spells: %s called by '%s' off the main thread: refused", what, owners::Name(owners::Current()));
+        const char* const why = wxl::runtime::iface::Refusal();
+        if (!why) return g_serving && owners::Running(owners::Current());
+        WLOG_WARN("spells: %s called by '%s' %s: refused", what, owners::Name(owners::Current()), why);
         return false;
     }
 

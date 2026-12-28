@@ -513,6 +513,16 @@ extern "C"
         int (*set_replacements_changed)(void (*fn)(void));
         int (*set_attack_policy)(uint32_t flags);
     };
+    /// Items: the answers of the server about them, the numbers of those kept while the client runs only, a line under a name. Each
+    /// answers 1, or 0 with nothing changed. While the function of the line runs every table of the main thread refuses.
+    struct ext_items_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        int (*set_answer)(int (*fn)(uint32_t id, uint32_t what, uint32_t flags, const uint8_t* tail, uint32_t size));
+        int (*set_volatile)(uint32_t first, uint32_t last);
+        int (*set_name_line)(int (*fn)(uint32_t id, char* text, uint32_t size, uint32_t* argb));
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -541,6 +551,8 @@ static_assert(sizeof(ext_model_outfit) == 84 && offsetof(ext_model_outfit, displ
 static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, description) == 8 && offsetof(ext_spells_api, set_held_tools) == 16 &&
               offsetof(ext_spells_api, set_replacements) == 24 && offsetof(ext_spells_api, replacement) == 32 &&
               offsetof(ext_spells_api, set_replacements_changed) == 40 && offsetof(ext_spells_api, set_attack_policy) == 48);
+static_assert(sizeof(ext_items_api) == 32 && offsetof(ext_items_api, set_answer) == 8 && offsetof(ext_items_api, set_volatile) == 16 &&
+              offsetof(ext_items_api, set_name_line) == 24);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 80 && offsetof(ext_interface_api, execute) == 48 && offsetof(ext_interface_api, load_files) == 56 &&
               offsetof(ext_interface_api, set_login_tooltip) == 64 && offsetof(ext_interface_api, set_login_closing) == 72);
@@ -589,7 +601,7 @@ namespace wxl::host::client
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
                        kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1,
-                       kSpellsVersion = 1;
+                       kSpellsVersion = 1, kItemsVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -637,6 +649,7 @@ namespace wxl::host::client
     inline const ext_characters_api* g_characters = nullptr;
     inline const ext_variables_api* g_variables = nullptr;
     inline const ext_spells_api*    g_spells    = nullptr;
+    inline const ext_items_api*     g_items     = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
@@ -703,6 +716,7 @@ namespace wxl::host::client
         g_characters = Get<ext_characters_api>("characters", kCharactersVersion);
         g_variables = Get<ext_variables_api>("variables", kVariablesVersion);
         g_spells    = Get<ext_spells_api>("spells", kSpellsVersion);
+        g_items     = Get<ext_items_api>("items", kItemsVersion);
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last two functions too: files::HasProvider and files::HasList say which.
@@ -716,6 +730,7 @@ namespace wxl::host::client
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
+        g_items = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -2194,6 +2209,56 @@ namespace wxl::host::client
             if (!g_spells) return 0;
             const Into into;
             return g_spells->set_attack_policy(flags);
+        }
+    }
+
+    namespace items
+    {
+        /// What an answer says of the item, and the room for a line with its zero, the same as the wxl.items service's.
+        constexpr uint32_t kAnswered = 1, kRefused = 2, kLineSize = 1024;
+
+        using AnswerFn = int (*)(uint32_t id, uint32_t what, uint32_t flags, const uint8_t* tail, uint32_t size);
+        using LineFn   = int (*)(uint32_t id, char* text, uint32_t size, uint32_t* argb);
+
+        namespace detail
+        {
+            inline AnswerFn g_answer = nullptr;
+            inline LineFn   g_line   = nullptr;
+
+            inline int OnAnswer(uint32_t id, uint32_t what, uint32_t flags, const uint8_t* tail, uint32_t size)
+            {
+                const Back back;
+                return g_answer ? g_answer(id, what, flags, tail, size) : 0;
+            }
+            inline int OnLine(uint32_t id, char* text, uint32_t size, uint32_t* argb)
+            {
+                const Back back;
+                return g_line ? g_line(id, text, size, argb) : 0;
+            }
+        }
+
+        /// `fn` is told each answer, `tail` for the call only, and answers 1 for an item to keep off the disk. Null: none.
+        inline int SetAnswer(AnswerFn fn)
+        {
+            if (!g_items) return 0;
+            if (fn) detail::g_answer = fn;
+            const Into into;
+            return g_items->set_answer(fn ? &detail::OnAnswer : nullptr);
+        }
+        /// One range, both ends in it, in place of the one before; 0, 0 for none.
+        inline int SetVolatile(uint32_t first, uint32_t last)
+        {
+            if (!g_items) return 0;
+            const Into into;
+            return g_items->set_volatile(first, last);
+        }
+        /// `fn` is asked for a line, and answers 1 to add it. The client refuses its functions of the main thread meanwhile. Null: none.
+        inline int SetNameLine(LineFn fn)
+        {
+            if (!g_items) return 0;
+            if (fn) detail::g_line = fn;
+            const Into into;
+            return g_items->set_name_line(fn ? &detail::OnLine : nullptr);
         }
     }
 

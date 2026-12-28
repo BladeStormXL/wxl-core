@@ -40,7 +40,9 @@ the login screens tooltips, and shows a creature in a model frame, with the clot
 `wxl.characters` tells the list of characters and the server's answers, and takes an order, a limit and the look of a new character.
 `wxl.variables` keeps settings among the client's own, for the machine, the account or the character.
 `wxl.spells` gives the text of a spell, lets the player hold tools without an item and auras replace spells, and says what the
-client does by itself in a fight at range. The hooks, the patches and
+client does by itself in a fight at range.
+`wxl.items` tells the answers of the server about items, keeps some of them off the disk, and adds a line under the name of one.
+The hooks, the patches and
 everything under `src/client` stay the 32-bit client's.
 
 Documentation: wxl_docs/core

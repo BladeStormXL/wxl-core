@@ -75,6 +75,9 @@
 //   models   wxl.script: the display and the outfit of a model frame, of several extensions, with a script that runs inside the call, their
 //            ends, a reload, many frames made and lost
 //   models-older  a client whose "widgets" table ends before set_model_display
+//   items    wxl.items: the answers, the range and the lines of several extensions, every other service from inside a line, while
+//            the client refuses its functions, a fault there
+//   items-short, items-none  a client whose "items" table ends before set_name_line, one without it: no service
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -7420,6 +7423,8 @@ namespace
 
 #include "tests/ClientModels.hpp"
 
+#include "tests/ClientItems.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7428,7 +7433,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|tooltips|tooltips-older|tooltips-endless|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|tooltips|tooltips-older|tooltips-endless|models|models-older|items|items-short|items-none|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7569,6 +7574,9 @@ int main(int argc, char** argv)
     else if (mode == "tooltips-endless") TooltipsOlder(false);
     else if (mode == "models") Models();
     else if (mode == "models-older") ModelsOlder();
+    else if (mode == "items") Items();
+    else if (mode == "items-short") ItemsNone(true);
+    else if (mode == "items-none") ItemsNone(false);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

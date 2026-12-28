@@ -69,7 +69,12 @@ namespace wxl::runtime::iface
         /// it loads an extension (MainThread), and one that does not is known from its first seam call on.
         bool OnMainThread(const char* what)
         {
-            if (!g_thread || GetCurrentThreadId() == g_thread) return true;
+            if (IsMainThread()) return true;
+            if (const char* const held = owners::Held())
+            {
+                WLOG_WARN("interface: %s called by '%s' %s: refused", what, owners::Name(owners::Current()), held);
+                return false;
+            }
             WLOG_WARN("interface: %s called by '%s' from thread %lu, not the main thread: refused", what,
                       owners::Name(owners::Current()), static_cast<unsigned long>(GetCurrentThreadId()));
             return false;
@@ -317,7 +322,9 @@ namespace wxl::runtime::iface
 
     void MainThread() { SeenOnMainThread(); }
 
-    bool IsMainThread() { return !g_thread || GetCurrentThreadId() == g_thread; }
+    const char* Refusal() { return g_thread && GetCurrentThreadId() != g_thread ? "off the main thread" : owners::Held(); }
+
+    bool IsMainThread() { return !Refusal(); }
 
     uint32_t Declared(uint32_t where)
     {

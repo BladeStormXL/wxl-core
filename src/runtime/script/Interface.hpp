@@ -54,7 +54,11 @@ namespace wxl::runtime::iface
     /// on that thread for certain; without it the thread is known from the first table of names or load on.
     void MainThread();
 
-    /// Whether the calling thread is the client's main thread; true while it is not known.
+    /// Why no function of the client is to be called now, for a line of the log: "off the main thread", or what the owners' Holding
+    /// says. Null when one may be; any thread may while the main one is not known.
+    const char* Refusal();
+
+    /// Whether functions of the client may be called now: Refusal has nothing to say.
     bool IsMainThread();
 
     /// How many events are declared for an interface.

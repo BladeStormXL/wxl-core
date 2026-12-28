@@ -84,6 +84,13 @@ namespace wxl::host
     /// Everything asked is taken back, and every call is refused from here on.
     void WithdrawSpells();
 
+    /// wxl.items: over the "items" table. After PublishInterface.
+    bool PublishItems();
+    /// Once in a frame, outside of any call of the client: it is brought to what the extensions that are left ask.
+    void ItemsFrame();
+    /// The client tells and asks nothing more, its range is empty, and every call is refused from here on.
+    void WithdrawItems();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

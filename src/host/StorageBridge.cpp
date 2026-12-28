@@ -213,12 +213,10 @@ namespace
     /// Whether the caller may register: a running extension, on the main thread, outside any redirect and provider.
     bool MayRegister(const char* what, owners::Id owner)
     {
-        const char* why = nullptr;
-        if (!wxl::runtime::iface::IsMainThread()) why = "off the main thread";
-        else if (!g_serving.load(std::memory_order_acquire)) why = "while the client closes";
-        else if (t_inside) why = "from inside a redirect or a provider";
-        else if (owner == owners::kCore || owner > kMaxOwners || !owners::Running(owner))
-            why = "by no running extension";
+        const char* why = wxl::runtime::iface::Refusal();
+        if (!why && !g_serving.load(std::memory_order_acquire)) why = "while the client closes";
+        if (!why && t_inside) why = "from inside a redirect or a provider";
+        if (!why && (owner == owners::kCore || owner > kMaxOwners || !owners::Running(owner))) why = "by no running extension";
         if (!why) return true;
         WLOG_WARN("storage: a %s registered %s (as '%s'): refused", what, why, owners::Name(owner));
         return false;

@@ -64,6 +64,11 @@ namespace wxl::runtime::net
         int __cdecl ApiSend(uint32_t opcode, const void* data, uint32_t size)
         {
             if (size && !data) return WXL_E_INVALID_ARGUMENT;
+            if (const char* const why = owners::Held())
+            {
+                WLOG_WARN("net: Send of 0x%X called by '%s' %s: refused", opcode, owners::Name(owners::Current()), why);
+                return WXL_E_DENIED;
+            }
             if (!g_host || !g_host->connected()) return WXL_E_NOT_FOUND;
             return g_host->send(opcode, data, size);
         }
