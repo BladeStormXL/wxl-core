@@ -86,6 +86,7 @@
 //   sounds-short, sounds-none  a client whose "sound" table ends before set_ended, one without it: no service
 //   addons   wxl.addons: names of several extensions, what is asked of each, files loaded for an addon and refused elsewhere, faults,
 //            a reload
+//   addons-older  the same with a client that does not ask for the state while a load runs
 //   addons-none  a client without the "addons" table: no service
 //   other-state, other-state-older  a script error an extension raises on another state, over every kind of call it was reached
 //            through; the same with a client that has no "addons" table
@@ -7737,7 +7738,8 @@ int main(int argc, char** argv)
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|other-state|other-state-older|stages|stages-creation|stages-"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|other-state|other-state-older|stages|stages-"
+            "creation|stages-"
             "older|stages-short|stages-none|"
             "amounts|amounts-itemless|"
             "amounts-pointless|amounts-short|"
@@ -7893,7 +7895,8 @@ int main(int argc, char** argv)
     else if (mode == "sounds") HeldSoundsServed();
     else if (mode == "sounds-short") HeldSoundsNone(true);
     else if (mode == "sounds-none") HeldSoundsNone(false);
-    else if (mode == "addons") AddonsServed();
+    else if (mode == "addons") AddonsServed(false);
+    else if (mode == "addons-older") AddonsServed(true);
     else if (mode == "addons-none") AddonsNone();
     else if (mode == "other-state") OtherState(false);
     else if (mode == "other-state-older") OtherState(true);

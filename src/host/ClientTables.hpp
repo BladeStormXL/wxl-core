@@ -351,7 +351,7 @@ extern "C"
         uint32_t columns;  ///< of the 3.3.5 file, a localised text counted as its 17
         int32_t  least_id; ///< both 0 without rows
         int32_t  most_id;
-        int32_t  newer; ///< 1 when the client also took a .db2 file of this name, whose rows are not here
+        int32_t  newer; ///< 1 when the client also took rows of a .db2 file of this name, which are not here
     };
 
     /// The 3.3.5 tables of the game as the client holds them, read only: a row by its place in the file, a column by its
@@ -568,7 +568,10 @@ extern "C"
         uint32_t struct_size;
         uint32_t reserved;
         int (*owns)(const char* name);  ///< 1: left out of the list of the client. Asked as it is made, at each accepted login
-        int (*state)(const char* name); ///< 0 unknown, 1 not loaded, 2 loading, 3 loaded
+        /// 0 unknown, 1 not loaded, 2 loading, 3 loaded. While `load` runs for the name it is loading until this answers 3, and this is
+        /// not called again for a name it asks the client about by itself; a client of before does not ask while `load` runs, and calls
+        /// again.
+        int (*state)(const char* name);
         int (*loadable)(const char* name, int demand_load, uint32_t* reason, uint32_t* dependency_reason);
         /// load_files is taken directly inside it, whoever asks, and neither in as_own or protect nor in what a script calls.
         int (*load)(const char* name);
@@ -626,11 +629,11 @@ extern "C"
         float    x, y, z;
         float    forward_x, forward_y, forward_z;
         float    up_x, up_y, up_z;
-        float    scale; ///< the whole size there, in the space of the stage; left as it is by a client of before, which takes 40 bytes
+        float    scale; ///< the whole size there, times that of a file; not written by a client of before, whose form ends here at 40 bytes
     };
     struct ext_stage_weapon
     {
-        uint32_t display; ///< of ItemDisplayInfo; 0: an empty hand
+        uint32_t display; ///< of ItemDisplayInfo, the newer tables first; 0, or one no table has: an empty hand
         uint32_t inventory_type;
     };
     struct ext_stage_clothes

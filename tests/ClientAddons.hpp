@@ -12,7 +12,8 @@ namespace
 
     ext_addon_source         g_source{};
     int                      g_sourceSets = 0, g_sourceErrors = 0;
-    std::vector<std::string> g_loadingAddons;
+    std::vector<std::string> g_loadingAddons, g_askingAddons; ///< by `load`, and by `state`
+    bool g_olderAddons = false; ///< a client that does not ask for the state while `load` runs, and asks it again from inside
 
     ext_addons_api g_addonsApi = {
         sizeof(ext_addons_api), 1,
@@ -48,9 +49,16 @@ namespace
     bool ListLeavesOut(const char* name) { return g_source.owns && AskSource(false, [=] { return g_source.owns(name); }); }
     int  AddonState(const char* name)
     {
-        for (const std::string& loading : g_loadingAddons)
-            if (!_stricmp(loading.c_str(), name)) return 2;
-        return g_source.state ? AskSource(false, [=] { return g_source.state(name); }) : 0;
+        const auto holds = [name](const auto& names)
+        { return std::ranges::any_of(names, [name](const auto& one) { return !_stricmp(one.c_str(), name); }); };
+        const bool loading = holds(g_loadingAddons);
+        if (!g_source.state) return 0;
+        if (g_olderAddons) return loading ? 2 : AskSource(false, [=] { return g_source.state(name); });
+        if (holds(g_askingAddons)) return loading ? 2 : 1;
+        g_askingAddons.push_back(name);
+        const int said = AskSource(false, [=] { return g_source.state(name); });
+        g_askingAddons.pop_back();
+        return !loading ? said : said == 3 ? 3 : 2;
     }
     /// "" when it can be loaded, else the two reasons.
     std::string AddonRefusal(const char* name, int demand)
@@ -117,8 +125,9 @@ namespace
         },
     };
 
-    void AddonsServed()
+    void AddonsServed(bool older)
     {
+        g_olderAddons = older;
         Serve("addons", g_addonsApi);
         g_strictLoads = g_gameLoads = true;
         for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f" }) StageServed(name);
@@ -206,7 +215,7 @@ namespace
             uint32_t    state = 9;
             std::string first, second, own, other;
             a.asked = [&] { return state = AddonState("MINE"), 1u; };
-            CHECK(AddonState("mine") == 1 && state == 0);
+            CHECK(AddonState("mine") == 1 && state == (older ? 0u : 1u)); // now the client answers that one by itself
             a.asked    = nullptr;
             a.loadable = [&](uint32_t*, uint32_t*) { return first = AddonRefusal("Other", 1), 1; };
             b.loadable = [&](uint32_t*, uint32_t*) { return second = AddonRefusal("mine", 1), 1; };
@@ -220,7 +229,7 @@ namespace
             CHECK(AddonLine("mine", "Title") == "The first" && own == "(none)" && other == "The notes");
             a.line = line;
         }
-        CHECK(Count("what the client is asking it: it is not asked again there") == 3 &&
+        CHECK(Count("what the client is asking it: it is not asked again there") == (older ? 3 : 2) &&
               Logged("addons: 'served-a' asks the client about Mine, in WXL_AddonAnswers::Loadable, what"));
         // A script error of one ends there; a fault stops its extension alone, whose names are unknown at once and free.
         b.asked    = [] { return Error(nullptr, "from the state"), 3u; };
@@ -298,6 +307,18 @@ namespace
                 return 1;
             };
             CHECK(LoadAddOn("Mine") && inside == WXL_ADDON_LOADING && again == WXL_ADDON_UNKNOWN && a.told == All("state Mine"));
+            // The scripts have it loaded as soon as it says so, and loading for any other answer; before, until Load returns.
+            std::vector<int> seen;
+            a.asked = nullptr, a.state = WXL_ADDON_NOT_LOADED;
+            a.load  = [&](const char*) {
+                seen.push_back(AddonState("Mine")), a.state = WXL_ADDON_LOADED, seen.push_back(AddonState("mine"));
+                return 1;
+            };
+            CHECK(LoadAddOn("Mine") && seen == std::vector<int>({ 2, older ? 2 : 3 }) && AddonState("mine") == 3);
+            // One that fails, or lets an error out, and has not said that it is loaded is not.
+            a.state = WXL_ADDON_NOT_LOADED;
+            a.load  = [&](const char*) { return seen.push_back(AddonState("Mine")), 0; };
+            CHECK(!LoadAddOn("Mine") && seen.back() == 2 && AddonState("mine") == 1);
             a.asked = asked, a.load = loads, a.state = state;
         }
 

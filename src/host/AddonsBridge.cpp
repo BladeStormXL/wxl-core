@@ -12,7 +12,7 @@
 //
 // The same again. An answer may run a script, which may ask the client the same about the same addon: without end, if it were asked
 // again. So a question that waits for its answer is not put a second time from inside. There Loadable answers yes, as the client does for
-// the addons of its own list, and the other two have no answer.
+// the addons of its own list, and the other two have no answer. A client of now holds back such a question about the state by itself.
 
 #include "host/Bridges.hpp"
 

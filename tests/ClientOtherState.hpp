@@ -11,10 +11,10 @@ namespace
     template <class F>
     bool Jumped(F&& fn)
     {
-        const size_t loading = g_loadingAddons.size();
+        const size_t loading = g_loadingAddons.size(), asking = g_askingAddons.size();
         const int    depth   = g_loadDepth;
         const bool   whole   = Resumed(fn);
-        g_loadingAddons.resize(loading), g_loadDepth = depth;
+        g_loadingAddons.resize(loading), g_askingAddons.resize(asking), g_loadDepth = depth;
         return !whole;
     }
     void LeaveByError() { Error(&g_other, "on another state"); }
@@ -157,14 +157,15 @@ namespace
             mine.asked = nullptr, mine.loadable = nullptr, mine.line = [](const char*) { return "The first"; };
             CHECK(AddonState("Mine") == 1 && AddonRefusal("Mine", 1).empty() && AddonLine("Mine", "Title") == "The first");
             CHECK(!Logged("what the client is asking it"));
-            uint32_t again = 9;
+            std::string again;
             theirs.asked   = [] { return LeaveByError(), 1u; };
-            mine.asked     = [&] {
+            mine.line      = [&](const char*) {
                 CHECK(Jumped([] { AddonState("Theirs"); }));
-                return again = AddonState("Mine"), 1u;
+                return again = AddonLine("Mine", "Title"), "The second";
             };
-            CHECK(AddonState("Mine") == 1 && again == 0 && Count("what the client is asking it") == 1 && nobody());
-            mine.asked = nullptr, theirs.asked = nullptr;
+            CHECK(AddonLine("Mine", "Title") == "The second" && again == "(none)" && Count("what the client is asking it") == 1 &&
+                  nobody());
+            theirs.asked = nullptr;
 
             // ---- a load: told of the one that let the error out, and of none that a script caught ----
             const std::string told = "addons: the Load of an addon of '";
