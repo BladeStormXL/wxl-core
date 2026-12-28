@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/Standing.hpp"
 #include "runtime/Owners.hpp"
 
 extern "C"
@@ -625,6 +626,7 @@ extern "C"
         float    x, y, z;
         float    forward_x, forward_y, forward_z;
         float    up_x, up_y, up_z;
+        float    scale; ///< the whole size there, in the space of the stage; left as it is by a client of before, which takes 40 bytes
     };
     struct ext_stage_weapon
     {
@@ -748,7 +750,8 @@ static_assert(sizeof(ext_stage_place) == 56 && offsetof(ext_stage_place, parent)
               offsetof(ext_stage_place, x) == 20 && offsetof(ext_stage_place, scale) == 44 && offsetof(ext_stage_place, reserved) == 52);
 static_assert(sizeof(ext_stage_animation) == 28 && offsetof(ext_stage_animation, key_bone) == 12 &&
               offsetof(ext_stage_animation, flags) == 24);
-static_assert(sizeof(ext_stage_point) == 40 && offsetof(ext_stage_point, forward_x) == 16 && offsetof(ext_stage_point, up_x) == 28);
+static_assert(sizeof(ext_stage_point) == 44 && offsetof(ext_stage_point, forward_x) == 16 && offsetof(ext_stage_point, up_x) == 28 &&
+              offsetof(ext_stage_point, scale) == 40);
 static_assert(sizeof(ext_stage_weapon) == 8 && sizeof(ext_stage_clothes) == 72 && offsetof(ext_stage_clothes, items) == 4 &&
               offsetof(ext_stage_clothes, weapons) == 48);
 static_assert(offsetof(ext_stages_api, client_model) == 104 && offsetof(ext_stages_api, wear) == 112);
@@ -1139,8 +1142,8 @@ namespace wxl::host::client
                 return called->fn(state, called->user);
             }
 
-            /// Main thread, as all that runs scripts.
-            inline bool g_taintAside = false;
+            /// An AsOwn that found a taint. Main thread, as all that runs scripts.
+            inline stack::Outermost g_taintAside;
 
             struct Own
             {
@@ -1274,10 +1277,7 @@ namespace wxl::host::client
             if (!g_lua) return 0;
             const detail::Called called{ fn, user };
             const Into           into;
-            const bool           aside  = detail::g_taintAside; // an error may jump over the AsOwn that changed it
-            const int            answer = g_lua->protect(s, args, fn ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called));
-            detail::g_taintAside        = aside;
-            return answer;
+            return g_lua->protect(s, args, fn ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called));
         }
 
         /// Nonzero when no addon's taint is on the code that runs.
@@ -1295,16 +1295,16 @@ namespace wxl::host::client
             if (!g_lua) return;
             const detail::Own own{ fn, user };
             const Into        into;
-            const bool        aside = detail::g_taintAside;
             void* const       state = g_lua->state();
-            if (state && !g_lua->is_secure(state)) detail::g_taintAside = true;
-            g_lua->as_own(fn ? &detail::OnOwn : nullptr, const_cast<detail::Own*>(&own));
-            detail::g_taintAside = aside;
+            const auto        run   = [&own, fn] { g_lua->as_own(fn ? &detail::OnOwn : nullptr, const_cast<detail::Own*>(&own)); };
+            if (!state || g_lua->is_secure(state)) return run();
+            const stack::Outermost::Here aside(detail::g_taintAside);
+            run();
         }
 
         /// Whether an AsOwn that is open found a taint and set it aside: an addon's code led here, though IsSecure says nothing of it.
         /// What the client itself sets aside, for a notice, is not seen here.
-        inline bool TaintAside() { return detail::g_taintAside; }
+        inline bool TaintAside() { return detail::g_taintAside.Stands(); }
 
         /// Whether this client's table has Keep, CallKept, Drop, IsKept and Forward: all five, or none is used.
         inline bool HasKept() { return g_lua && g_lua->struct_size >= offsetof(ext_lua_api, get_global); }

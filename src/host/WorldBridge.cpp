@@ -10,6 +10,7 @@
 
 #include "host/Bridges.hpp"
 
+#include "common/Standing.hpp"
 #include "engine/events/Event.hpp"
 #include "host/ClientTables.hpp"
 
@@ -21,7 +22,8 @@ namespace
     bool     g_entered = false; ///< OnWorldEnter was raised and its OnWorldLeave is still to come
     bool     g_over    = false; ///< the last OnWorldLeave is behind: nothing is raised again
     uint32_t g_map     = 0;     ///< the map of the OnWorldEnter raised
-    uint32_t g_inside  = 0;     ///< calls of OnLife on the stack
+
+    wxl::stack::Outermost g_inside; ///< a call of OnLife on the stack
 
     void RaiseLeave()
     {
@@ -34,7 +36,7 @@ namespace
     void OnLife(uint32_t event, uint32_t mapId, bool self)
     {
         if (g_over) return;
-        ++g_inside;
+        const wxl::stack::Outermost::Here inside(g_inside);
         if (event == world::kEnter && self && !g_entered)
         {
             g_entered = true;
@@ -44,7 +46,6 @@ namespace
         }
         else if (event == world::kWorldLeave)
             RaiseLeave();
-        --g_inside;
     }
 }
 
@@ -62,6 +63,6 @@ namespace wxl::host
     {
         g_over = true;
         // Inside one of its own callbacks the table stays open: the client closes what is left at its end.
-        if (!g_inside) world::Close();
+        if (!g_inside.Stands()) world::Close();
     }
 }

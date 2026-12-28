@@ -34,6 +34,7 @@ namespace
     uint64_t                                              g_lastStage = 1000;
     int                                                   g_stageCalls = 0, g_stageToldSets = 0;
     bool                                                  g_noStageTold = false;
+    bool                                                  g_noPointScale = false; ///< a client that does not tell the scale of a point
     uint64_t                                              g_creation = 0; ///< the frame of the screen where a character is made
     void (*g_stageTold)(uint64_t, uint32_t, int32_t)      = nullptr;
 
@@ -133,8 +134,10 @@ namespace
         },
         [](uint64_t model, uint32_t attachment, ext_stage_point* out) {
             const ShownModel* const shown = ShownAt(model);
-            if (!shown || !shown->ready || attachment != 1 || out->struct_size != sizeof *out) return 0;
-            return *out = { sizeof *out, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, 1;
+            if (!shown || !shown->ready || attachment != 1 || out->struct_size < offsetof(ext_stage_point, scale)) return 0;
+            const ext_stage_point full{ out->struct_size, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2.5f };
+            std::memcpy(out, &full, g_noPointScale ? offsetof(ext_stage_point, scale) : sizeof full);
+            return 1;
         },
         [](uint64_t model, uint32_t animation, int32_t variation, uint32_t* ms) {
             const ShownModel* const shown = ShownAt(model);
@@ -330,7 +333,15 @@ namespace
                   seen.fieldOfView == 8 && seen.nearClip == 9 && seen.farClip == 10);
             CHECK(ask("served-a", [&] { return api.Point(body, 1, &point); }) == 1 && point.structSize == sizeof point && point.x == 1 &&
                   point.y == 2 && point.z == 3 && point.forwardX == 4 && point.forwardY == 5 && point.forwardZ == 6 && point.upX == 7 &&
-                  point.upY == 8 && point.upZ == 9);
+                  point.upY == 8 && point.upZ == 9 && point.scale == 2.5f);
+            // The scale: 0 from a client that does not tell it, and nothing written behind the room of one built without it.
+            g_noPointScale = true;
+            CHECK(ask("served-a", [&] { return api.Point(body, 1, &point); }) == 1 && point.upZ == 9 && point.scale == 0);
+            g_noPointScale   = false;
+            point            = { offsetof(WXL_StagePoint, scale) };
+            point.scale      = 77;
+            CHECK(ask("served-a", [&] { return api.Point(body, 1, &point); }) == 1 && point.upZ == 9 && point.scale == 77 &&
+                  point.structSize == offsetof(WXL_StagePoint, scale));
             CHECK(ask("served-a", [&] { return api.Sequence(body, 5, -1, &ms); }) == 0 && ms == 7 &&
                   ask("served-a", [&] { return api.Sequence(body, 4, 2, &ms); }) == 1 && ms == 1002 &&
                   ask("served-a", [&] { return api.HasBone(body, 26); }) == 1 &&

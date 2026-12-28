@@ -3,6 +3,7 @@
 #include "runtime/script/Script.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/LuaValues.hpp"
 
@@ -59,6 +60,7 @@ namespace wxl::runtime::script
         bool              open  = false; ///< the extension's function is running: the reads answer
         bool              ended = false; ///< its interface ended while it ran: its script state is not touched again
         Call*             outer = nullptr; ///< the call whose function was running when this one's began
+        stack::Noted      noted;           ///< its Run: over once a script error jumped over that
         owners::Id        before = owners::kCore; ///< whose code ran when the call was opened
         Outcome           outcome = Outcome::Returned;
         std::vector<Held> results;
@@ -113,13 +115,20 @@ namespace wxl::runtime::script
         /// of that other function, so it reads as a call without arguments until the nested one is over.
         Call* g_running = nullptr;
 
+        /// The same, without those a script error jumped over. The host ends such a call where it still can (End).
+        Call* Running()
+        {
+            while (g_running && !g_running->noted.Stands()) g_running = g_running->outer;
+            return g_running;
+        }
+
         /// The slots a list of values may take beyond its count: a widget and an object are pushed through a table.
         constexpr int kPushSlack = 4;
 
         Call* Of(WXL_ScriptCall* call)
         {
             auto* c = reinterpret_cast<Call*>(call);
-            return c && c == g_running && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
+            return c && c == Running() && c->busy && c->open && !c->ended && Serving() ? c : nullptr;
         }
 
         /// Says once for a name that a list it gave is no table.
@@ -397,7 +406,7 @@ namespace wxl::runtime::script
             Kept* kept = FindKept(function);
             if (!kept || !kept->host || kept->dropped || !owners::Running(kept->owner)) return 0;
             const uint64_t host = kept->host;
-            Pushing* const pushing = Take(values, count, g_running ? g_running->entry->name.c_str() : owners::Name(kept->owner));
+            Pushing* const pushing = Take(values, count, Running() ? g_running->entry->name.c_str() : owners::Name(kept->owner));
             // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
             // table of kept functions is held over it.
             ++g_kept[function].running;
@@ -752,8 +761,10 @@ namespace wxl::runtime::script
         }
         else
         {
+            const stack::Place place;
             c->open   = true;
-            c->outer  = g_running;
+            c->outer  = Running();
+            c->noted  = stack::Noted(place);
             g_running = c;
             // The entry may be replaced while its function runs: the record keeps the entry, the name does not move.
             const bool returned = owners::Call(owner, c->entry->name.c_str(), &Invoke, c);

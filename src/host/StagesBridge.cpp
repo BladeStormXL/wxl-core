@@ -342,7 +342,10 @@ namespace
         if (!point || point->structSize < offsetof(WXL_StagePoint, upZ) + sizeof point->upZ || !Reads(model) ||
             !ct::Point(model, attachment, &p))
             return 0;
-        *point = WXL_StagePoint{ point->structSize, p.x, p.y, p.z, p.forward_x, p.forward_y, p.forward_z, p.up_x, p.up_y, p.up_z };
+        const WXL_StagePoint full = { point->structSize, p.x,    p.y,    p.z,    p.forward_x, p.forward_y,
+                                      p.forward_z,       p.up_x, p.up_y, p.up_z, p.scale };
+        // One built before `scale` has no room for it.
+        std::memcpy(point, &full, point->structSize < sizeof full ? offsetof(WXL_StagePoint, scale) : sizeof full);
         return 1;
     }
 

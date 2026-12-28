@@ -56,6 +56,7 @@
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
 #include "host/Listeners.hpp"
 #include "host/Outfit.hpp"
@@ -67,6 +68,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -271,8 +273,8 @@ namespace
     wxl::host::Listeners<WidgetFn> g_sized, g_ends, g_ready;
     wxl::host::Listeners<ButtonFn> g_buttons;
     bool                           g_sizedSet = false, g_endsSet = false, g_readySet = false, g_buttonsSet = false; ///< what the client has
-    std::vector<uint64_t>          g_ended;                               ///< not told yet
-    bool                           g_tellingEnds = false;
+    std::deque<uint64_t>           g_ended;                               ///< not told yet
+    wxl::stack::Outermost          g_tellingEnds;
 
     void OnTooltip(uint64_t tooltip)
     {
@@ -283,12 +285,14 @@ namespace
 
     void TellEnds()
     {
-        if (g_tellingEnds) return;
-        g_tellingEnds = true;
-        while (!g_ended.empty())
-            for (const uint64_t widget : std::exchange(g_ended, {})) // one may end another
-                g_ends.Each("WXL_ScriptApi::OnWidgetEnd", [widget](WidgetFn fn, void* user) { fn(user, widget); });
-        g_tellingEnds = false;
+        const wxl::stack::Outermost::Here telling(g_tellingEnds);
+        if (!telling.First()) return;
+        while (!g_ended.empty()) // one may end another
+        {
+            const uint64_t widget = g_ended.front();
+            g_ended.pop_front(); // before it is told: a script error may jump over this, and the rest is told the next time
+            g_ends.Each("WXL_ScriptApi::OnWidgetEnd", [widget](WidgetFn fn, void* user) { fn(user, widget); });
+        }
     }
 
     void OnReady(uint64_t frame)

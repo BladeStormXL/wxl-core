@@ -199,8 +199,8 @@ namespace
             CHECK(ask("served-a", [&] { return api.Add("Bare", &bare, nullptr); }) == WXL_OK && AddonState("bare") == 1 &&
                   AddonRefusal("bare", 1).empty() && !LoadAddOn("bare") && AddonLine("bare", "Title") == "(none)");
         }
-        // One that has the client ask it the same again, by itself or through another: no answer there, and an end. Another question is
-        // answered.
+        // One that has the client ask it the same again, by itself or through another: it is not asked there, which ends it. That it can be
+        // loaded is what the client answers for a circle. Another question is answered.
         for (int twice = 0; twice < 2; ++twice)
         {
             uint32_t    state = 9;
@@ -210,7 +210,7 @@ namespace
             a.asked    = nullptr;
             a.loadable = [&](uint32_t*, uint32_t*) { return first = AddonRefusal("Other", 1), 1; };
             b.loadable = [&](uint32_t*, uint32_t*) { return second = AddonRefusal("mine", 1), 1; };
-            CHECK(AddonRefusal("mine", 1).empty() && first.empty() && second == "0 0");
+            CHECK(AddonRefusal("mine", 1).empty() && first.empty() && second.empty());
             a.loadable = nullptr, b.loadable = nullptr;
             const auto line = a.line;
             a.line          = [&](const char* key) {
@@ -220,7 +220,7 @@ namespace
             CHECK(AddonLine("mine", "Title") == "The first" && own == "(none)" && other == "The notes");
             a.line = line;
         }
-        CHECK(Count("what the client is asking it: no answer there") == 3 &&
+        CHECK(Count("what the client is asking it: it is not asked again there") == 3 &&
               Logged("addons: 'served-a' asks the client about Mine, in WXL_AddonAnswers::Loadable, what"));
         // A script error of one ends there; a fault stops its extension alone, whose names are unknown at once and free.
         b.asked    = [] { return Error(nullptr, "from the state"), 3u; };

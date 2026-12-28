@@ -25,6 +25,7 @@
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
 #include "host/Listeners.hpp"
 #include "runtime/extensions/Services.hpp"
@@ -205,44 +206,40 @@ namespace
         return false;
     }
 
-    /// The files the client has read for a LoadFiles in progress; one made from a file of another has its own.
-    struct Reading
+    /// The files the client has read for a LoadFiles in progress; one made from a file of another has its own. A script error may jump
+    /// over a LoadFiles, whose files are then kept for nothing and go with the next one or the next file read.
+    using Files = std::set<std::string>;
+    wxl::stack::Kept<Files> g_reading;
+    bool                    g_watching = false; ///< the client tells them
+
+    std::string Key(std::string name)
     {
-        std::set<std::string> files;
-        Reading*              outer;
-        bool                  told; ///< the client tells them
-
-        static inline Reading* s_innermost = nullptr;
-
-        static std::string Key(std::string name)
-        {
-            for (char& c : name) c = c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
-            return name;
-        }
-        static void OnRead(const char* file)
-        {
-            if (file && s_innermost) s_innermost->files.insert(Key(file));
-        }
-
-        Reading() : outer(s_innermost), told(outer ? outer->told : wxl::host::WatchFiles(&OnRead)) { s_innermost = this; }
-        ~Reading()
-        {
-            s_innermost = outer;
-            if (!outer) wxl::host::WatchFiles(nullptr);
-        }
-        Reading(const Reading&)            = delete;
-        Reading& operator=(const Reading&) = delete;
-    };
+        for (char& c : name) c = c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+        return name;
+    }
+    void OnRead(const char* file);
+    void Watch(bool on)
+    {
+        if (on == g_watching) return;
+        const bool given = wxl::host::WatchFiles(on ? &OnRead : nullptr);
+        g_watching       = on && given;
+    }
+    void OnRead(const char* file)
+    {
+        auto& open = g_reading.Standing();
+        if (open.empty()) return Watch(false);
+        if (file) open.back().second.insert(Key(file));
+    }
 
     /// Names in the log what can be told of the `left` files of the list that did not load.
-    void NameLeft(const Reading& reading, const std::vector<std::string>& names, uint32_t left, owners::Id owner)
+    void NameLeft(const Files& files, const std::vector<std::string>& names, uint32_t left, owners::Id owner)
     {
         constexpr size_t         kNamed = 32;
         std::vector<std::string> unread, read;
-        for (const std::string& name : names) (reading.files.count(Reading::Key(name)) ? read : unread).push_back(name);
+        for (const std::string& name : names) (files.count(Key(name)) ? read : unread).push_back(name);
         WLOG_WARN("interface: %u of the %u file(s) '%s' loads did not load; the client's Logs\\Extensions.log says why", left,
                   static_cast<uint32_t>(names.size()), owners::Name(owner));
-        if (!reading.told || unread.size() > left) return;
+        if (!g_watching || unread.size() > left) return;
         for (size_t i = 0; i < (std::min)(unread.size(), kNamed); ++i) WLOG_WARN("interface:   not there, or not to be read: %s", unread[i].c_str());
         if (unread.size() > kNamed) WLOG_WARN("interface:   and %u more", static_cast<uint32_t>(unread.size() - kNamed));
         const uint32_t stopped = left - static_cast<uint32_t>(unread.size());
@@ -267,9 +264,12 @@ namespace
         const std::string owned = addon ? addon : "";
         uint32_t          left  = 0;
         const owners::Id  owner = owners::Current();
-        const Reading     reading;
-        if (!ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left)) return WXL_E_DENIED;
-        if (left) NameLeft(reading, names, left, owner);
+        const wxl::stack::Kept<Files>::Here reading(g_reading, Files());
+        Watch(true);
+        const bool taken = ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left);
+        if (taken && left) NameLeft(*reading, names, left, owner);
+        if (g_reading.Standing().size() == 1) Watch(false);
+        if (!taken) return WXL_E_DENIED;
         if (failed) *failed = left;
         return WXL_OK;
     }

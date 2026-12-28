@@ -4,6 +4,7 @@
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
 
+#include <csetjmp>
 #include <cstdio>
 #include <string>
 
@@ -37,6 +38,17 @@ namespace
     {
         *static_cast<const ev::InputArgs*>(args)->handled = true;
         *static_cast<volatile int*>(nullptr) = 1;
+    }
+
+    // A script error jumps over what stands between it and the call that takes it: a walk, a call of an owner, a Holding.
+    jmp_buf g_taken;
+    void __cdecl Raise(void*, const void*) { longjmp(g_taken, 1); }
+    /// False when `fn` was left by Raise.
+    bool Returned(void (*fn)())
+    {
+        if (setjmp(g_taken)) return false;
+        fn();
+        return true;
     }
 
     WXL_Connection Connect(ev::Event e, int32_t priority, ev::Handler fn, const char* tag, WXL_Handle subject = {},
@@ -183,6 +195,39 @@ int main()
     owners::Run(other, "test", [] { Connect(ev::Event::OnUpdate, 0, &Mark, "o", {}, &Release); });
     const int releases = g_releases;
     CHECK(ev::DropOwner(other) == 1 && g_releases == releases);
+
+    // Left by a jump, a walk is over: what is connected is heard, and what is ended is released at once.
+    {
+        static const int l    = 0;
+        static bool      s_inside = false;
+        const auto       jump = [] {
+            owners::Run(owners::Add("raising"), "test", [] {
+                const owners::Holding holding("while it raises");
+                CHECK(owners::Held() && owners::Current() != owners::kCore);
+                ev::EmitRaw(ev::Event::OnDoodadSpawn, &l);
+            });
+        };
+        const WXL_Connection raising = Connect(ev::Event::OnDoodadSpawn, 0, &Raise, "");
+        g_releases                   = 0;
+        g_order.clear();
+        CHECK(!Returned(jump) && owners::Current() == owners::kCore && !owners::Held() && !owners::RefusedHere("test"));
+        const WXL_Connection heard = Connect(ev::Event::OnDoodadSpawn, -1, &Mark, "h", {}, &Release);
+        CHECK(!Returned(jump) && g_order == "h");
+        CHECK(ev::Disconnect(heard) == WXL_OK && g_releases == 1);
+        // One further out goes on: nothing is released inside it, and its owner and its Holding are its own again.
+        static WXL_Connection s_ended;
+        s_ended = Connect(ev::Event::OnDoodadSpawn, 1, &Mark, "", {}, &Release);
+        Connect(ev::Event::OnSoundPlay, 2, [](void*, const void*) {
+            s_inside              = true;
+            const owners::Id mine = owners::Current();
+            const owners::Holding holding("while the outer one runs");
+            CHECK(!Returned([] { ev::EmitRaw(ev::Event::OnDoodadSpawn, &l); }) && owners::Current() == mine && owners::Held());
+            CHECK(ev::Disconnect(s_ended) == WXL_OK && g_releases == 1);
+        }, "");
+        ev::EmitRaw(ev::Event::OnSoundPlay, &l);
+        CHECK(s_inside && g_releases == 2 && !owners::Held());
+        CHECK(ev::Disconnect(raising) == WXL_OK && !ev::Any(ev::Event::OnDoodadSpawn));
+    }
 
     std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;

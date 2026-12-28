@@ -87,6 +87,8 @@
 //   addons   wxl.addons: names of several extensions, what is asked of each, files loaded for an addon and refused elsewhere, faults,
 //            a reload
 //   addons-none  a client without the "addons" table: no service
+//   other-state, other-state-older  a script error an extension raises on another state, over every kind of call it was reached
+//            through; the same with a client that has no "addons" table
 //   stages   wxl.stages: stages and models of several extensions, what each is told, the places they share, those that leave slowly, a
 //            reload, the end of one
 //   stages-creation  the screen where a character is made: the two models of the client, clothes, who holds it, and the end of it
@@ -216,9 +218,15 @@ namespace
         fakelua::Set(table, fakelua::String(key), value);
         (void)s;
     }
+    /// Another script state, one an extension kept from before: its address is the state. A script error raised on it goes to where the
+    /// client resumed it, however much stands in between, the protected calls of this one included.
+    int g_other;
+    void LeaveOther();
+
     /// Raises: the message with the position of the calling script, then the jump to the protected call.
-    void Error(void*, const char* message)
+    void Error(void* s, const char* message)
     {
+        if (s == &g_other) LeaveOther();
         if (!g_jump)
         {
             std::printf("FATAL a script error outside a protected call: %s\n", message);
@@ -248,10 +256,10 @@ namespace
     };
     /// 1: a taint is set aside; 2: that, directly inside `load` of "addons", which may then load files. No other call passes a 2 on.
     int g_aside = 0;
+    int g_protects = 0; ///< the protected calls that are open
     int Protect(void* s, int args, ext_lua_fn fn, void* user)
     {
         static Frame frames[64];
-        static int   depth = 0;
         // A wrong use: a message on top, nothing called.
         if (!fn || args < 0 || static_cast<size_t>(args) > g.stack.size() - g.base)
         {
@@ -259,7 +267,7 @@ namespace
             g.stack.push_back(fakelua::String("protect: no function, or arguments the stack does not hold"));
             return -1;
         }
-        Frame&       frame = frames[depth++];
+        Frame&       frame = frames[g_protects++];
         frame              = Frame{ g.base, g.stack.size() - static_cast<size_t>(args), g_jump, g_taint, g_untold, g_aside };
         g_aside            = g_aside ? 1 : 0;
         jmp_buf here;
@@ -302,8 +310,47 @@ namespace
         g_untold = frame.untold;
         g_aside  = frame.aside;
         if (frame.taint || !LeavesTaint()) g_taint = frame.taint;
-        --depth;
+        --g_protects;
         return answer;
+    }
+
+    /// The client as it was where it resumed the other state.
+    struct Resuming
+    {
+        jmp_buf     here;
+        Frame       found;
+        int         protects;
+        Resuming*   outer;
+    };
+    Resuming* g_resuming = nullptr;
+    void LeaveOther()
+    {
+        if (!g_resuming) std::printf("FATAL a script error on a state nobody resumed\n"), ExitProcess(86);
+        longjmp(g_resuming->here, 1);
+    }
+    /// Runs `fn` as the client resumes the other state; false when an error raised on it came out.
+    template <class F>
+    bool Resumed(F&& fn)
+    {
+        Resuming one;
+        one.found    = Frame{ g.base, g.stack.size(), g_jump, g_taint, g_untold, g_aside };
+        one.protects = g_protects;
+        one.outer    = g_resuming;
+        const bool whole = setjmp(one.here) == 0;
+        if (whole)
+        {
+            g_resuming = &one;
+            fn();
+        }
+        else
+        {
+            g.base = one.found.base, g_jump = one.found.jump, g_taint = one.found.taint, g_untold = one.found.untold,
+            g_aside = one.found.aside;
+            g.stack.resize(one.found.newBase);
+            g_protects = one.protects;
+        }
+        g_resuming = one.outer;
+        return whole;
     }
     // ---- the globals an extension reads ----
 
@@ -7673,6 +7720,8 @@ namespace
 
 #include "tests/ClientAmounts.hpp"
 
+#include "tests/ClientOtherState.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7688,7 +7737,8 @@ int main(int argc, char** argv)
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|stages|stages-creation|stages-older|stages-short|stages-none|"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|other-state|other-state-older|stages|stages-creation|stages-"
+            "older|stages-short|stages-none|"
             "amounts|amounts-itemless|"
             "amounts-pointless|amounts-short|"
             "amounts-none|given> "
@@ -7845,6 +7895,8 @@ int main(int argc, char** argv)
     else if (mode == "sounds-none") HeldSoundsNone(false);
     else if (mode == "addons") AddonsServed();
     else if (mode == "addons-none") AddonsNone();
+    else if (mode == "other-state") OtherState(false);
+    else if (mode == "other-state-older") OtherState(true);
     else if (mode == "stages") StagesServed();
     else if (mode == "stages-creation") StagesCreation(false);
     else if (mode == "stages-older") StagesCreation(true);

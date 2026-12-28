@@ -17,6 +17,7 @@
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "engine/storage/Providers.hpp"
 #include "host/ClientTables.hpp"
 #include "runtime/Owners.hpp"
@@ -77,7 +78,7 @@ namespace
     bool                 g_resolverGiven = false, g_providerGiven = false;
     std::atomic<bool>    g_toldTransform[kMaxOwners + 1];
     bool                 g_toldNoProvider[kMaxOwners + 1];
-    thread_local int     t_inside = 0; ///< redirects and providers on this thread's stack
+    thread_local wxl::stack::Outermost t_inside; ///< a redirect or a provider on this thread's stack
 
     // ---- what the client asks ----
 
@@ -109,9 +110,8 @@ namespace
             r.name    = name;
             r.out[0]  = '\0';
             r.claimed = 0;
-            ++t_inside;
+            const wxl::stack::Outermost::Here inside(t_inside);
             const bool returned = owners::Call(item.owner, "a redirect of wxl.storage", &CallRedirect, &r);
-            --t_inside;
             if (!returned || !r.claimed) continue;
             r.out[kMaxRedirectName - 1] = '\0';
             const size_t length         = std::strlen(r.out);
@@ -189,9 +189,8 @@ namespace
             g.size = 0;
             g.lost = false;
             Providing p{ item.fn, name, &sink, 0 };
-            ++t_inside;
+            const wxl::stack::Outermost::Here inside(t_inside);
             const bool returned = owners::Call(item.owner, "a provider of wxl.storage", &CallProvide, &p);
-            --t_inside;
             if (!returned || !p.claimed) continue;
             if (g.lost)
             {
@@ -215,7 +214,7 @@ namespace
     {
         const char* why = wxl::runtime::iface::Refusal();
         if (!why && !g_serving.load(std::memory_order_acquire)) why = "while the client closes";
-        if (!why && t_inside) why = "from inside a redirect or a provider";
+        if (!why && t_inside.Stands()) why = "from inside a redirect or a provider";
         if (!why && (owner == owners::kCore || owner > kMaxOwners || !owners::Running(owner))) why = "by no running extension";
         if (!why) return true;
         WLOG_WARN("storage: a %s registered %s (as '%s'): refused", what, why, owners::Name(owner));

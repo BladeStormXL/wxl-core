@@ -19,6 +19,7 @@
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
 #include "host/Listeners.hpp"
 #include "runtime/Owners.hpp"
@@ -78,8 +79,8 @@ namespace
         std::deque<std::string>    names; ///< one that is added moves none
         std::vector<WXL_Character> characters;
     };
-    std::deque<State> g_waiting;
-    bool              g_telling = false;
+    std::deque<State>     g_waiting;
+    wxl::stack::Outermost g_telling;
 
     WXL_Character Copied(const ext_character& from, const char* name)
     {
@@ -130,7 +131,13 @@ namespace
     {
         static int s_states = 0; // of the outermost call that runs
         if (!told || !g_serving) return;
-        if (!g_telling) s_states = 0;
+        const wxl::stack::Outermost::Here telling(g_telling);
+        if (telling.First())
+        {
+            s_states = 0;
+            // A script error jumped over the telling of the first: those behind it are still to be told.
+            if (!g_waiting.empty()) g_waiting.pop_front();
+        }
         if (++s_states > kStatesMost)
         {
             if (s_states == kStatesMost + 1)
@@ -138,15 +145,13 @@ namespace
             return;
         }
         Keep(*told);
-        if (g_telling) return;
-        g_telling = true;
+        if (!telling.First()) return;
         while (!g_waiting.empty())
         {
             const WXL_CharacterList* const list = &g_waiting.front().list; // one added behind it moves it not
             g_lists.Each("WXL_CharacterListFn", [list](WXL_CharacterListFn fn, void* user) { fn(user, list); });
             g_waiting.pop_front();
         }
-        g_telling = false;
     }
 
     // ---- the answers ---------------------------------------------------------------------------------------------

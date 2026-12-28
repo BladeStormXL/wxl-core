@@ -11,11 +11,13 @@
 // goes on as itself (client::Into); where nobody's code led there, this file says so at the next frame.
 //
 // The same again. An answer may run a script, which may ask the client the same about the same addon: without end, if it were asked
-// again. So a question that waits for its answer is not put a second time from inside: it has none there.
+// again. So a question that waits for its answer is not put a second time from inside. There Loadable answers yes, as the client does for
+// the addons of its own list, and the other two have no answer.
 
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
 #include "host/Listeners.hpp"
 #include "runtime/Owners.hpp"
@@ -35,6 +37,7 @@ namespace
     namespace client = wxl::host::client;
     namespace ca     = wxl::host::client::addons;
     namespace owners = wxl::runtime::owners;
+    namespace stack  = wxl::stack;
 
     static_assert(ca::kUnknown == WXL_ADDON_UNKNOWN && ca::kNotLoaded == WXL_ADDON_NOT_LOADED && ca::kLoading == WXL_ADDON_LOADING &&
                   ca::kLoaded == WXL_ADDON_LOADED && ca::kNoReason == WXL_ADDON_NO_REASON && ca::kMissing == WXL_ADDON_MISSING &&
@@ -52,6 +55,7 @@ namespace
     std::map<std::string, Addon> g_addons;                           ///< by the name in lower case
     std::string                  g_text;                             ///< the last line a table of contents answered
     int                          g_loads    = 0;                     ///< the calls of Load that have not come back
+    stack::Outermost             g_loading;                          ///< one of them is still open
     owners::Id                   g_lastLoad = owners::kCore;
     std::set<std::string>        g_circles;                          ///< those the log has told of
 
@@ -92,37 +96,32 @@ namespace
         uint32_t    dependencyReason = 0;
     };
 
-    /// The questions that wait for their answer, the innermost first. A script error jumps over none: Tell ends it.
-    class Waiting
+    /// A question that waits for its answer. Tell ends a script error raised on the state it runs with; one raised on another state
+    /// jumps over the question, which then waits no more (common/Standing.hpp).
+    struct Question
     {
-    public:
-        Waiting(const char* what, const Asked& asked) : what_(what), asked_(asked), outer_(std::exchange(s_innermost, this)) {}
-        ~Waiting() { s_innermost = outer_; }
-        Waiting(const Waiting&)            = delete;
-        Waiting& operator=(const Waiting&) = delete;
-
-        /// Whether the same is asked already; the log says so once.
-        static bool Has(const char* what, const Asked& asked)
-        {
-            for (const Waiting* one = s_innermost; one; one = one->outer_)
-            {
-                if (one->what_ != what || _stricmp(one->asked_.addon.name, asked.addon.name) != 0) continue;
-                if (asked.key && _stricmp(one->asked_.key, asked.key) != 0) continue;
-                if (g_circles.insert(std::string(what) + asked.addon.name).second)
-                    WLOG_WARN("addons: '%s' asks the client about %s, in %s, what the client is asking it: no answer there",
-                              owners::Name(asked.addon.owner), asked.addon.name, what);
-                return true;
-            }
-            return false;
-        }
-
-    private:
-        static inline const Waiting* s_innermost = nullptr;
-
-        const char*    what_; ///< one of the texts below: compared as it is
-        const Asked&   asked_;
-        const Waiting* outer_;
+        const char* what; ///< one of the texts below: compared as it is
+        std::string name, key;
     };
+    stack::Kept<Question> g_waiting;
+    using Waiting = stack::Kept<Question>::Here;
+
+    Question Put(const char* what, const Asked& asked) { return { what, asked.addon.name, asked.key ? asked.key : "" }; }
+
+    /// Whether the same is asked already; the log says so once.
+    bool Waits(const char* what, const Asked& asked)
+    {
+        for (const auto& [noted, one] : g_waiting.Standing())
+        {
+            if (one.what != what || _stricmp(one.name.c_str(), asked.addon.name) != 0) continue;
+            if (asked.key && _stricmp(one.key.c_str(), asked.key) != 0) continue;
+            if (g_circles.insert(std::string(what) + asked.addon.name).second)
+                WLOG_WARN("addons: '%s' asks the client about %s, in %s, what the client is asking it: it is not asked again there",
+                          owners::Name(asked.addon.owner), asked.addon.name, what);
+            return true;
+        }
+        return false;
+    }
 
     constexpr const char kState[]    = "WXL_AddonAnswers::State";
     constexpr const char kLoadable[] = "WXL_AddonAnswers::Loadable";
@@ -141,8 +140,8 @@ namespace
         Asked asked;
         if (!Find(name, asked.addon)) return WXL_ADDON_UNKNOWN;
         if (!asked.addon.answers.State) return WXL_ADDON_NOT_LOADED;
-        if (Waiting::Has(kState, asked)) return WXL_ADDON_UNKNOWN;
-        const Waiting waiting(kState, asked);
+        if (Waits(kState, asked)) return WXL_ADDON_UNKNOWN;
+        const Waiting waiting(g_waiting, Put(kState, asked));
         wxl::host::Tell(
             asked.addon.owner, kState,
             [](void* p) {
@@ -159,8 +158,8 @@ namespace
         *reason = *dependencyReason = WXL_ADDON_NO_REASON;
         if (!Find(name, asked.addon)) return *reason = WXL_ADDON_MISSING, false;
         if (!asked.addon.answers.Loadable) return true;
-        if (Waiting::Has(kLoadable, asked)) return false;
-        const Waiting waiting(kLoadable, asked);
+        if (Waits(kLoadable, asked)) return true;
+        const Waiting waiting(g_waiting, Put(kLoadable, asked));
         asked.demand        = demand;
         const bool answered = wxl::host::Tell(
             asked.addon.owner, kLoadable,
@@ -180,16 +179,19 @@ namespace
     {
         Asked asked;
         if (!Find(name, asked.addon) || !asked.addon.answers.Load) return false;
-        ++g_loads;
-        g_lastLoad          = asked.addon.owner;
-        const bool returned = owners::Call(
+        // Where an error jumped over a Load inside this one and a script caught it, nothing is left to be told.
+        const stack::Outermost::Here loading(g_loading);
+        const int                    loads    = g_loads++;
+        const owners::Id             outer    = std::exchange(g_lastLoad, asked.addon.owner);
+        const bool                   returned = owners::Call(
             asked.addon.owner, "WXL_AddonAnswers::Load",
             [](void* p) {
                 auto* const a = static_cast<Asked*>(p);
                 a->said       = a->addon.answers.Load(a->addon.user, a->addon.name) ? 1u : 0u;
             },
             &asked);
-        --g_loads;
+        g_loads    = loads;
+        g_lastLoad = outer;
         return returned && asked.said;
     }
 
@@ -198,8 +200,8 @@ namespace
         Asked asked;
         if (!Find(name, asked.addon) || !asked.addon.answers.Metadata) return nullptr;
         asked.key = key;
-        if (Waiting::Has(kMetadata, asked)) return nullptr;
-        const Waiting waiting(kMetadata, asked);
+        if (Waits(kMetadata, asked)) return nullptr;
+        const Waiting waiting(g_waiting, Put(kMetadata, asked));
         const bool    answered = wxl::host::Tell(
             asked.addon.owner, kMetadata,
             [](void* p) {
@@ -273,10 +275,10 @@ namespace wxl::host
 
     void AddonsFrame()
     {
-        if (g_loads)
+        // One may still be open: a frame can begin while a script runs.
+        if (g_loads && !g_loading.Stands())
         {
             g_loads = 0;
-            owners::Resume(owners::kCore);
             WLOG_WARN("addons: the Load of an addon of '%s' let a script error out: the log of the client says which",
                       owners::Name(g_lastLoad));
         }

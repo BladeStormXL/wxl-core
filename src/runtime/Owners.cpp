@@ -3,6 +3,7 @@
 #include "runtime/Owners.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "wxl/Common.hpp"
 
 #include <windows.h>
@@ -48,8 +49,11 @@ namespace wxl::runtime::owners
             return kinds;
         }
 
-        thread_local Id          g_current = kCore;
-        thread_local const char* g_held    = nullptr; ///< what the innermost Holding of this thread says
+        /// Both are left as they are by a script error that jumps over the call that set them: they count while one stands.
+        thread_local Id               g_current = kCore;
+        thread_local stack::Outermost g_calls; ///< the calls of this thread into an owner, or into the core for one
+        thread_local const char*      g_held = nullptr;
+        thread_local stack::Noted     g_holding; ///< the outermost Holding of this thread, whose text g_held is
 
         void (*g_note)(Place& place)                        = nullptr;
         void (*g_putBack)(const Place& place, bool damaged) = nullptr;
@@ -192,7 +196,7 @@ namespace wxl::runtime::owners
         return o && o->running.load(std::memory_order_acquire);
     }
 
-    Id Current() { return g_current; }
+    Id Current() { return g_calls.Stands() ? g_current : kCore; }
 
     void Resume(Id owner) { g_current = owner; }
 
@@ -245,8 +249,9 @@ namespace wxl::runtime::owners
 
         bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last)
         {
-            const Id previous = g_current;
-            g_current         = owner;
+            const Id                     previous = Current();
+            const stack::Outermost::Here here(g_calls);
+            g_current = owner;
             if (owner == kCore)
             {
                 fn(context);
@@ -303,7 +308,7 @@ namespace wxl::runtime::owners
         if (!o) return;
         const DWORD mainThread = g_mainThread.load(std::memory_order_acquire);
         const bool  elsewhere  = mainThread && GetCurrentThreadId() != mainThread;
-        if (elsewhere || g_held)
+        if (elsewhere || Held())
         {
             if (!o->running.exchange(false)) return;
             o->late.store(elsewhere ? kLateThread : kLateHeld, std::memory_order_release);
@@ -325,14 +330,21 @@ namespace wxl::runtime::owners
         WLOG_INFO("extensions: '%s' ends; %s", o->name.c_str(), held.c_str());
     }
 
-    Holding::Holding(const char* why) : before_(g_held) { g_held = why; }
-    Holding::~Holding() { g_held = before_; }
-    const char* Held() { return g_held; }
+    Holding::Holding(const char* why) : first_(!g_holding.Stands())
+    {
+        if (first_) g_holding = stack::Noted(place_), g_held = why;
+    }
+    Holding::~Holding()
+    {
+        if (first_) g_holding = {};
+    }
+    const char* Held() { return g_holding.Stands() ? g_held : nullptr; }
 
     bool RefusedHere(const char* call)
     {
-        if (!g_held) return false;
-        WLOG_WARN("%s called by '%s' %s: refused", call, Name(Current()), g_held);
+        const char* const why = Held();
+        if (!why) return false;
+        WLOG_WARN("%s called by '%s' %s: refused", call, Name(Current()), why);
         return true;
     }
 

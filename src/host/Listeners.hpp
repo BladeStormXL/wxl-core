@@ -11,6 +11,7 @@
 #pragma once
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
 #include "runtime/Owners.hpp"
 
@@ -112,7 +113,14 @@ namespace wxl::host
         template <class Call>
         void Walk(const runtime::owners::Id* only, const char* what, Call& call)
         {
-            ++depth_;
+            TellEach(only, what, call);
+            Sweep();
+        }
+
+        template <class Call>
+        void TellEach(const runtime::owners::Id* only, const char* what, Call& call)
+        {
+            const stack::Outermost::Here walk(walk_);
             const size_t count = list_.size(); // one added meanwhile hears the next notice; nothing is erased meanwhile
             for (size_t i = 0; i < count; ++i)
             {
@@ -123,7 +131,7 @@ namespace wxl::host
                     const One* one;
                     Call*      call;
                 } context{ &one, &call };
-                Tell(
+                host::Tell(
                     one.owner, what,
                     [](void* p) {
                         const auto* c = static_cast<const Context*>(p);
@@ -131,16 +139,14 @@ namespace wxl::host
                     },
                     &context);
             }
-            --depth_;
-            Sweep();
         }
 
         void Sweep()
         {
-            if (!depth_) std::erase_if(list_, [](const One& one) { return !one.live; });
+            if (!walk_.Stands()) std::erase_if(list_, [](const One& one) { return !one.live; });
         }
 
-        std::deque<One> list_;
-        int             depth_ = 0;
+        std::deque<One>  list_;
+        stack::Outermost walk_; ///< a notice being told, unless a script error jumped over it
     };
 }

@@ -108,10 +108,14 @@ namespace
         }
     }
 
-    /// Once in every frame, login screen included: OnUpdate, each handler under its owner's guard.
+    /// Once in every frame, login screen included: OnUpdate, each handler under its owner's guard. A frame is nobody's: what runs here is
+    /// the core's own, also where a script error jumped over the call that said otherwise. One may begin while a script runs, whose
+    /// caller goes on as itself afterwards.
     void OnFrame()
     {
         if (g_unloaded) return;
+        const wxl::runtime::owners::Id before = wxl::runtime::owners::Current();
+        wxl::runtime::owners::Resume(wxl::runtime::owners::kCore);
         wxl::runtime::owners::TakeBackLate();
         wxl::host::ScriptFrame();
         wxl::host::DrawingFrame();
@@ -130,6 +134,7 @@ namespace
         g_lastFrame    = now.QuadPart;
         const ev::UpdateArgs args{ dt, GetTickCount() };
         ev::Emit<ev::Event::OnUpdate>(args);
+        wxl::runtime::owners::Resume(before);
     }
 }
 

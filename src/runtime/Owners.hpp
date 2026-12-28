@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/Standing.hpp"
 #include "wxl/abi/Common.h"
 
 #include <cstddef>
@@ -32,11 +33,11 @@ namespace wxl::runtime::owners
     /// Whether the owner's code is still called. The core always is.
     bool Running(Id owner);
 
-    /// Whose code is innermost on this thread's stack; kCore outside any extension.
+    /// Whose code is innermost on this thread's stack; kCore outside any extension, also after a script error jumped over every Call.
     Id Current();
 
     /// Says whose code is innermost again, for a host whose client left a Call by a jump (a script error raised from
-    /// inside the owner's code, over the guard): `owner` is what Current answered before that Call.
+    /// inside the owner's code, over the guard): `owner` is what Current answered before that Call. It holds while a Call stands.
     void Resume(Id owner);
 
     /// Runs fn(context) as `owner`'s code, under a guard that catches any fault or exception leaving
@@ -112,10 +113,11 @@ namespace wxl::runtime::owners
         Holding& operator=(const Holding&) = delete;
 
     private:
-        const char* before_;
+        stack::Place place_;
+        const bool   first_;
     };
 
-    /// What the innermost Holding of the calling thread says; null for none.
+    /// What the outermost Holding of the calling thread says; null for none, and for one that a script error jumped over.
     const char* Held();
 
     /// For a call that a Holding refuses and another thread may make: whether there is one here, and then a line of the log.
