@@ -184,6 +184,10 @@ if(NOT WXL_ARCH STREQUAL "x86")
         wxl_add_extension(wxl-test-drawn
             SOURCES extensions/host/Drawn.cpp
             OUTPUT_DIRECTORY "${client_built}/wxl-test-drawn")
+        # An extension over any service of the core, told by the test what to do.
+        wxl_add_extension(wxl-test-served
+            SOURCES extensions/host/Served.cpp
+            OUTPUT_DIRECTORY "${client_built}/wxl-test-served")
         wxl_add_extension(wxl-drawing
             SOURCES "${wxl_sdk_examples}/drawing/src/Drawing.cpp"
             OUTPUT_DIRECTORY "${client_built}/wxl-drawing")
@@ -193,7 +197,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
         add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
                          wxl-storage wxl-test-worded wxl-test-filed wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
-                         wxl-test-looked wxl-test-tabled wxl-test-drawn wxl-drawing wxl-test-current)
+                         wxl-test-looked wxl-test-tabled wxl-test-drawn wxl-drawing wxl-test-served wxl-test-current)
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
             "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
@@ -204,7 +208,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless
                      drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-textless
                      drawing-lookless drawing-scaleless drawing-short drawing-none
-                     given)
+                     login login-older login-mouseless given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
                 set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")

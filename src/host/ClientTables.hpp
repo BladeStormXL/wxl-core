@@ -5,7 +5,7 @@
 // the client renames is then renamed here alone; a layout that moves stops the build at the sizes.
 //
 // Every function of every table is called on the main thread, the one that called ext_host_start; from another one
-// the client does nothing and answers 0, null or -1. Two are for any thread: `read` and `exists` of "files", and so
+// the client does nothing and answers 0, null or -1. Three are for any thread: `read`, `exists` and `list` of "files", and so
 // is every function of "progress" and of "rows", two threads at once. The functions given to `set_resolver` and `set_provider` of
 // "files" are called by the client on any thread. What `get` answered works until the call of the closing stage has
 // returned (until ext_host_stop when that stage is never told): the tables are then let go (Release), and each
@@ -131,6 +131,8 @@ extern "C"
         int (*rect)(uint64_t widget, float* left, float* bottom, float* width, float* height);
         float (*scale)(uint64_t widget);
         float (*alpha)(uint64_t widget);
+        // These came after the others: a table of 104 bytes ends before them.
+        uint64_t (*mouse_focus)(void);
     };
 
     /// One method of a type of script objects: the client calls fn(state, user) as a function it registered, with
@@ -169,6 +171,10 @@ extern "C"
         void (*signal_event)(void* state, uint32_t index, int count);
         void (*set_load)(void (*fn)(uint32_t where, int after, const char* toc, const char* addon));
         void (*execute)(const char* source, const char* name);
+        // These three came after the others: a table of 56 bytes ends before them.
+        int (*load_files)(const char* const* files, uint32_t count, const char* addon, uint32_t* failed);
+        int (*set_login_tooltip)(int on);
+        int (*set_login_closing)(void (*fn)(void));
     };
 
     /// An element of an interface file, named by its address: good during the call that gave it and never after.
@@ -231,7 +237,7 @@ extern "C"
     using ext_file_provider = int (*)(const char* name, void (*write)(void* user, const void* bytes, uint32_t size),
                                       void* user);
 
-    /// `set_provider` came after the others: a table of 32 bytes ends before it.
+    /// `set_provider` came after the others: a table of 32 bytes ends before it. So did `list`: one of 40 bytes ends before it.
     struct ext_files_api
     {
         uint32_t struct_size;
@@ -241,6 +247,7 @@ extern "C"
         int (*exists)(const char* name, uint32_t flags);
         void (*set_resolver)(ext_file_resolver fn);
         void (*set_provider)(ext_file_provider fn);
+        int (*list)(const char* folder, void (*fn)(void* user, const char* name, int is_folder), void* user);
     };
 
     /// What `open` of "progress" shows. The texts are UTF-8, copied during the call, 8192 bytes of each at most;
@@ -416,16 +423,17 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
-static_assert(sizeof(ext_widgets_api) == 104 && offsetof(ext_widgets_api, from_script) == 8);
+static_assert(sizeof(ext_widgets_api) == 112 && offsetof(ext_widgets_api, from_script) == 8 && offsetof(ext_widgets_api, mouse_focus) == 104);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
-static_assert(sizeof(ext_interface_api) == 56);
+static_assert(sizeof(ext_interface_api) == 80 && offsetof(ext_interface_api, execute) == 48 && offsetof(ext_interface_api, load_files) == 56 &&
+              offsetof(ext_interface_api, set_login_tooltip) == 64 && offsetof(ext_interface_api, set_login_closing) == 72);
 static_assert(sizeof(ext_xml_api) == 184 && offsetof(ext_xml_api, set_element) == 16 && offsetof(ext_xml_api, name) == 32 &&
               offsetof(ext_xml_api, next) == 80 && offsetof(ext_xml_api, load_template) == 144 &&
               offsetof(ext_xml_api, level_taint) == 152 && offsetof(ext_xml_api, run_with) == 160 &&
               offsetof(ext_xml_api, set_done) == 168 && offsetof(ext_xml_api, moments) == 176);
 static_assert(sizeof(ext_net_api) == 48);
-static_assert(sizeof(ext_files_api) == 40 && offsetof(ext_files_api, set_resolver) == 24 &&
-              offsetof(ext_files_api, set_provider) == 32);
+static_assert(sizeof(ext_files_api) == 48 && offsetof(ext_files_api, set_resolver) == 24 &&
+              offsetof(ext_files_api, set_provider) == 32 && offsetof(ext_files_api, list) == 40);
 static_assert(sizeof(ext_progress_desc) == 40 && offsetof(ext_progress_desc, total) == 32);
 static_assert(sizeof(ext_progress_api) == 40 && offsetof(ext_progress_api, close) == 32);
 static_assert(sizeof(ext_look_choice) == 8 && offsetof(ext_look_choice, choice) == 4);
@@ -562,15 +570,17 @@ namespace wxl::host::client
         g_host      = api;
         // Taken without its last six functions too: lua::HasKept and lua::HasGlobals say which.
         g_lua       = Get<ext_lua_api>("lua", kLuaVersion, offsetof(ext_lua_api, keep_function));
-        g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion);
+        // Taken without its last function too: widgets::HasMouse says so.
+        g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion, offsetof(ext_widgets_api, mouse_focus));
         g_objects   = Get<ext_objects_api>("objects", kObjectsVersion);
-        g_interface = Get<ext_interface_api>("interface", kInterfaceVersion);
+        // Taken without its last three functions too: ui::HasLogin says so.
+        g_interface = Get<ext_interface_api>("interface", kInterfaceVersion, offsetof(ext_interface_api, load_files));
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
-        // Taken without its last function too: HasProvider says which.
+        // Taken without its last two functions too: files::HasProvider and files::HasList say which.
         g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
         g_rows.store(Get<ext_rows_api>("rows", kRowsVersion), std::memory_order_release);
@@ -1131,17 +1141,30 @@ namespace wxl::host::client
             const Into into;
             return g_widgets->alpha(widget);
         }
+
+        /// Whether this client's table has MouseFocus.
+        inline bool HasMouse() { return g_widgets && g_widgets->struct_size >= offsetof(ext_widgets_api, mouse_focus) + sizeof g_widgets->mouse_focus; }
+        /// The frame under the mouse, 0 for none.
+        inline uint64_t MouseFocus()
+        {
+            if (!HasMouse()) return 0;
+            const Into into;
+            return g_widgets->mouse_focus();
+        }
     }
 
     namespace ui
     {
         /// The values of `where`, the same as the wxl.interface service's.
         constexpr uint32_t kGlue = 1, kGame = 2, kAddon = 4;
+        /// The most files of one LoadFiles.
+        constexpr uint32_t kFilesMost = 1024;
 
         namespace detail
         {
             inline void (*g_eventNames)(uint32_t where, const char* const** names, uint32_t* count) = nullptr;
             inline void (*g_load)(uint32_t where, int after, const char* toc, const char* addon)    = nullptr;
+            inline void (*g_loginClosing)()                                                         = nullptr;
 
             inline void OnEventNames(uint32_t where, const char* const** names, uint32_t* count)
             {
@@ -1152,6 +1175,11 @@ namespace wxl::host::client
             {
                 const Back back;
                 if (g_load) g_load(where, after, toc, addon);
+            }
+            inline void OnLoginClosing()
+            {
+                const Back back;
+                if (g_loginClosing) g_loginClosing();
             }
         }
 
@@ -1208,6 +1236,37 @@ namespace wxl::host::client
             if (!g_interface) return;
             const Into into;
             g_interface->execute(source, name);
+        }
+
+        /// Whether this client's table has the three functions below: they came together.
+        inline bool HasLogin()
+        {
+            return g_interface && g_interface->struct_size >= offsetof(ext_interface_api, set_login_closing) + sizeof g_interface->set_login_closing;
+        }
+        /// The files at once, in this order, from the archives alone and as the client's own code: 1 when they were gone through,
+        /// `failed` then being how many did not load; 0, with nothing written, when this client cannot do it here and now. The
+        /// scripts of the files run inside, and may come back in here. The client copies the names.
+        inline int LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
+        {
+            if (!HasLogin()) return 0;
+            const Into into;
+            return g_interface->load_files(files, count, addon, failed);
+        }
+        /// Whether the login screens have the type of the tooltips, from their next load on.
+        inline int SetLoginTooltip(bool on)
+        {
+            if (!HasLogin()) return 0;
+            const Into into;
+            return g_interface->set_login_tooltip(on ? 1 : 0);
+        }
+        /// `fn` is called when the login screens are about to end, for the game or a reload, with all of them still there; as the
+        /// client's own code. Not when the client closes. Null: none.
+        inline void SetLoginClosing(void (*fn)())
+        {
+            if (!HasLogin()) return;
+            detail::g_loginClosing = fn;
+            const Into into;
+            g_interface->set_login_closing(fn ? &detail::OnLoginClosing : nullptr);
         }
     }
 
@@ -1475,6 +1534,8 @@ namespace wxl::host::client
 
         /// For Read and Exists: the file of this very name, the resolver of names not asked.
         constexpr uint32_t kRaw = 1;
+        /// For Read: the archives and the folders the client opened as such, never a loose file nor what a provider has.
+        constexpr uint32_t kArchives = 2;
         /// The size of `other` in a resolver of names.
         constexpr uint32_t kNameSize = 260;
 
@@ -1492,6 +1553,18 @@ namespace wxl::host::client
             /// the one in place is forgotten.
             inline std::atomic<ext_file_resolver> g_resolver{ nullptr };
             inline std::atomic<int (*)(const char* name, const Writer* writer)> g_provider{ nullptr };
+
+            struct Listing
+            {
+                void (*fn)(void* user, const char* name, int isFolder);
+                void* user;
+            };
+            inline void OnName(void* user, const char* name, int isFolder)
+            {
+                const Back  back;
+                const auto* listing = static_cast<const Listing*>(user);
+                listing->fn(listing->user, name, isFolder);
+            }
 
             inline void OnWrite(void* user, const void* bytes, uint32_t size)
             {
@@ -1546,6 +1619,18 @@ namespace wxl::host::client
                 g_files->set_resolver(fn ? &detail::OnResolve : nullptr);
             }
             if (!fn) detail::g_resolver.store(nullptr, std::memory_order_release);
+        }
+
+        /// Whether this client's table has List.
+        inline bool HasList() { return g_files && g_files->struct_size >= offsetof(ext_files_api, list) + sizeof g_files->list; }
+        /// The names right inside `folder`, "" for the top one, of the archives and of the folders opened as such. 0 for a folder the
+        /// client does not take. `fn` runs while the client reads: it calls no function of the client.
+        inline int List(const char* folder, void (*fn)(void* user, const char* name, int isFolder), void* user)
+        {
+            if (!HasList()) return 0;
+            const detail::Listing listing{ fn, user };
+            const Into            into;
+            return g_files->list(folder, &detail::OnName, const_cast<detail::Listing*>(&listing));
         }
 
         /// Whether this client's table has SetProvider.

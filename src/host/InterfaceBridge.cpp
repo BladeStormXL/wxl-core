@@ -12,16 +12,24 @@
 // the outer protected call, over the client's function that sets the taint aside, and the protected call puts the
 // taint back as it found it. The frames it crosses hold no object with a destructor, and the current owner is not
 // changed where the name is pushed.
+//
+// Files. LoadFiles goes to the client as it comes, with the taint in place: the client refuses it while an addon's code runs, and
+// the host does not set that aside. The files may end the extension that asked: nothing of its memory is read once the client has
+// the names, and `failed` is written by the call that is still its own.
 
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
 #include "host/ClientTables.hpp"
+#include "host/Listeners.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
 
+#include <cstddef>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -30,7 +38,8 @@ namespace
     namespace iface  = wxl::runtime::iface;
     namespace owners = wxl::runtime::owners;
 
-    static_assert(ui::kGlue == WXL_INTERFACE_GLUE && ui::kGame == WXL_INTERFACE_GAME && ui::kAddon == WXL_INTERFACE_ADDON);
+    static_assert(ui::kGlue == WXL_INTERFACE_GLUE && ui::kGame == WXL_INTERFACE_GAME && ui::kAddon == WXL_INTERFACE_ADDON &&
+                  ui::kFilesMost == WXL_INTERFACE_MAX_FILES);
 
     /// One Signal in progress; a Signal made from inside another has its own.
     struct Raising
@@ -171,6 +180,52 @@ namespace
         }
         iface::Load(where, after ? WXL_INTERFACE_AFTER_LOAD : WXL_INTERFACE_BEFORE_LOAD, toc, addon);
     }
+
+    // ---- the files of the login screens, and their end -----------------------------------------------------------
+
+    wxl::host::Listeners<WXL_InterfaceCloseFn> g_closing;
+
+    /// Whether the caller may go on: the main thread, an extension that runs.
+    bool May(const char* what)
+    {
+        if (iface::IsMainThread()) return owners::Running(owners::Current());
+        WLOG_WARN("interface: %s called by '%s' off the main thread: refused", what, owners::Name(owners::Current()));
+        return false;
+    }
+
+    int __cdecl LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
+    {
+        if ((count && !files) || count > ui::kFilesMost) return WXL_E_INVALID_ARGUMENT;
+        if (!May("LoadFiles")) return WXL_E_DENIED;
+        std::vector<std::string> names;
+        names.reserve(count);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (!files[i]) return WXL_E_INVALID_ARGUMENT;
+            names.emplace_back(files[i]);
+        }
+        std::vector<const char*> list;
+        list.reserve(count);
+        for (const std::string& name : names) list.push_back(name.c_str());
+        const std::string owned = addon ? addon : "";
+        uint32_t          left  = 0;
+        if (!ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left)) return WXL_E_DENIED;
+        if (failed) *failed = left;
+        return WXL_OK;
+    }
+
+    int __cdecl OnClose(uint32_t where, WXL_InterfaceCloseFn handler, void* user)
+    {
+        if (!handler || where != WXL_INTERFACE_GLUE) return WXL_E_INVALID_ARGUMENT;
+        if (!May("OnClose")) return WXL_E_DENIED;
+        g_closing.Add(owners::Current(), handler, user);
+        return WXL_OK;
+    }
+
+    void OnLoginClosing()
+    {
+        g_closing.Each("WXL_InterfaceCloseFn", [](WXL_InterfaceCloseFn fn, void* user) { fn(user, WXL_INTERFACE_GLUE); });
+    }
 }
 
 namespace wxl::host
@@ -181,8 +236,17 @@ namespace wxl::host
         iface::Bind(&g_host);
         ui::SetEventNames(&OnEventNames);
         ui::SetLoad(&OnLoad);
-        runtime::extensions::PublishInterface(WXL_INTERFACE_API_NAME, WXL_INTERFACE_API_VERSION,
-                                              const_cast<WXL_InterfaceApi*>(iface::Api()));
+        // A client from before load_files: the table ends before LoadFiles, as that of the 32-bit core does.
+        static WXL_InterfaceApi table = *iface::Api();
+        if (ui::HasLogin())
+        {
+            table.structSize = sizeof table;
+            table.LoadFiles  = &LoadFiles;
+            table.OnClose    = &OnClose;
+            ui::SetLoginClosing(&OnLoginClosing);
+            owners::OnDisable("interface close handlers", [](owners::Id owner) { return g_closing.Drop(owner); });
+        }
+        runtime::extensions::PublishInterface(WXL_INTERFACE_API_NAME, WXL_INTERFACE_API_VERSION, &table);
         return true;
     }
 
@@ -190,6 +254,8 @@ namespace wxl::host
     {
         ui::SetEventNames(nullptr);
         ui::SetLoad(nullptr);
+        ui::SetLoginClosing(nullptr);
+        g_closing.Clear();
         iface::Bind(nullptr);
     }
 }

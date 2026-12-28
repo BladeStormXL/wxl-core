@@ -581,8 +581,9 @@ namespace wxl::runtime::script
             g_host->ObjectRelease(object);
         }
 
+        /// It ends before MouseFocus: a host whose client tells it publishes a longer one.
         const WXL_ScriptApi g_api = {
-            sizeof(WXL_ScriptApi), WXL_SCRIPT_API_VERSION, &ApiAddFunction,   &ApiCount,       &ApiType,
+            offsetof(WXL_ScriptApi, MouseFocus), WXL_SCRIPT_API_VERSION, &ApiAddFunction,   &ApiCount,       &ApiType,
             &ApiNumber,            &ApiBool,               &ApiText,          &ApiWidget,      &ApiFunction,
             &ApiSecure,            &ApiState,              &ApiReturn,        &ApiFail,        &ApiWidgetAlive,
             &ApiWidgetType,        &ApiWidgetIs,           &ApiWidgetName,    &ApiWidgetParent, &ApiWidgetShown,
@@ -590,6 +591,7 @@ namespace wxl::runtime::script
             &ApiFunctionCall,      &ApiFunctionDrop,       &ApiObjectType,    &ApiObjectNew,   &ApiObject,
             &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease, &ApiFunctionIs,
             &ApiFunctionForward,  &ApiGlobalText,          &ApiFunctionCallOwn,
+            nullptr,               nullptr,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.

@@ -104,7 +104,7 @@ namespace harness
         static const files::Client client = { &FakeOpen, &FakeSize, &FakeRead, &FakeClose };
         files::Use(&client);
         const WXL_FilesApi* const api = files::Api();
-        CHECK(api->structSize == sizeof(WXL_FilesApi) && api->apiVersion == WXL_FILES_API_VERSION);
+        CHECK(api->structSize == offsetof(WXL_FilesApi, List) && !api->List && !api->ReadArchived && api->apiVersion == WXL_FILES_API_VERSION);
         Got                got;
         const WXL_ByteSink sink{ &got, &SinkWrite };
         FakeFile           file = File(std::string("WDBC\0\1\2", 7));

@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The functions several extensions gave for one notice of the client: each is told, in the order they were added.
+//
+// The client tells one function, and its scripts are then the extensions' to use. So each function runs in three layers: the
+// taint set aside, so that what one extension read does not stay for the next; the client's protected call, so that a script error
+// one lets out ends there and not in the client, over those that were still to be told; the owners' guard, so that a fault stops
+// that extension alone. The frames a script error crosses hold no object with a destructor.
+//
+// A function may add one, which hears the next notice, and end any extension, which is then called no more. Notices nest.
+
+#pragma once
+
+#include "common/Log.hpp"
+#include "host/ClientTables.hpp"
+#include "runtime/Owners.hpp"
+
+#include <deque>
+
+namespace wxl::host
+{
+    /// Runs fn(context) as `owner`'s code, called by the client. False: it did not return, for a script error or a fault, and
+    /// the log says so. On the main thread, where the client takes calls.
+    inline bool Tell(runtime::owners::Id owner, const char* what, void (*fn)(void* context), void* context)
+    {
+        namespace lua    = client::lua;
+        namespace owners = runtime::owners;
+        struct Telling
+        {
+            owners::Id  owner;
+            const char* what;
+            void (*fn)(void*);
+            void* context;
+            bool  returned;
+        };
+        Telling t{ owner, what, fn, context, false };
+        if (!lua::State()) return owners::Call(owner, what, fn, context);
+        lua::AsOwn(
+            [](void* p) {
+                auto* const       t      = static_cast<Telling*>(p);
+                void* const       state  = lua::State();
+                const int         top    = lua::Top(state);
+                const owners::Id  before = owners::Current();
+                const auto        inside = [](void*, void* q) {
+                    auto* const c = static_cast<Telling*>(q);
+                    c->returned   = owners::Call(c->owner, c->what, c->fn, c->context);
+                    return 0;
+                };
+                if (lua::Protect(state, 0, inside, t) < 0)
+                {
+                    owners::Resume(before);
+                    const char* const message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
+                    WLOG_WARN("%s: '%s' let a script error out: %s", t->what, owners::Name(t->owner), message ? message : "?");
+                }
+                lua::SetTop(state, top);
+            },
+            &t);
+        return t.returned;
+    }
+
+    template <class Fn>
+    class Listeners
+    {
+    public:
+        void Add(runtime::owners::Id owner, Fn fn, void* user) { list_.push_back(One{ owner, fn, user, true }); }
+
+        /// Whether one is there to be told.
+        bool Any() const
+        {
+            for (const One& one : list_)
+                if (one.live) return true;
+            return false;
+        }
+
+        /// Takes back those of `owner`, from inside a notice too; answers how many.
+        uint32_t Drop(runtime::owners::Id owner)
+        {
+            uint32_t taken = 0;
+            for (One& one : list_)
+                if (one.live && one.owner == owner) one.live = false, ++taken;
+            Sweep();
+            return taken;
+        }
+
+        /// call(fn, user) for each, as its extension's code; `call` keeps nothing that needs a destructor.
+        template <class Call>
+        void Each(const char* what, Call&& call)
+        {
+            ++depth_;
+            const size_t count = list_.size(); // one added meanwhile hears the next notice; nothing is erased meanwhile
+            for (size_t i = 0; i < count; ++i)
+            {
+                const One one = list_[i];
+                if (!one.live || !runtime::owners::Running(one.owner)) continue;
+                struct Context
+                {
+                    const One* one;
+                    Call*      call;
+                } context{ &one, &call };
+                Tell(
+                    one.owner, what,
+                    [](void* p) {
+                        const auto* c = static_cast<const Context*>(p);
+                        (*c->call)(c->one->fn, c->one->user);
+                    },
+                    &context);
+            }
+            --depth_;
+            Sweep();
+        }
+
+        void Clear()
+        {
+            for (One& one : list_) one.live = false;
+            Sweep();
+        }
+
+    private:
+        struct One
+        {
+            runtime::owners::Id owner;
+            Fn                  fn;
+            void*               user;
+            bool                live;
+        };
+
+        void Sweep()
+        {
+            if (!depth_) std::erase_if(list_, [](const One& one) { return !one.live; });
+        }
+
+        std::deque<One> list_;
+        int             depth_ = 0;
+    };
+}

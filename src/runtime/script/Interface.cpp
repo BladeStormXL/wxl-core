@@ -12,6 +12,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -184,8 +185,10 @@ namespace wxl::runtime::iface
             return WXL_OK;
         }
 
+        /// It ends before LoadFiles: a host whose client can load files publishes a longer one.
         const WXL_InterfaceApi g_api = {
-            sizeof(WXL_InterfaceApi), WXL_INTERFACE_API_VERSION, &AddEvent, &EventReady, &Signal, &AddScript, &OnLoad,
+            offsetof(WXL_InterfaceApi, LoadFiles), WXL_INTERFACE_API_VERSION, &AddEvent, &EventReady, &Signal, &AddScript, &OnLoad,
+            nullptr, nullptr,
         };
 
         uint32_t TakeBack(owners::Id owner)

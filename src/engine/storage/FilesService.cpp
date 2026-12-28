@@ -23,6 +23,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <new>
 #include <vector>
 
@@ -107,7 +108,8 @@ namespace wxl::storage::files
             return owners::Call(owner, "WXL_ByteSink::Write", &Write, &w) ? WXL_OK : WXL_E_DENIED;
         }
 
-        const WXL_FilesApi g_api = { sizeof(WXL_FilesApi), WXL_FILES_API_VERSION, &Read };
+        /// It ends before List: this client lists no folder.
+        const WXL_FilesApi g_api = { offsetof(WXL_FilesApi, List), WXL_FILES_API_VERSION, &Read, nullptr, nullptr };
     }
 
     const WXL_FilesApi* Api() { return &g_api; }

@@ -138,7 +138,7 @@ namespace
         WXL_InterfaceEvent event = 7;
         const std::string longest(WXL_INTERFACE_MAX_EVENT_NAME, 'A');
         const std::string tooLong(WXL_INTERFACE_MAX_EVENT_NAME + 1, 'A');
-        CHECK(Api()->structSize == sizeof(WXL_InterfaceApi) && Api()->apiVersion == WXL_INTERFACE_API_VERSION);
+        CHECK(Api()->structSize == offsetof(WXL_InterfaceApi, LoadFiles) && !Api()->LoadFiles && !Api()->OnClose && Api()->apiVersion == WXL_INTERFACE_API_VERSION);
         CHECK(Api()->AddEvent(nullptr, WXL_INTERFACE_GAME, &event) == WXL_E_INVALID_ARGUMENT && event == 0);
         CHECK(Api()->AddEvent("", WXL_INTERFACE_GAME, &event) == WXL_E_INVALID_ARGUMENT);
         CHECK(Api()->AddEvent(tooLong.c_str(), WXL_INTERFACE_GAME, &event) == WXL_E_INVALID_ARGUMENT);

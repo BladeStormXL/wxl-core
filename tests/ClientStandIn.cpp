@@ -60,6 +60,9 @@
 //            set_animation, set_group_end, set_text, set_look, set_scale: what is there is served, the animations and the ends of
 //            groups together or not at all
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
+//   login    the files, the end and the tooltips of the login screens, a folder of the archives, the frame under the mouse
+//   login-older, login-mouseless  a client whose "interface", "files" and "widgets" tables end before those, and one whose
+//            "widgets" table alone does
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -572,9 +575,12 @@ namespace
         const WidgetObject* object = WidgetOf(widget);
         return object ? object->alpha : 0;
     }
+    uint64_t g_mouseOn = 0;
+    int      g_mouseAsked = 0;
+    uint64_t WidgetMouse() { return ++g_mouseAsked, WidgetOf(g_mouseOn) ? g_mouseOn : 0; }
     ext_widgets_api g_widgets = { sizeof(ext_widgets_api), 1, &WidgetFromScript, &WidgetPush, &WidgetAlive, &WidgetType,
                                   &WidgetIsType, &WidgetName, &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect,
-                                  &WidgetScale, &WidgetAlpha };
+                                  &WidgetScale, &WidgetAlpha, &WidgetMouse };
     bool g_noWidgets = false; ///< a client of before the "widgets" table
 
     // ---- the objects: userdata with methods, ended by a collection the test runs, and when the state is made anew ----
@@ -1323,12 +1329,65 @@ namespace
         else g_globals[name] = StepsTable();
     }
 
+    /// The login screens: up from their first file to the notice of their end. What their files do is the test's.
+    bool g_loginUp = false, g_loadStarts = false;
+    int  g_loginTooltip = 0, g_tooltipSets = 0, g_loadDepth = 0;
+    void (*g_loginClosing)() = nullptr;
+    std::map<std::string, std::function<bool()>> g_loginFiles; ///< by name; whether it loaded
+    std::vector<std::string>                     g_loginLoaded; ///< "NAME|addon", "-" without one
+
+    int LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
+    {
+        if (!g_loginUp || g_loadStarts || g_taint || g_loadDepth == 8 || count > 1024 || (count && !files)) return 0;
+        std::vector<std::string> names;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (!files[i] || _strnicmp(files[i], "Interface\\", 10) || std::strstr(files[i], "..")) return 0;
+            names.push_back(files[i]);
+        }
+        const std::string owner = addon ? addon : "-";
+        uint32_t          wrong = 0;
+        ++g_loadDepth;
+        for (const std::string& name : names)
+        {
+            g_loginLoaded.push_back(name + "|" + owner);
+            const auto found = g_loginFiles.find(name);
+            bool       good  = false;
+            struct Script
+            {
+                std::function<bool()> run;
+                bool*                 good;
+            } script{ found == g_loginFiles.end() ? nullptr : found->second, &good };
+            // A script error stops the file and goes no further.
+            const auto run = [](void*, void* user) {
+                auto* const s = static_cast<Script*>(user);
+                *s->good      = s->run();
+                return 0;
+            };
+            if (script.run && Protect(&g_state, 0, run, &script) < 0) g.stack.pop_back();
+            if (!good) ++wrong;
+        }
+        --g_loadDepth;
+        if (failed) *failed = wrong;
+        return 1;
+    }
+    int SetLoginTooltip(int on) { return ++g_tooltipSets, g_loginTooltip = on, 1; }
+    int SetLoginClosing(void (*fn)()) { return g_loginClosing = fn, 1; }
+    /// The login screens end, for the game or a reload.
+    void EndLogin()
+    {
+        if (!std::exchange(g_loginUp, false) || !g_loginClosing) return;
+        const int answer = Protect(&g_state, 0, [](void*, void*) { AsOwn([](void*) { g_loginClosing(); }, nullptr); return 0; }, nullptr);
+        CHECK(answer == 0); // nothing the core was given lets a script error out
+    }
+
     ext_interface_api g_interface = { sizeof(ext_interface_api), 2, &RegisterFunction, &SetEventNames, &EventIndex,
-                                      &SignalEvent, &SetLoad, &Execute };
+                                      &SignalEvent, &SetLoad, &Execute, &LoadFiles, &SetLoginTooltip, &SetLoginClosing };
 
     /// A script context built again: the event table from the client's names and what the DLL adds, then the load.
     void BuildInterface(uint32_t where, std::vector<const char*> own, const char* toc)
     {
+        EndLogin();
         ++g_contexts;
         g.stack.clear();
         g.base = 0;
@@ -1350,7 +1409,9 @@ namespace
             count = static_cast<uint32_t>(own.size());
         }
         g_events.assign(names, names + count);
+        g_loginUp = g_loadStarts = where == 1;
         if (g_load) g_load(where, 0, toc, nullptr);
+        g_loadStarts = false;
         if (g_load) g_load(where, 1, toc, nullptr);
     }
 
@@ -1579,7 +1640,24 @@ namespace
         return 0;
     }
     int  FileExists(const char* name, uint32_t flags) { return Find(name, flags, nullptr) ? 1 : 0; }
-    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver, &SetProvider };
+    /// The names right inside a folder of the archive; the flag of a folder.
+    int ListArchive(const char* folder, void (*fn)(void*, const char*, int), void* user)
+    {
+        const std::string in = *folder ? std::string(folder) + "\\" : "";
+        if (in.find("..") != std::string::npos || in.find(':') != std::string::npos || *folder == '\\') return 0;
+        std::map<std::string, int> names;
+        for (const auto& [name, bytes] : g_archive)
+        {
+            if (_strnicmp(name.c_str(), in.c_str(), in.size())) continue;
+            const size_t end = name.find('\\', in.size());
+            names[name.substr(in.size(), end == std::string::npos ? end : end - in.size())] = end != std::string::npos;
+        }
+        g_reading = true; // as in a read: nothing of the client is called meanwhile
+        for (const auto& [name, isFolder] : names) fn(user, name.c_str(), isFolder);
+        g_reading = false;
+        return 1;
+    }
+    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver, &SetProvider, &ListArchive };
 
     // ---- the "progress" table: no window is made, each is a record. Any thread, two at once. ----
 
@@ -2618,6 +2696,14 @@ namespace
         }
     }
 
+    /// The tables served from their name alone, with what makes them unusable.
+    struct OtherTable
+    {
+        const void*           table;
+        std::function<void()> poison;
+    };
+    std::map<std::string, OtherTable> g_others;
+
     bool           g_older = false; ///< a client of before: its tables are given whatever the version asked for
     std::map<std::string, uint32_t> g_asked; ///< the version each table was asked with
     const void*    Get(const char* name, uint32_t version)
@@ -2637,6 +2723,8 @@ namespace
         if (!std::strcmp(name, "xml")) table = &g_xmlApi, has = g_xmlApi.version;
         if (!std::strcmp(name, "rows")) table = &g_rowsApi, has = g_rowsApi.version;
         if (!std::strcmp(name, "drawing") && g_draws) table = &g_drawingApi, has = g_drawingApi.now.version;
+        if (const auto other = g_others.find(name); other != g_others.end())
+            table = other->second.table, has = static_cast<const uint32_t*>(table)[1];
         return g_older || version == has ? table : nullptr;
     }
     ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
@@ -2649,8 +2737,14 @@ namespace
         auto** slots = reinterpret_cast<void (**)()>(reinterpret_cast<char*>(&table) + 8);
         for (size_t i = 0; i < (sizeof(Table) - 8) / sizeof(void*); ++i) slots[i] = &Trap;
     }
+    template <class Table>
+    void Serve(const char* name, Table& table)
+    {
+        g_others[name] = OtherTable{ &table, [&table] { Poison(table); } };
+    }
     void PoisonTables()
     {
+        for (const auto& [name, other] : g_others) other.poison();
         Poison(g_lua);
         Poison(g_interface);
         Poison(g_net);
@@ -7177,6 +7271,8 @@ namespace
     }
 }
 
+#include "tests/ClientLogin.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7185,7 +7281,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7308,6 +7404,9 @@ int main(int argc, char** argv)
     else if (mode == "drawing-scaleless") DrawingFirst(offsetof(ext_drawing_api, set_scale));
     else if (mode == "drawing-short") DrawingNone(true);
     else if (mode == "drawing-none") DrawingNone(false);
+    else if (mode == "login") Login();
+    else if (mode == "login-older") LoginOlder(true);
+    else if (mode == "login-mouseless") LoginOlder(false);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

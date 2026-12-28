@@ -31,6 +31,9 @@
 // it, but the read must not run inside AsOwn, where no taint rises. The results are pushed after the read, under that
 // taint. A client without get_global puts the taint back as found: Host::Global is null there and no text is given.
 //
+// The tooltips of the login screens are the client's own, given or not at their next load. The host keeps who asked for them, and
+// tells the client from its frame when the last of those has ended: an extension can end inside a call the client is in.
+//
 // A client without "widgets", or whose "lua" table ends before forward_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
@@ -40,9 +43,12 @@
 #include "host/ClientTables.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
+#include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <vector>
 
 namespace
 {
@@ -182,6 +188,34 @@ namespace
         return bytes;
     }
 
+    // ---- the mouse, and the tooltips of the login screens ----------------------------------------------------------
+
+    std::vector<owners::Id> g_tooltipAsked;
+    bool                    g_tooltipOn = false; ///< what the client was told
+
+    bool SyncTooltip()
+    {
+        if (g_tooltipOn == !g_tooltipAsked.empty()) return true;
+        if (!ui::SetLoginTooltip(!g_tooltipAsked.empty())) return false;
+        g_tooltipOn = !g_tooltipOn;
+        return true;
+    }
+
+    uint32_t DropTooltip(owners::Id owner) { return static_cast<uint32_t>(std::erase(g_tooltipAsked, owner)); }
+
+    WXL_Widget __cdecl ApiMouseFocus() { return wxl::runtime::iface::IsMainThread() ? widgets::MouseFocus() : 0; }
+
+    int __cdecl ApiLoginTooltip(int on)
+    {
+        const owners::Id owner = owners::Current();
+        if (!wxl::runtime::iface::IsMainThread() || !owners::Running(owner)) return WXL_E_DENIED;
+        DropTooltip(owner);
+        if (on) g_tooltipAsked.push_back(owner);
+        if (SyncTooltip()) return WXL_OK;
+        if (on) DropTooltip(owner);
+        return WXL_E_DENIED;
+    }
+
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
         &WidgetAt,        &Keep,            &lua::IsSecure,    &lua::PushNil,      &lua::PushBoolean, &lua::PushNumber,
@@ -208,12 +242,29 @@ namespace wxl::host
         // then ends before FunctionIs, which is what an extension asks at its start. Its other members are the
         // registry's, and nothing reads the size but the extensions.
         static WXL_ScriptApi table = *script::Api();
-        table.structSize = lua::HasKept() ? sizeof(WXL_ScriptApi) : offsetof(WXL_ScriptApi, FunctionIs);
+        if (!lua::HasKept()) table.structSize = offsetof(WXL_ScriptApi, FunctionIs);
+        // It ends before MouseFocus for a client that has not both, as that of the 32-bit core does.
+        else if (widgets::HasMouse() && ui::HasLogin())
+        {
+            table.structSize   = sizeof table;
+            table.MouseFocus   = &ApiMouseFocus;
+            table.LoginTooltip = &ApiLoginTooltip;
+            owners::OnDisable("requests of login tooltips", &DropTooltip);
+        }
         runtime::extensions::PublishInterface(WXL_SCRIPT_API_NAME, WXL_SCRIPT_API_VERSION, &table);
         return true;
     }
 
-    void WithdrawScript() { script::Bind(nullptr); }
+    void WithdrawScript()
+    {
+        g_tooltipAsked.clear();
+        SyncTooltip();
+        script::Bind(nullptr);
+    }
 
-    void ScriptFrame() { script::Frame(); }
+    void ScriptFrame()
+    {
+        SyncTooltip();
+        script::Frame();
+    }
 }
