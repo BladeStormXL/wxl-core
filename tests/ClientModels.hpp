@@ -10,7 +10,7 @@ namespace
 {
     void Models()
     {
-        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e" }) StageServed(name);
+        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f", "served-g" }) StageServed(name);
         CHECK(g_start(&g_api) == 1);
         const auto* const found = Found<WXL_ScriptApi>(WXL_SCRIPT_API_NAME);
         CHECK(found && found->structSize == sizeof *found);
@@ -119,6 +119,47 @@ namespace
         Frames(1);
         CHECK(!At(lost).outfit && !At(inner).outfit && !At(cleared).outfit && !At(refused).outfit && worn(room) == 50 && worn(both) == 5);
 
+        // ---- the end of the one that dressed a frame leaves no bare body in it ----
+        {
+            const auto     shows  = [&](uint64_t frame) { return At(frame).display; };
+            const uint64_t before = made(), after = made(), others = made(), later = made(), own = made(), beast = made(), script = made();
+            const uint64_t given = made(), dressed = made(), again = made(), bared = made(), failed = made(), gone = made(),
+                           over = made();
+            for (const uint64_t frame : { before, given, dressed, again, bared, failed, gone, over })
+                CHECK(show("served-f", frame, 50) == WXL_OK && wear("served-f", frame, 50) == WXL_OK);
+            // The outfit first; the display of another before it, after it; one the outfit does not dress; one of a script of the client.
+            CHECK(wear("served-f", after, 50) == WXL_OK && show("served-f", after, 50) == WXL_OK);
+            CHECK(show("served-a", others, 50) == WXL_OK && wear("served-f", others, 50) == WXL_OK);
+            CHECK(wear("served-f", later, 50) == WXL_OK && show("served-a", later, 50) == WXL_OK);
+            CHECK(show("served-f", own, 60) == WXL_OK);
+            CHECK(wear("served-f", beast, 50) == WXL_OK && show("served-f", beast, 60) == WXL_OK);
+            CHECK(wear("served-f", script, 50) == WXL_OK);
+            g_widgetObjects[size_t(script - 1)].display = 50;
+            // What is refused, and what is taken off, changes nothing of what is noted.
+            CHECK(show("served-a", failed, 1001) == WXL_E_DENIED && bare("served-f", bared) == WXL_OK && shows(bared) == 50);
+            g_widgetObjects[size_t(gone - 1)].alive   = false;
+            g_widgetObjects[size_t(over - 1)].display = 70; // by a script over one of ours: not told, so it goes too
+            CHECK(kill("served-f").find("taken back: 12 outfits") != std::string::npos && shows(before) == 50 && worn(before) == 50);
+            // Before the frame comes: another display, another outfit. In it, the script of a frame dresses that frame anew.
+            CHECK(show("served-a", given, 50) == WXL_OK && wear("served-a", dressed, 50) == WXL_OK);
+            during(again, [&] { CHECK(wear("served-a", again, 50) == WXL_OK && show("served-a", again, 50) == WXL_OK); });
+            Frames(1);
+            for (const uint64_t frame : { before, after, others, failed, over }) CHECK(shows(frame) == 0 && !At(frame).outfit);
+            for (const uint64_t frame : { later, given, script, bared }) CHECK(shows(frame) == 50 && !At(frame).outfit);
+            CHECK(shows(own) == 60 && shows(beast) == 60 && !At(beast).outfit);
+            CHECK(shows(dressed) == 50 && worn(dressed) == 50 && shows(again) == 50 && worn(again) == 50);
+            const int then = g_modelSets;
+            Frames(2);
+            CHECK(g_modelSets == then);
+            // Emptied by an extension, then filled by a script: it is not ours to empty.
+            CHECK(show("served-g", before, 50) == WXL_OK && wear("served-g", before, 50) == WXL_OK &&
+                  show("served-a", before, 0) == WXL_OK);
+            g_widgetObjects[size_t(before - 1)].display = 50;
+            CHECK(kill("served-g").find("taken back: 1 outfits") != std::string::npos);
+            Frames(1);
+            CHECK(shows(before) == 50 && !At(before).outfit);
+        }
+
         // ---- many frames made and lost, and a reload ----
         g_aliveAsked = 0;
         CHECK(As("served-a", [&] {
@@ -129,7 +170,16 @@ namespace
                 g_widgetObjects.back().alive = false;
             }
         }));
-        CHECK(g_aliveAsked < 3 * 5000);
+        CHECK(g_aliveAsked > 0 && g_aliveAsked < 3 * 5000);
+        g_aliveAsked = 0;
+        CHECK(As("served-a", [&] {
+            for (int i = 0; i < 5000; ++i)
+            {
+                CHECK(api.ModelDisplay(made(), 1) == WXL_OK);
+                g_widgetObjects.back().alive = false;
+            }
+        }));
+        CHECK(g_aliveAsked > 0 && g_aliveAsked < 3 * 5000);
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         const uint64_t game = made();
         CHECK(wear("served-a", game, 20) == WXL_OK && kill("served-a").find("taken back: 1 outfits") != std::string::npos);

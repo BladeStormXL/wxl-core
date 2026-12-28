@@ -281,32 +281,41 @@ namespace
 
     // ---- the models of a window --------------------------------------------------------------------------------------
 
-    /// The outfit of a frame that an extension gave.
-    struct Worn
+    /// The outfit of a frame, or the display it shows, that an extension gave.
+    struct Given
     {
         owners::Id owner;
-        bool       ended;  ///< its extension is gone: to take off
-        uint64_t   serial; ///< of the call that gave it
+        uint32_t   display;
+        uint64_t   serial; ///< of the call that gave it, the two counted together
+        bool       ended;  ///< of an outfit: its extension is gone, to take off
     };
-    std::map<WXL_Widget, Worn> g_worn;
-    uint64_t                   g_wornSerial = 0;
-    bool                       g_wornEnded  = false; ///< one of them is to be taken off
-    constexpr size_t           kWornSweep   = 64;
-    size_t                     g_wornSweepAt = kWornSweep; ///< the count at which those of ended frames are looked for
-
-    void SweepWorn()
+    struct GivenOnes : std::map<WXL_Widget, Given>
     {
-        if (g_worn.size() < g_wornSweepAt) return;
-        std::erase_if(g_worn, [](const auto& one) { return !widgets::Alive(one.first); });
-        g_wornSweepAt = std::max(kWornSweep, g_worn.size() * 2);
-    }
+        static constexpr size_t kSweep  = 64;
+        size_t                  sweepAt = kSweep; ///< the count at which those of ended frames are looked for
 
-    /// Whether the outfit of `frame` is still the one of that call.
-    bool StillWorn(WXL_Widget frame, uint64_t serial)
-    {
-        const auto found = g_worn.find(frame);
-        return found != g_worn.end() && found->second.serial == serial;
-    }
+        void Sweep()
+        {
+            if (size() < sweepAt) return;
+            std::erase_if(*this, [](const auto& one) { return !widgets::Alive(one.first); });
+            sweepAt = std::max(kSweep, size() * 2);
+        }
+        std::optional<Given> Of(WXL_Widget frame) const
+        {
+            const auto found = find(frame);
+            return found == end() ? std::nullopt : std::optional(found->second);
+        }
+        /// Whether what `frame` has is still that of the call.
+        bool Still(WXL_Widget frame, uint64_t serial) const
+        {
+            const auto found = find(frame);
+            return found != end() && found->second.serial == serial;
+        }
+        void Forget() { clear(), sweepAt = kSweep; }
+    };
+    GivenOnes g_worn, g_shown; ///< what a script of the client put in the place of a display is not known: it stays in g_shown
+    uint64_t  g_givenSerial = 0;
+    bool      g_wornEnded   = false; ///< one of them is to be taken off
 
     /// Takes the outfit off. One given meanwhile, by a script the client ran, stays noted.
     bool TakeOff(WXL_Widget frame)
@@ -314,8 +323,31 @@ namespace
         const auto     found  = g_worn.find(frame);
         const uint64_t serial = found == g_worn.end() ? 0 : found->second.serial;
         const bool     done   = widgets::SetModelOutfit(frame, nullptr) != 0;
-        if (done && StillWorn(frame, serial)) g_worn.erase(frame);
+        if (done && g_worn.Still(frame, serial)) g_worn.erase(frame);
         return done;
+    }
+
+    /// Shows a display in the frame, for the current extension; 0 empties it.
+    bool Show(WXL_Widget frame, uint32_t display)
+    {
+        g_shown.Sweep();
+        const uint64_t serial = ++g_givenSerial;
+        const auto     before = g_shown.Of(frame);
+        g_shown[frame]        = Given{ owners::Current(), display, serial, false };
+        const bool done       = widgets::SetModelDisplay(frame, display) != 0;
+        // One given meanwhile, by a script the client ran, stays noted.
+        if (done || !g_shown.Still(frame, serial)) return done;
+        g_shown.erase(frame);
+        if (before) g_shown[frame] = *before;
+        return false;
+    }
+
+    /// Whether the frame would show a bare body without this outfit: the display it dresses is there by an extension, and not by another
+    /// one that gave it after the outfit.
+    bool LeavesBare(WXL_Widget frame, const Given& worn)
+    {
+        const auto shown = g_shown.Of(frame);
+        return shown && shown->display == worn.display && (shown->owner == worn.owner || shown->serial < worn.serial);
     }
 
     uint32_t DropWorn(owners::Id owner)
@@ -335,26 +367,28 @@ namespace
             if (worn.ended) ended.push_back(frame);
         for (const WXL_Widget frame : ended)
         {
-            const auto found = g_worn.find(frame);
-            if (found == g_worn.end() || !found->second.ended) continue;
+            const auto worn = g_worn.Of(frame);
+            if (!worn || !worn->ended) continue;
+            // Emptied first, so no bare body is made. A script that runs inside may give another outfit, which then stays.
+            if (LeavesBare(frame, *worn)) Show(frame, 0);
+            if (!g_worn.Still(frame, worn->serial)) continue;
             // Refused: the frame is gone, or the memory ran out; it is not asked for again.
-            const uint64_t serial = found->second.serial;
-            if (!TakeOff(frame) && StillWorn(frame, serial)) g_worn.erase(frame);
+            if (!TakeOff(frame) && g_worn.Still(frame, worn->serial)) g_worn.erase(frame);
         }
     }
 
     void ForgetWorn()
     {
-        g_worn.clear();
-        g_wornEnded   = false;
-        g_wornSweepAt = kWornSweep;
+        g_worn.Forget();
+        g_shown.Forget();
+        g_wornEnded = false;
     }
 
     bool ModelsAllowed() { return wxl::runtime::iface::IsMainThread() && owners::Running(owners::Current()); }
 
     int __cdecl ApiModelDisplay(WXL_Widget frame, uint32_t display)
     {
-        return ModelsAllowed() && widgets::SetModelDisplay(frame, display) ? WXL_OK : WXL_E_DENIED;
+        return ModelsAllowed() && Show(frame, display) ? WXL_OK : WXL_E_DENIED;
     }
 
     int __cdecl ApiModelOutfit(WXL_Widget frame, const WXL_ModelOutfit* outfit)
@@ -368,15 +402,13 @@ namespace
         };
         std::copy_n(outfit->items, WXL_OUTFIT_ITEMS, asked.items);
 
-        SweepWorn();
-        const uint64_t      serial = ++g_wornSerial;
-        const auto          found  = g_worn.find(frame);
-        std::optional<Worn> before;
-        if (found != g_worn.end()) before = found->second;
-        g_worn[frame] = Worn{ owners::Current(), false, serial };
+        g_worn.Sweep();
+        const uint64_t serial = ++g_givenSerial;
+        auto           before = g_worn.Of(frame);
+        g_worn[frame]         = Given{ owners::Current(), outfit->display, serial, false };
         if (widgets::SetModelOutfit(frame, &asked)) return WXL_OK;
         // The one before stays on the frame, whose extension may have ended inside the call.
-        if (StillWorn(frame, serial))
+        if (g_worn.Still(frame, serial))
         {
             g_worn.erase(frame);
             if (before)
