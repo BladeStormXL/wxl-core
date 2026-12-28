@@ -10,7 +10,8 @@ namespace
 {
     void Models()
     {
-        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f", "served-g" }) StageServed(name);
+        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f", "served-g", "served-h" })
+            StageServed(name);
         CHECK(g_start(&g_api) == 1);
         const auto* const found = Found<WXL_ScriptApi>(WXL_SCRIPT_API_NAME);
         CHECK(found && found->structSize == sizeof *found);
@@ -160,6 +161,55 @@ namespace
             CHECK(shows(before) == 50 && !At(before).outfit);
         }
 
+        // ---- what was given, as each extension sees it, and nothing asked of the client ----
+        {
+            // "display outfit", each with a star when it is the caller's own.
+            const auto given = [&](const char* who, uint64_t frame) {
+                WXL_ModelGiven said  = { sizeof said, 77, 77, 77, 77 };
+                const int      calls = g_modelSets, alive = g_aliveAsked;
+                CHECK(ask(who, [&] { return api.ModelGiven(frame, &said); }) == WXL_OK && g_modelSets == calls && g_aliveAsked == alive);
+                CHECK(said.structSize == sizeof said && said.displayOwn < 2 && said.outfitOwn < 2);
+                return std::to_string(said.display) + (said.displayOwn ? "* " : " ") + std::to_string(said.outfit) +
+                       (said.outfitOwn ? "*" : "");
+            };
+            const uint64_t frame = made(), mixed = made(), swapped = made();
+            CHECK(given("served-a", frame) == "0 0" && given("served-a", plain) == "0 0" && given("served-a", 0) == "0 0");
+            CHECK(show("served-a", frame, 49) == WXL_OK && given("served-a", frame) == "49* 0" && given("served-h", frame) == "49 0");
+            CHECK(wear("served-h", frame, 50) == WXL_OK && given("served-a", frame) == "49* 50" && given("served-h", frame) == "49 50*");
+            // The last one holds; what is refused leaves the one before; a script of the client is not seen.
+            CHECK(show("served-h", frame, 51) == WXL_OK && show("served-a", frame, 1001) == WXL_E_DENIED &&
+                  given("served-a", frame) == "51 50");
+            CHECK(wear("served-a", frame, 52, 9) == WXL_E_DENIED && given("served-h", frame) == "51* 50*");
+            g_widgetObjects[size_t(frame - 1)].display = 60;
+            CHECK(given("served-h", frame) == "51* 50*");
+            // Emptied and taken off, by whoever.
+            CHECK(show("served-a", frame, 0) == WXL_OK && given("served-a", frame) == "0 50" && given("served-h", frame) == "0 50*");
+            CHECK(bare("served-a", frame) == WXL_OK && given("served-h", frame) == "0 0");
+            // From the script that runs inside a call: the new one already.
+            std::string inside;
+            during(swapped, [&] { inside = given("served-h", swapped); });
+            CHECK(show("served-a", swapped, 49) == WXL_OK && inside == "49 0");
+
+            WXL_ModelGiven said = { sizeof said - 1, 77, 77, 77, 77 };
+            CHECK(ask("served-a", [&] { return api.ModelGiven(frame, &said); }) == WXL_E_INVALID_ARGUMENT && said.display == 77);
+            CHECK(ask("served-a", [&] { return api.ModelGiven(frame, nullptr); }) == WXL_E_INVALID_ARGUMENT);
+            struct
+            {
+                WXL_ModelGiven known;
+                uint32_t       later;
+            } more = { { sizeof more, 77, 77, 77, 77 }, 78 };
+            CHECK(ask("served-a", [&] { return api.ModelGiven(frame, &more.known); }) == WXL_OK && !more.known.display && more.later == 78);
+            said.structSize = sizeof said;
+            CHECK(OnThread([&] { CHECK(api.ModelGiven(frame, &said) == WXL_E_DENIED); }) && said.display == 77);
+
+            // The end of one: its own until the frame, then what the frame has.
+            CHECK(show("served-h", mixed, 50) == WXL_OK && wear("served-h", mixed, 50) == WXL_OK &&
+                  show("served-h", swapped, 61) == WXL_OK);
+            CHECK(kill("served-h").find("1 outfits") != std::string::npos && given("served-a", mixed) == "50 50");
+            Frames(1);
+            CHECK(given("served-a", mixed) == "0 0" && given("served-a", swapped) == "61 0");
+        }
+
         // ---- many frames made and lost, and a reload ----
         g_aliveAsked = 0;
         CHECK(As("served-a", [&] {
@@ -181,6 +231,8 @@ namespace
         }));
         CHECK(g_aliveAsked > 0 && g_aliveAsked < 3 * 5000);
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        WXL_ModelGiven kept = { sizeof kept, 0, 0, 0, 0 };
+        CHECK(ask("served-a", [&] { return api.ModelGiven(room, &kept); }) == WXL_OK && !kept.outfit);
         const uint64_t game = made();
         CHECK(wear("served-a", game, 20) == WXL_OK && kill("served-a").find("taken back: 1 outfits") != std::string::npos);
         g_stage(3);
@@ -188,6 +240,7 @@ namespace
         CHECK(worn(game) == 20); // the client takes it off itself
         PoisonTables();
         CHECK(api.ModelDisplay(game, 1) == WXL_E_DENIED && api.ModelOutfit(game, nullptr) == WXL_E_DENIED &&
+              api.ModelGiven(room, &kept) == WXL_OK && !kept.display && !kept.outfit &&
               api.ModelOutfit(game, &longer.known) == WXL_E_DENIED && g_modelSets == last);
         g_stop();
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));

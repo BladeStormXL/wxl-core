@@ -421,6 +421,19 @@ namespace
         return WXL_E_DENIED;
     }
 
+    /// From what is noted alone.
+    int __cdecl ApiModelGiven(WXL_Widget frame, WXL_ModelGiven* given)
+    {
+        if (!ModelsAllowed()) return WXL_E_DENIED;
+        if (!given || given->structSize < offsetof(WXL_ModelGiven, outfitOwn) + sizeof given->outfitOwn) return WXL_E_INVALID_ARGUMENT;
+        const Given shown = g_shown.Of(frame).value_or(Given{}), worn = g_worn.Of(frame).value_or(Given{});
+        given->display    = shown.display;
+        given->displayOwn = shown.display && shown.owner == owners::Current();
+        given->outfit     = worn.display;
+        given->outfitOwn  = worn.display && worn.owner == owners::Current();
+        return WXL_OK;
+    }
+
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
         &WidgetAt,        &Keep,            &lua::IsSecure,    &lua::PushNil,      &lua::PushBoolean, &lua::PushNumber,
@@ -472,6 +485,7 @@ namespace wxl::host
                     {
                         table.ModelDisplay = &ApiModelDisplay;
                         table.ModelOutfit  = &ApiModelOutfit;
+                        table.ModelGiven   = &ApiModelGiven;
                         owners::OnDisable("outfits", &DropWorn);
                     }
                 }
