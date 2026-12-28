@@ -63,6 +63,7 @@ namespace
         wxl::host::WithdrawProgress();
         wxl::host::WithdrawLooks();
         wxl::host::WithdrawDrawing();
+        wxl::host::WithdrawCharacters();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
@@ -107,6 +108,7 @@ namespace
         wxl::runtime::owners::TakeBackLate();
         wxl::host::ScriptFrame();
         wxl::host::DrawingFrame();
+        wxl::host::CharactersFrame();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -148,6 +150,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     // No warning: it is for the clients that draw more than the stock one, and those that use it do without.
     if (!wxl::host::PublishDrawing())
         WLOG_INFO("host: no wxl.drawing: the client lacks a whole \"drawing\" table, or the \"widgets\" or the \"interface\" one");
+    if (!wxl::host::PublishCharacters()) WLOG_INFO("host: no wxl.characters: the client lacks the \"characters\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);

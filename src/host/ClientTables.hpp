@@ -414,9 +414,72 @@ extern "C"
         int (*set_look)(uint64_t widget, uint32_t flags); ///< all of them at once
         int (*set_scale)(uint64_t region, float scale);
     };
+    /// One character of a list, and a list, as "characters" tells them; valid during the call only. The step from one character to
+    /// the next is `character_size`.
+    struct ext_character
+    {
+        uint32_t    struct_size;
+        uint32_t    map;
+        uint64_t    guid;
+        const char* name;
+        uint32_t    zone;
+        uint32_t    guild;
+        uint32_t    flags;
+        uint32_t    customize;
+        uint8_t     race, class_id, sex, level;
+        uint8_t     first_login;
+        uint8_t     look[5];
+        uint8_t     reserved[6];
+    };
+
+    struct ext_character_list
+    {
+        uint32_t             struct_size;
+        uint32_t             state;
+        const ext_character* characters; ///< null when the state has none
+        uint32_t             count;
+        uint32_t             character_size;
+        int32_t              code;
+        uint32_t             region, battlegroup, realm;
+        const char*          account;
+    };
+
+    /// How a request of the character screens ended.
+    struct ext_character_answer
+    {
+        uint32_t    struct_size;
+        uint32_t    what;
+        uint64_t    guid;
+        const char* token;
+        int32_t     code;
+        uint32_t    result;
+    };
+
+    /// The character screens. Every function that sets answers 1, or 0 with nothing changed. The two that are told run as the client's
+    /// own code and must return; what the first one causes is told inside it, eight deep at most. While the second is set no request
+    /// of those screens is made inside it.
+    struct ext_characters_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        int (*set_list)(void (*fn)(const ext_character_list* list));
+        int (*set_order)(const uint64_t* guids, uint32_t count);
+        int (*set_limit)(uint32_t most);
+        int (*set_answer)(int (*fn)(const ext_character_answer* answer));
+        int (*set_creation_look)(const uint8_t* look, uint32_t mask);
+        int (*check_name)(const char* name, uint32_t* code, const char** token);
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
+static_assert(sizeof(ext_character) == 56 && offsetof(ext_character, name) == 16 && offsetof(ext_character, race) == 40 &&
+              offsetof(ext_character, look) == 45);
+static_assert(sizeof(ext_character_list) == 48 && offsetof(ext_character_list, characters) == 8 && offsetof(ext_character_list, code) == 24 &&
+              offsetof(ext_character_list, account) == 40);
+static_assert(sizeof(ext_character_answer) == 32 && offsetof(ext_character_answer, token) == 16 && offsetof(ext_character_answer, result) == 28);
+static_assert(sizeof(ext_characters_api) == 56 && offsetof(ext_characters_api, set_list) == 8 && offsetof(ext_characters_api, set_order) == 16 &&
+              offsetof(ext_characters_api, set_limit) == 24 && offsetof(ext_characters_api, set_answer) == 32 &&
+              offsetof(ext_characters_api, set_creation_look) == 40 && offsetof(ext_characters_api, check_name) == 48);
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
@@ -470,7 +533,7 @@ namespace wxl::host::client
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
-                       kDrawingVersion = 1;
+                       kDrawingVersion = 1, kCharactersVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -515,6 +578,7 @@ namespace wxl::host::client
     inline const ext_xml_api*       g_xml       = nullptr;
     inline const ext_looks_api*     g_looks     = nullptr;
     inline const ext_drawing_api*   g_drawing   = nullptr;
+    inline const ext_characters_api* g_characters = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
@@ -578,6 +642,7 @@ namespace wxl::host::client
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
+        g_characters = Get<ext_characters_api>("characters", kCharactersVersion);
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last two functions too: files::HasProvider and files::HasList say which.
@@ -590,7 +655,7 @@ namespace wxl::host::client
     inline void Release()
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
-        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr;
+        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -1805,6 +1870,78 @@ namespace wxl::host::client
             detail::g_shown = fn;
             const Into into;
             g_looks->set_shown(fn ? &detail::OnShown : nullptr);
+        }
+    }
+
+    namespace characters
+    {
+        /// The states of a list, what was asked and how it ended, the same as the wxl.characters service's.
+        constexpr uint32_t kAsked = 1, kArrived = 2, kFailed = 3, kChanged = 4, kEmptied = 5, kShown = 6;
+        constexpr uint32_t kCreation = 1, kDeletion = 2, kCustomization = 3, kRace = 4, kFaction = 5;
+        constexpr uint32_t kRefused = 0, kDone = 1, kEnded = 2;
+        constexpr uint32_t kMost = 255, kStockLimit = 10, kLookBytes = 5;
+
+        namespace detail
+        {
+            inline void (*g_list)(const ext_character_list* list)       = nullptr;
+            inline int (*g_answer)(const ext_character_answer* answer) = nullptr;
+
+            inline void OnList(const ext_character_list* list)
+            {
+                const Back back;
+                if (g_list) g_list(list);
+            }
+            inline int OnAnswer(const ext_character_answer* answer)
+            {
+                const Back back;
+                return g_answer ? g_answer(answer) : 0;
+            }
+        }
+
+        /// `fn` is told each state of the list. While one is set the event CHARACTER_LIST_UPDATE has an argument. Null: none.
+        inline int SetList(void (*fn)(const ext_character_list* list))
+        {
+            if (!g_characters) return 0;
+            if (fn) detail::g_list = fn;
+            const Into into;
+            return g_characters->set_list(fn ? &detail::OnList : nullptr);
+        }
+        /// `fn` is told the end of each request asked while it is set, and answers whether it shows a refusal. Null: none, and the
+        /// requests that run are forgotten.
+        inline int SetAnswer(int (*fn)(const ext_character_answer* answer))
+        {
+            if (!g_characters) return 0;
+            if (fn) detail::g_answer = fn;
+            const Into into;
+            return g_characters->set_answer(fn ? &detail::OnAnswer : nullptr);
+        }
+        /// These first from the next list on, a count of 0 for the server's order. The client copies them.
+        inline int SetOrder(const uint64_t* guids, uint32_t count)
+        {
+            if (!g_characters) return 0;
+            const Into into;
+            return g_characters->set_order(guids, count);
+        }
+        /// The most characters of a list, kStockLimit to kMost.
+        inline int SetLimit(uint32_t most)
+        {
+            if (!g_characters) return 0;
+            const Into into;
+            return g_characters->set_limit(most);
+        }
+        /// kLookBytes bytes for every creation from now on, those of the bits of `mask`; 0: the stock creation's.
+        inline int SetCreationLook(const uint8_t* look, uint32_t mask)
+        {
+            if (!g_characters) return 0;
+            const Into into;
+            return g_characters->set_creation_look(look, mask);
+        }
+        /// The client's own check; 0, with nothing written, before the first login to a realm.
+        inline int CheckName(const char* name, uint32_t* code, const char** token)
+        {
+            if (!g_characters) return 0;
+            const Into into;
+            return g_characters->check_name(name, code, token);
         }
     }
 

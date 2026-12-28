@@ -60,6 +60,13 @@ namespace wxl::host
     /// Every request is refused from here on. What is still set goes with the client's tables.
     void WithdrawDrawing();
 
+    /// wxl.characters: over the "characters" table. After PublishInterface.
+    bool PublishCharacters();
+    /// Once in a frame, outside of any call of the client: what the extensions that ended had it told or changed.
+    void CharactersFrame();
+    /// The client tells nothing more and every call is refused from here on; the order and the limit stay.
+    void WithdrawCharacters();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

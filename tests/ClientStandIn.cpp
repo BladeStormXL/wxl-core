@@ -63,6 +63,9 @@
 //   login    the files, the end and the tooltips of the login screens, a folder of the archives, the frame under the mouse
 //   login-older, login-mouseless  a client whose "interface", "files" and "widgets" tables end before those, and one whose
 //            "widgets" table alone does
+//   characters  wxl.characters: the states of the list, one inside another, the order, the limit, the answers, the look and the name of
+//            a creation, several extensions on each, their ends
+//   characters-short, characters-none  a client whose "characters" table ends before check_name, one without it: no service
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -7273,6 +7276,8 @@ namespace
 
 #include "tests/ClientLogin.hpp"
 
+#include "tests/ClientCharacters.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7281,7 +7286,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7407,6 +7412,9 @@ int main(int argc, char** argv)
     else if (mode == "login") Login();
     else if (mode == "login-older") LoginOlder(true);
     else if (mode == "login-mouseless") LoginOlder(false);
+    else if (mode == "characters") CharacterScreens();
+    else if (mode == "characters-short") CharacterScreensNone(true);
+    else if (mode == "characters-none") CharacterScreensNone(false);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

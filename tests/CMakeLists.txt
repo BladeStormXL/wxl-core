@@ -208,7 +208,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless
                      drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-textless
                      drawing-lookless drawing-scaleless drawing-short drawing-none
-                     login login-older login-mouseless given)
+                     login login-older login-mouseless characters characters-short characters-none given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
                 set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")
