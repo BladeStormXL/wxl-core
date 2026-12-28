@@ -22,6 +22,7 @@
 #include "host/ClientTables.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Extensions.hpp"
@@ -109,32 +110,34 @@ namespace
     }
 
     /// Once in every frame, login screen included: OnUpdate, each handler under its owner's guard. A frame is nobody's: what runs here is
-    /// the core's own, also where a script error jumped over the call that said otherwise. One may begin while a script runs, whose
-    /// caller goes on as itself afterwards.
+    /// the core's own. One may begin while a script runs, whose caller goes on as itself afterwards, also when a script error jumps over
+    /// the frame.
     void OnFrame()
     {
         if (g_unloaded) return;
         const wxl::runtime::owners::Id before = wxl::runtime::owners::Current();
-        wxl::runtime::owners::Resume(wxl::runtime::owners::kCore);
-        wxl::runtime::owners::TakeBackLate();
-        wxl::host::ScriptFrame();
-        wxl::host::DrawingFrame();
-        wxl::host::CharactersFrame();
-        wxl::host::VariablesFrame();
-        wxl::host::SpellsFrame();
-        wxl::host::ItemsFrame();
-        wxl::host::AmountsFrame();
-        wxl::host::SoundsFrame();
-        wxl::host::AddonsFrame();
-        wxl::host::StagesFrame();
-        LARGE_INTEGER now, frequency;
-        QueryPerformanceCounter(&now);
-        QueryPerformanceFrequency(&frequency);
-        const float dt = g_lastFrame ? float(double(now.QuadPart - g_lastFrame) / double(frequency.QuadPart)) : 0.0f;
-        g_lastFrame    = now.QuadPart;
-        const ev::UpdateArgs args{ dt, GetTickCount() };
-        ev::Emit<ev::Event::OnUpdate>(args);
-        wxl::runtime::owners::Resume(before);
+        const auto frame = [] {
+            wxl::runtime::owners::Resume(wxl::runtime::owners::kCore);
+            wxl::runtime::owners::TakeBackLate();
+            wxl::host::ScriptFrame();
+            wxl::host::DrawingFrame();
+            wxl::host::CharactersFrame();
+            wxl::host::VariablesFrame();
+            wxl::host::SpellsFrame();
+            wxl::host::ItemsFrame();
+            wxl::host::AmountsFrame();
+            wxl::host::SoundsFrame();
+            wxl::host::AddonsFrame();
+            wxl::host::StagesFrame();
+            LARGE_INTEGER now, frequency;
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&frequency);
+            const float dt = g_lastFrame ? float(double(now.QuadPart - g_lastFrame) / double(frequency.QuadPart)) : 0.0f;
+            g_lastFrame    = now.QuadPart;
+            const ev::UpdateArgs args{ dt, GetTickCount() };
+            ev::Emit<ev::Event::OnUpdate>(args);
+        };
+        wxl::stack::Around(frame, [before] { wxl::runtime::owners::Resume(before); });
     }
 }
 

@@ -3,6 +3,7 @@
 #include "runtime/xml/Files.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/xml/Xml.hpp"
@@ -57,14 +58,7 @@ namespace wxl::runtime::xml::files
         bool                     g_registered = false;
         Hearers<WXL_XmlFileFn>   g_files;
         Hearers<WXL_XmlSourceFn> g_sources;
-        struct Entered
-        {
-            const Standing* at;
-            uint64_t        number;
-            Told            told;
-        };
-        std::vector<Entered>     g_calls;      ///< the innermost last
-        uint64_t                 g_number = 0; ///< the last one given to a Standing
+        wxl::stack::Kept<Told>   g_calls; ///< the innermost last
 
         bool Serving() { return g_host && iface::IsMainThread(); }
 
@@ -114,20 +108,22 @@ namespace wxl::runtime::xml::files
             using This = Calling<Fn, Head>;
             This             calling{ &hearer, head, what };
             const owners::Id before = owners::Current();
-            const Standing   standing(told);
             char             error[256];
-            const bool       returned = g_host->Aside(
-                [](void* context) {
-                    const auto* c = static_cast<const This*>(context);
-                    owners::Call(
-                        c->hearer->owner, c->what,
-                        [](void* inner) {
-                            const auto* one = static_cast<const This*>(inner);
-                            one->hearer->fn(one->head);
-                        },
-                        context);
-                },
-                &calling, error, sizeof error);
+            bool             returned = false;
+            g_calls.Around(told, [&](const Told&) {
+                returned = g_host->Aside(
+                    [](void* context) {
+                        const auto* c = static_cast<const This*>(context);
+                        owners::Call(
+                            c->hearer->owner, c->what,
+                            [](void* inner) {
+                                const auto* one = static_cast<const This*>(inner);
+                                one->hearer->fn(one->head);
+                            },
+                            context);
+                    },
+                    &calling, error, sizeof error);
+            });
             if (returned) return;
             owners::Resume(before);
             WLOG_WARN("xml: the function '%s' has for %s '%s' was stopped by a script error: %s", owners::Name(hearer.owner),
@@ -283,24 +279,15 @@ namespace wxl::runtime::xml::files
         return !folders.empty() && isWtf(folders.front());
     }
 
-    Standing::Standing(Told told) : m_number(++g_number) { g_calls.push_back(Entered{ this, m_number, told }); }
-    Standing::~Standing()
+    void Naming(const Told& told, void (*fn)(void*), void* context)
     {
-        while (!g_calls.empty() && g_calls.back().number >= m_number) g_calls.pop_back();
-        m_number = 0;
+        g_calls.Around(told, [&](const Told&) { fn(context); });
     }
 
-    WXL_NOINLINE Told Now()
+    Told Now()
     {
-        // The stack grows down: what stands lies above this, and holds the number it wrote.
-        const char here = 0;
-        while (!g_calls.empty())
-        {
-            const Entered& last = g_calls.back();
-            if (static_cast<const void*>(last.at) > static_cast<const void*>(&here) && last.at->m_number == last.number) return last.told;
-            g_calls.pop_back();
-        }
-        return {};
+        const auto& calls = g_calls.Standing();
+        return calls.empty() ? Told{} : calls.back().second;
     }
     bool CanRead(void* node)
     {
@@ -389,6 +376,5 @@ namespace wxl::runtime::xml::files
         g_host    = nullptr;
         g_files   = {};
         g_sources = {};
-        g_calls.clear();
     }
 }

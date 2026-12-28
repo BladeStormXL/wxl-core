@@ -10,7 +10,7 @@
 //
 // The two clients tell the ends in two ways, and a host uses one (`tellsEnds`). The 32-bit one: a level is over when its
 // template is given back (TemplateReleased) or when its widget has read them all (ObjectLoaded), and the outermost element
-// is made when the last Mark on the stack ends. The 64-bit one says the end of each level (LevelEnded) and of each outermost
+// is made when the last call of Marked ends. The 64-bit one says the end of each level (LevelEnded) and of each outermost
 // load (LoadEnded).
 //
 // An element is read during the call that told it and never after: the client frees the elements of a file at its end, which
@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace wxl::runtime::xml
 {
@@ -130,24 +131,19 @@ namespace wxl::runtime::xml
     void ObjectLoaded(void* object);
     /// The OnLoad of a frame is about to run: the early words that wait are tried again.
     void BeforeOnLoad();
-    /// Stands on the stack of a function of the host around a call of the client's loader: kScope around the making of an
-    /// element and around what runs the OnLoad of a widget, kReading around the reading of one level. They nest, and the words
-    /// at Done run when a scope ends and nothing stands any more. A script error that jumps over the loader ends none of them:
-    /// the next one made, or the end of one further out, finds those that stand no more by their place on the stack and the
-    /// number written there, and drops what they had begun: all that waits when none is left, as LoadEnded(false).
-    class Mark
+    /// What a function of the host calls the client's loader for: Scope the making of an element, and what runs the OnLoad of a
+    /// widget; Reading the reading of one level.
+    enum class Around { Scope, Reading };
+    /// Makes that call, fn(context). They nest, and the words at Done run when a scope ends and none is open any more. After a script
+    /// error that jumped over some, the next one, or the end of one further out, drops what they had begun: all that waits when none
+    /// is left, as LoadEnded(false).
+    void Marked(Around around, void (*fn)(void* context), void* context);
+    template <class F>
+    void Marked(Around around, F&& f)
     {
-    public:
-        enum Kind { kScope, kReading };
-        explicit Mark(Kind kind);
-        ~Mark();
-        Mark(const Mark&)            = delete;
-        Mark& operator=(const Mark&) = delete;
-
-    private:
-        volatile uint64_t m_number;
-        const Kind        m_kind;
-    };
+        using Fn = std::remove_reference_t<F>;
+        Marked(around, [](void* p) { (*static_cast<Fn*>(p))(); }, const_cast<void*>(static_cast<const void*>(&f)));
+    }
     /// The outermost load is over. Whole: the words at Done run. Else nothing of it is kept: its widget was destroyed,
     /// or a script error stopped it. A level left open belongs to an object whose load an error stopped: it is dropped.
     void LoadEnded(bool whole);

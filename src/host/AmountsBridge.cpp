@@ -97,9 +97,10 @@ namespace
     bool Ask(const Asked<Fn>& asked, const char* what, const char* why, Call&& call)
     {
         if (!g_serving || !asked.held || !owners::Running(asked.owner)) return false;
-        const owners::Holding holding(why);
         using Body = std::remove_reference_t<Call>;
-        return wxl::host::Tell(asked.owner, what, [](void* p) { (*static_cast<Body*>(p))(); }, &call);
+        bool returned = false;
+        owners::Hold(why, [&] { returned = wxl::host::Tell(asked.owner, what, [](void* p) { (*static_cast<Body*>(p))(); }, &call); });
+        return returned;
     }
 
     int OnClientText(uint32_t enchantment, const char* name, int32_t value, char* out, uint32_t size)

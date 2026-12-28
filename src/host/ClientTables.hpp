@@ -1301,8 +1301,7 @@ namespace wxl::host::client
             void* const       state = g_lua->state();
             const auto        run   = [&own, fn] { g_lua->as_own(fn ? &detail::OnOwn : nullptr, const_cast<detail::Own*>(&own)); };
             if (!state || g_lua->is_secure(state)) return run();
-            const stack::Outermost::Here aside(detail::g_taintAside);
-            run();
+            detail::g_taintAside.Around([&](bool) { run(); });
         }
 
         /// Whether an AsOwn that is open found a taint and set it aside: an addon's code led here, though IsSecure says nothing of it.

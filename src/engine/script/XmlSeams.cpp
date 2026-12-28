@@ -513,11 +513,12 @@ namespace
             g_origRegionLoad(region, node, status);
             return;
         }
-        const xml::Mark reading(xml::Mark::kReading);
-        void* const     object = static_cast<uint8_t*>(region) + kRegionToObject;
-        xml::LevelBegan(object, ClassOf(object), node);
-        g_origRegionLoad(region, node, status);
-        xml::LevelBase(object, node);
+        xml::Marked(xml::Around::Reading, [=] {
+            void* const object = static_cast<uint8_t*>(region) + kRegionToObject;
+            xml::LevelBegan(object, ClassOf(object), node);
+            g_origRegionLoad(region, node, status);
+            xml::LevelBase(object, node);
+        });
     }
     /// The level of a group or of an animation; the client reads the template inside the call.
     void ObjectLoad(LoadFn original, void* object, void* node, void* status)
@@ -527,9 +528,10 @@ namespace
             original(object, node, status);
             return;
         }
-        const xml::Mark reading(xml::Mark::kReading);
-        xml::LevelBegan(object, ClassOf(object), node);
-        original(object, node, status);
+        xml::Marked(xml::Around::Reading, [=] {
+            xml::LevelBegan(object, ClassOf(object), node);
+            original(object, node, status);
+        });
     }
     void __fastcall GroupLoadDetour(void* o, void*, void* n, void* s) { ObjectLoad(g_origGroupLoad, o, n, s); }
     void __fastcall AnimLoadDetour(void* o, void*, void* n, void* s) { ObjectLoad(g_origAnimLoad, o, n, s); }
@@ -635,10 +637,12 @@ namespace
     void* __cdecl CreateDetour(void* node, void* parent, void* status)
     {
         if (xml::Idle()) return g_origCreate(node, parent, status);
-        const xml::Mark scope(xml::Mark::kScope);
-        void* const     frame = g_origCreate(node, parent, status);
-        // A class whose PostLoadXML does not pass through CSimpleFrame's would leave its levels open: ended here.
-        if (frame) xml::ObjectLoaded(frame);
+        void* frame = nullptr;
+        xml::Marked(xml::Around::Scope, [&] {
+            frame = g_origCreate(node, parent, status);
+            // A class whose PostLoadXML does not pass through CSimpleFrame's would leave its levels open: ended here.
+            if (frame) xml::ObjectLoaded(frame);
+        });
         return frame;
     }
 
@@ -650,10 +654,11 @@ namespace
             original(object, node, status);
             return;
         }
-        const xml::Mark scope(xml::Mark::kScope);
-        xml::ObjectLoaded(object);
-        if (frame) xml::BeforeOnLoad();
-        original(object, node, status);
+        xml::Marked(xml::Around::Scope, [=] {
+            xml::ObjectLoaded(object);
+            if (frame) xml::BeforeOnLoad();
+            original(object, node, status);
+        });
     }
     void __fastcall FramePostDetour(void* o, void*, void* n, void* s) { PostLoad(g_origFramePost, o, n, s, true); }
     void __fastcall TexturePostDetour(void* o, void*, void* n, void* s) { PostLoad(g_origTexturePost, o, n, s, false); }

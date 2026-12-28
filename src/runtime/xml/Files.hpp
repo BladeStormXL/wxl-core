@@ -46,22 +46,10 @@ namespace wxl::runtime::xml::files
         struct Source* source = nullptr;
         void*          word   = nullptr; ///< the registry of the words' own record of the call
     };
-    /// Stands on the stack around one call of an extension's function. A script error that jumps over it ends nothing: the
-    /// one that stands no more is told by its place and by the number written there, and is dropped when the innermost is
-    /// asked for, so what ran around it runs again and nothing names a frame that is gone.
-    class Standing
-    {
-    public:
-        explicit Standing(Told told);
-        ~Standing();
-        Standing(const Standing&)            = delete;
-        Standing& operator=(const Standing&) = delete;
-
-    private:
-        friend Told Now();
-        volatile uint64_t m_number;
-    };
-    /// What the innermost call that stands may name.
+    /// Makes one call of an extension's function, which may name `told` until it is over, by a return or by a script error that jumps
+    /// over it: what ran around it runs again then.
+    void Naming(const Told& told, void (*fn)(void* context), void* context);
+    /// What the innermost call that runs may name.
     Told Now();
     /// Whether the function that runs is one of OnFile and may read the element.
     bool CanRead(void* node);

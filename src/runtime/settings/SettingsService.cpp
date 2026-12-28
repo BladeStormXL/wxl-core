@@ -74,7 +74,7 @@ namespace wxl::runtime::settings
 
         void (*g_declared)(const std::string& ext) = nullptr;
 
-        // While the client refuses its functions (owners::Holding) nothing changes here: a change runs OnSettingChanged of every
+        // While the client refuses its functions (owners::Hold) nothing changes here: a change runs OnSettingChanged of every
         // extension, whose services would all refuse. The reads answer.
 
         int __cdecl ApiDeclare(const WXL_SettingDecl* decls, uint32_t count)

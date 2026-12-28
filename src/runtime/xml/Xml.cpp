@@ -3,6 +3,7 @@
 #include "runtime/xml/Xml.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
 #include "runtime/xml/Files.hpp"
@@ -122,13 +123,14 @@ namespace wxl::runtime::xml
         std::vector<Level>                              g_open;
         std::unordered_map<void*, std::vector<Kept>>    g_whole;
         std::vector<Kept>                               g_done;
-        struct Standing
+        struct Mark
         {
-            const Mark* at;
-            uint64_t    number;
+            uint64_t          number;
+            wxl::stack::Noted at;
+            bool              left = false; ///< a script error jumped over it
         };
-        std::vector<Standing>                           g_marks;       ///< those on the stack, the innermost last
-        uint64_t                                        g_number = 0; ///< the last one given to a Mark
+        std::vector<Mark>                               g_marks;       ///< the calls of Marked, the innermost last
+        uint64_t                                        g_number = 0; ///< the last one given to one of them
         void*                                           g_extra   = nullptr; ///< the object the client reads one more template into, for a word
         std::unordered_set<std::string>                 g_told;
 
@@ -364,9 +366,13 @@ namespace wxl::runtime::xml
         /// Inside the host's Run: the function, as its extension's code under the owners' guard.
         void Enter(void* context)
         {
-            auto* const           call = static_cast<Call*>(context);
-            const files::Standing standing(files::Told{ nullptr, nullptr, call });
-            if (!owners::Call(call->word->owner, call->word->name.c_str(), &Invoke, call)) call->answer = WXL_XML_HANDLED;
+            files::Naming(
+                files::Told{ nullptr, nullptr, context },
+                [](void* p) {
+                    auto* const call = static_cast<Call*>(p);
+                    if (!owners::Call(call->word->owner, call->word->name.c_str(), &Invoke, call)) call->answer = WXL_XML_HANDLED;
+                },
+                context);
         }
 
         /// Runs a word once; what it answered.
@@ -411,7 +417,7 @@ namespace wxl::runtime::xml
 
         void RunDone();
 
-        /// The calls of the host from the Mark number `mark` on were jumped over by a script error: the levels read under
+        /// The calls of Marked from the number `mark` on were jumped over by a script error: the levels read under
         /// them are not told to the end, and their objects are not made. When none of the host stands any more, the load is over
         /// and nothing of it is kept. Inside a load that goes on, a word at Done of a level that was read still waits
         /// with those of that load, as long as its widget lives.
@@ -747,10 +753,9 @@ namespace wxl::runtime::xml
             if (g_host->ObjectIs(object, "Frame")) return 0;
             if (g_host->TemplateLoad)
             {
-                void* const outer = g_extra;
-                g_extra           = object;
-                const int loaded  = g_host->TemplateLoad(call->widget, name);
-                g_extra           = outer;
+                void* const outer  = std::exchange(g_extra, object);
+                int         loaded = 0;
+                wxl::stack::Around([&] { loaded = g_host->TemplateLoad(call->widget, name); }, [outer] { g_extra = outer; });
                 return loaded ? 1 : 0;
             }
             return ExtraLevel(object, call->widget, name, running->taint, 0) ? 1 : 0;
@@ -908,33 +913,35 @@ namespace wxl::runtime::xml
         g_done = std::move(still);
     }
 
-    Mark::Mark(Kind kind) : m_kind(kind)
+    void Marked(Around around, void (*fn)(void*), void* context)
     {
-        // Written first: the place may still hold the number of a call that was jumped over and stood here.
-        m_number        = ++g_number;
-        uint64_t jumped = 0;
-        // The stack grows down: what stands lies above this one, and holds the number it wrote.
-        while (!g_marks.empty() && !(g_marks.back().at > this && g_marks.back().at->m_number == g_marks.back().number))
+        const volatile char place  = 0;
+        const uint64_t      number = ++g_number;
+        uint64_t            jumped = 0;
+        while (!g_marks.empty() && (g_marks.back().left || !g_marks.back().at.Stands()))
         {
             jumped = g_marks.back().number;
             g_marks.pop_back();
         }
         if (jumped) Jumped(jumped);
-        g_marks.push_back(Standing{ this, m_number });
-    }
+        g_marks.push_back(Mark{ number, wxl::stack::Noted(&place) });
 
-    Mark::~Mark()
-    {
+        bool returned = false;
+        wxl::stack::Around([&] { fn(context), returned = true; },
+                           [&] {
+                               for (Mark& mark : g_marks)
+                                   if (!returned && mark.number == number) mark.left = true;
+                           });
+
         size_t at = g_marks.size();
-        while (at > 0 && g_marks[at - 1].number != m_number) --at;
-        m_number = 0;
+        while (at > 0 && g_marks[at - 1].number != number) --at;
         // The interface ended meanwhile: nothing here is its business any more.
         if (at == 0) return;
-        const uint64_t jumped = at < g_marks.size() ? g_marks[at].number : 0;
-        g_marks.resize(at);
+        jumped = at < g_marks.size() ? g_marks[at].number : 0;
+        g_marks.erase(g_marks.begin() + static_cast<ptrdiff_t>(at), g_marks.end());
         if (jumped) Jumped(jumped);
         g_marks.pop_back();
-        if (m_kind == kScope && g_marks.empty() && (!g_done.empty() || !g_open.empty())) RunDone();
+        if (around == Around::Scope && g_marks.empty() && (!g_done.empty() || !g_open.empty())) RunDone();
     }
 
     void LoadEnded(bool whole)

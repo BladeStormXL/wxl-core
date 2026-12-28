@@ -6,6 +6,9 @@
 // one lets out ends there and not in the client, over those that were still to be told; the owners' guard, so that a fault stops
 // that extension alone. The frames a script error crosses hold no object with a destructor.
 //
+// But one raised on another script state, a coroutine kept from before, passes the protected call and jumps further out, over the
+// notice itself: the functions behind that one do not hear this notice.
+//
 // A function may add one, which hears the next notice, and end any extension, which is then called no more. Notices nest.
 
 #pragma once
@@ -113,14 +116,13 @@ namespace wxl::host
         template <class Call>
         void Walk(const runtime::owners::Id* only, const char* what, Call& call)
         {
-            TellEach(only, what, call);
+            walk_.Around([&](bool) { TellEach(only, what, call); });
             Sweep();
         }
 
         template <class Call>
         void TellEach(const runtime::owners::Id* only, const char* what, Call& call)
         {
-            const stack::Outermost::Here walk(walk_);
             const size_t count = list_.size(); // one added meanwhile hears the next notice; nothing is erased meanwhile
             for (size_t i = 0; i < count; ++i)
             {
@@ -147,6 +149,6 @@ namespace wxl::host
         }
 
         std::deque<One>  list_;
-        stack::Outermost walk_; ///< a notice being told, unless a script error jumped over it
+        stack::Outermost walk_; ///< the notices being told
     };
 }

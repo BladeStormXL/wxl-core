@@ -127,15 +127,14 @@ namespace
         list.account            = state.account.c_str();
     }
 
-    void OnClientList(const ext_character_list* told)
+    void TellList(const ext_character_list& told, bool first)
     {
         static int s_states = 0; // of the outermost call that runs
-        if (!told || !g_serving) return;
-        const wxl::stack::Outermost::Here telling(g_telling);
-        if (telling.First())
+        if (first)
         {
             s_states = 0;
-            // A script error jumped over the telling of the first: those behind it are still to be told.
+            // A script error jumped over the telling of the first: those behind it are still to be told. The functions behind the one
+            // that raised it do not hear that one state.
             if (!g_waiting.empty()) g_waiting.pop_front();
         }
         if (++s_states > kStatesMost)
@@ -144,14 +143,19 @@ namespace
                 WLOG_WARN("characters: the list is asked for again and again from inside its own notice: the states after the first %d are not told", kStatesMost);
             return;
         }
-        Keep(*told);
-        if (!telling.First()) return;
+        Keep(told);
+        if (!first) return;
         while (!g_waiting.empty())
         {
             const WXL_CharacterList* const list = &g_waiting.front().list; // one added behind it moves it not
             g_lists.Each("WXL_CharacterListFn", [list](WXL_CharacterListFn fn, void* user) { fn(user, list); });
             g_waiting.pop_front();
         }
+    }
+
+    void OnClientList(const ext_character_list* told)
+    {
+        if (told && g_serving) g_telling.Around([told](bool first) { TellList(*told, first); });
     }
 
     // ---- the answers ---------------------------------------------------------------------------------------------

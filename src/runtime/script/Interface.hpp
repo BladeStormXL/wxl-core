@@ -54,7 +54,7 @@ namespace wxl::runtime::iface
     /// on that thread for certain; without it the thread is known from the first table of names or load on.
     void MainThread();
 
-    /// Why no function of the client is to be called now, for a line of the log: "off the main thread", or what the owners' Holding
+    /// Why no function of the client is to be called now, for a line of the log: "off the main thread", or what the owners' Hold
     /// says. Null when one may be; any thread may while the main one is not known.
     const char* Refusal();
 

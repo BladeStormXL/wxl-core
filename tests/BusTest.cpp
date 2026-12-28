@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // wxl-bus-test.exe: order, connections made or ended mid-walk, releases, subjects, answers, owners.
 
+#include "common/Standing.hpp"
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
 
@@ -40,7 +41,7 @@ namespace
         *static_cast<volatile int*>(nullptr) = 1;
     }
 
-    // A script error jumps over what stands between it and the call that takes it: a walk, a call of an owner, a Holding.
+    // A script error jumps over what stands between it and the call that takes it: a walk, a call of an owner, a Hold.
     jmp_buf g_taken;
     void __cdecl Raise(void*, const void*) { longjmp(g_taken, 1); }
     /// False when `fn` was left by Raise.
@@ -49,6 +50,18 @@ namespace
         if (setjmp(g_taken)) return false;
         fn();
         return true;
+    }
+
+    /// Runs `fn` further in than a buffer nobody wrote: what lay on the stack before may still be read there.
+    volatile char* g_room = nullptr;
+    template <size_t N>
+    WXL_NOINLINE void Covers(void (*fn)())
+    {
+        char room[N];
+        g_room = room;
+        __asm__ volatile("" : : "r"(room) : "memory");
+        fn();
+        __asm__ volatile("" : : "r"(room) : "memory");
     }
 
     WXL_Connection Connect(ev::Event e, int32_t priority, ev::Handler fn, const char* tag, WXL_Handle subject = {},
@@ -202,9 +215,10 @@ int main()
         static bool      s_inside = false;
         const auto       jump = [] {
             owners::Run(owners::Add("raising"), "test", [] {
-                const owners::Holding holding("while it raises");
-                CHECK(owners::Held() && owners::Current() != owners::kCore);
-                ev::EmitRaw(ev::Event::OnDoodadSpawn, &l);
+                owners::Hold("while it raises", [] {
+                    CHECK(owners::Held() && owners::Current() != owners::kCore);
+                    ev::EmitRaw(ev::Event::OnDoodadSpawn, &l);
+                });
             });
         };
         const WXL_Connection raising = Connect(ev::Event::OnDoodadSpawn, 0, &Raise, "");
@@ -214,19 +228,96 @@ int main()
         const WXL_Connection heard = Connect(ev::Event::OnDoodadSpawn, -1, &Mark, "h", {}, &Release);
         CHECK(!Returned(jump) && g_order == "h");
         CHECK(ev::Disconnect(heard) == WXL_OK && g_releases == 1);
-        // One further out goes on: nothing is released inside it, and its owner and its Holding are its own again.
+        // One further out goes on: nothing is released inside it, and its owner and its Hold are its own again.
         static WXL_Connection s_ended;
         s_ended = Connect(ev::Event::OnDoodadSpawn, 1, &Mark, "", {}, &Release);
         Connect(ev::Event::OnSoundPlay, 2, [](void*, const void*) {
             s_inside              = true;
             const owners::Id mine = owners::Current();
-            const owners::Holding holding("while the outer one runs");
-            CHECK(!Returned([] { ev::EmitRaw(ev::Event::OnDoodadSpawn, &l); }) && owners::Current() == mine && owners::Held());
+            owners::Hold("while the outer one runs", [mine] {
+                CHECK(!Returned([] { ev::EmitRaw(ev::Event::OnDoodadSpawn, &l); }) && owners::Current() == mine && owners::Held());
+            });
             CHECK(ev::Disconnect(s_ended) == WXL_OK && g_releases == 1);
         }, "");
         ev::EmitRaw(ev::Event::OnSoundPlay, &l);
         CHECK(s_inside && g_releases == 2 && !owners::Held());
         CHECK(ev::Disconnect(raising) == WXL_OK && !ev::Any(ev::Event::OnDoodadSpawn));
+    }
+
+    // What takes a note back runs once for each call, the innermost first, however it ends.
+    {
+        static std::string s_over;
+        const auto         ends = [](void (*last)()) {
+            wxl::stack::Around([last] { wxl::stack::Around(last, [] { s_over += "i"; }); }, [] { s_over += "o"; });
+        };
+        static void (*s_last)() = nullptr;
+        static auto s_ends      = ends;
+        ends([] { s_over += "r"; });
+        CHECK(s_over == "rio");
+        CHECK(!Returned([] { s_ends([] { Raise(nullptr, nullptr); }); }) && s_over == "rioio");
+        const owners::Id faults = owners::Add("faulting there");
+        CHECK(!owners::Run(faults, "test", [] { s_ends([] { *static_cast<volatile int*>(nullptr) = 1; }); }) && s_over == "rioioio");
+        try
+        {
+            ends([] { throw 1; });
+        }
+        catch (int)
+        {
+            s_over += "c";
+        }
+        CHECK(s_over == "rioioioioc" || (std::printf("over %s\n", s_over.c_str()), false));
+        // A jump inside one that goes on ends that one alone.
+        s_last = [] { CHECK(!Returned([] { s_ends([] { Raise(nullptr, nullptr); }); })); s_over += "l"; };
+        s_over.clear();
+        ends(s_last);
+        CHECK(s_over == "iolio" || (std::printf("over %s\n", s_over.c_str()), false));
+    }
+
+    // Nor is a call that was jumped over taken for an open one from a frame that covers its place with memory it has not written yet.
+    {
+        static const int         l = 0;
+        static bool              s_raises = true;
+        static WXL_Connection    s_self;
+        static wxl::stack::Outermost s_kind;
+        CHECK(!Returned([] { s_kind.Around([](bool) { Raise(nullptr, nullptr); }); }) && !s_kind.Stands());
+        for (const auto covers : { &Covers<512>, &Covers<1024>, &Covers<4096> }) covers([] { CHECK(!s_kind.Stands()); });
+        const auto jump = []
+        {
+            Covers<512>(
+                []
+                { owners::Run(owners::Add("covered"), "test", [] { owners::Hold("while it runs", [] { Raise(nullptr, nullptr); }); }); });
+        };
+        CHECK(!Returned(jump));
+        for (const auto covers : { &Covers<1024>, &Covers<2048>, &Covers<4096> })
+            covers([] { CHECK(owners::Current() == owners::kCore && !owners::Held()); });
+        // The walk is a new one, so what ends in it is not freed under it by a walk inside.
+        s_self = Connect(ev::Event::OnDoodadSpawn, 0, [](void*, const void*) {
+            if (s_raises) Raise(nullptr, nullptr);
+            for (size_t i = 0; i < 2048; ++i) g_room[i] = 0x55;
+            CHECK(ev::Disconnect(s_self) == WXL_OK);
+            ev::EmitRaw(ev::Event::OnObjectDestroy, &l);
+            CHECK(g_releases == 0);
+        }, "", {}, &Release);
+        g_releases = 0;
+        CHECK(!Returned([] { Covers<512>([] { ev::EmitRaw(ev::Event::OnDoodadSpawn, &l); }); }));
+        s_raises = false;
+        Covers<2048>([] { ev::EmitRaw(ev::Event::OnDoodadSpawn, &l); });
+        CHECK(g_releases == 1);
+    }
+
+    // A release left by a script error: those behind it are released the next time.
+    {
+        static WXL_Connection s_one, s_two;
+        static const int      l = 0;
+        const auto            raises = [](void*) { ++g_releases, Raise(nullptr, nullptr); };
+        s_one =
+            Connect(ev::Event::OnDoodadSpawn, 0, [](void*, const void*) { ev::Disconnect(s_one), ev::Disconnect(s_two); }, "", {}, raises);
+        s_two      = Connect(ev::Event::OnDoodadSpawn, 1, &Mark, "", {}, &Release);
+        g_releases = 0;
+        CHECK(!Returned([] { ev::EmitRaw(ev::Event::OnDoodadSpawn, &l); }) && g_releases == 1);
+        CHECK(!ev::Any(ev::Event::OnDoodadSpawn) && ev::Connected(s_one) == WXL_E_EXPIRED && ev::Connected(s_two) == WXL_E_EXPIRED);
+        ev::EmitRaw(ev::Event::OnDoodadSpawn, &l);
+        CHECK(g_releases == 2);
     }
 
     std::printf("%d failure(s)\n", g_failures);

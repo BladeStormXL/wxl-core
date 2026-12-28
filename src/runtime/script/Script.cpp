@@ -60,7 +60,7 @@ namespace wxl::runtime::script
         bool              open  = false; ///< the extension's function is running: the reads answer
         bool              ended = false; ///< its interface ended while it ran: its script state is not touched again
         Call*             outer = nullptr; ///< the call whose function was running when this one's began
-        stack::Noted      noted;           ///< its Run: over once a script error jumped over that
+        stack::Noted      noted;           ///< its Run
         owners::Id        before = owners::kCore; ///< whose code ran when the call was opened
         Outcome           outcome = Outcome::Returned;
         std::vector<Held> results;
@@ -106,16 +106,17 @@ namespace wxl::runtime::script
 
         bool Serving() { return g_host && iface::IsMainThread(); }
 
-        /// What was dropped or released while the client refused its functions (owners::Holding): kept functions by their own
-        /// number, objects once for each release the host is owed. LetGoLate lets them go.
+        /// What was dropped or released while the client refused its functions (owners::Hold): kept functions by their own
+        /// number, objects once for each release the host is owed. Also a function whose last call ended, once it was dropped inside.
         std::vector<uint64_t> g_dropLater, g_releaseLater;
+        void                  LetGoLate();
 
         /// The call whose function runs now, innermost: the only one that answers. A call kept by its function and
         /// used from another function that it reached (through a kept function it called) would read the stack frame
         /// of that other function, so it reads as a call without arguments until the nested one is over.
         Call* g_running = nullptr;
 
-        /// The same, without those a script error jumped over. The host ends such a call where it still can (End).
+        /// The same, without one left behind (common/Standing.hpp).
         Call* Running()
         {
             while (g_running && !g_running->noted.Stands()) g_running = g_running->outer;
@@ -410,17 +411,21 @@ namespace wxl::runtime::script
             // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
             // table of kept functions is held over it.
             ++g_kept[function].running;
-            const int returned = from  ? g_host->Forward(host, &PushArguments, pushing, from->head.state, first)
-                                 : own ? g_host->CallKeptOwn(host, &PushArguments, pushing)
-                                       : g_host->CallKept(host, &PushArguments, pushing);
-            pushing->busy      = false;
-            const auto found   = g_kept.find(function);
-            if (found != g_kept.end() && --found->second.running == 0 && found->second.dropped)
-            {
-                // Dropped while it ran, and not ended with its interface since: let go at the host only now.
-                if (found->second.host && g_host) g_host->Drop(found->second.host);
-                g_kept.erase(found);
-            }
+            int        returned = 0;
+            const auto call     = [&] {
+                returned = from  ? g_host->Forward(host, &PushArguments, pushing, from->head.state, first)
+                           : own ? g_host->CallKeptOwn(host, &PushArguments, pushing)
+                                 : g_host->CallKept(host, &PushArguments, pushing);
+            };
+            // A script error may jump over it: the record and the count are given back then too.
+            const auto over = [&] {
+                pushing->busy    = false;
+                const auto found = g_kept.find(function);
+                // Dropped while it ran: let go at the host only now.
+                if (found != g_kept.end() && --found->second.running == 0 && found->second.dropped) g_dropLater.push_back(function);
+            };
+            stack::Around(call, over);
+            if (!g_dropLater.empty() && Serving()) LetGoLate();
             return returned ? 1 : 0;
         }
 
@@ -761,15 +766,15 @@ namespace wxl::runtime::script
         }
         else
         {
-            const stack::Place place;
-            c->open   = true;
-            c->outer  = Running();
-            c->noted  = stack::Noted(place);
-            g_running = c;
+            const volatile char place    = 0;
+            bool                returned = false;
+            c->open                      = true;
+            c->outer                     = Running();
+            c->noted                     = stack::Noted(&place);
+            g_running                    = c;
             // The entry may be replaced while its function runs: the record keeps the entry, the name does not move.
-            const bool returned = owners::Call(owner, c->entry->name.c_str(), &Invoke, c);
-            c->open             = false;
-            g_running           = c->outer;
+            stack::Around([&] { returned = owners::Call(owner, c->entry->name.c_str(), &Invoke, c); }, [c] { g_running = c->outer; });
+            c->open = false;
             if (!returned)
             {
                 c->outcome = Outcome::Faulted;
@@ -819,7 +824,6 @@ namespace wxl::runtime::script
         {
             // Left by a jump: a script error the function raised by hand, over the owners' guard.
             owners::Resume(call->before);
-            if (g_running == call) g_running = call->outer;
             WLOG_WARN("script: %s raised a script error by hand and was left by a jump: only Fail raises one",
                       call->entry->name.c_str());
         }

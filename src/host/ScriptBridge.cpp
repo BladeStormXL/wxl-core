@@ -285,14 +285,16 @@ namespace
 
     void TellEnds()
     {
-        const wxl::stack::Outermost::Here telling(g_tellingEnds);
-        if (!telling.First()) return;
-        while (!g_ended.empty()) // one may end another
-        {
-            const uint64_t widget = g_ended.front();
-            g_ended.pop_front(); // before it is told: a script error may jump over this, and the rest is told the next time
-            g_ends.Each("WXL_ScriptApi::OnWidgetEnd", [widget](WidgetFn fn, void* user) { fn(user, widget); });
-        }
+        g_tellingEnds.Around([](bool first) {
+            while (first && !g_ended.empty()) // one may end another
+            {
+                const uint64_t widget = g_ended.front();
+                // Before it is told: a script error may jump over this. The other widgets are then told the next time; this one is not
+                // told to the functions behind the one that raised it.
+                g_ended.pop_front();
+                g_ends.Each("WXL_ScriptApi::OnWidgetEnd", [widget](WidgetFn fn, void* user) { fn(user, widget); });
+            }
+        });
     }
 
     void OnReady(uint64_t frame)

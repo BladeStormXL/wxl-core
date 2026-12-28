@@ -110,8 +110,8 @@ namespace
             r.name    = name;
             r.out[0]  = '\0';
             r.claimed = 0;
-            const wxl::stack::Outermost::Here inside(t_inside);
-            const bool returned = owners::Call(item.owner, "a redirect of wxl.storage", &CallRedirect, &r);
+            bool returned = false;
+            t_inside.Around([&](bool) { returned = owners::Call(item.owner, "a redirect of wxl.storage", &CallRedirect, &r); });
             if (!returned || !r.claimed) continue;
             r.out[kMaxRedirectName - 1] = '\0';
             const size_t length         = std::strlen(r.out);
@@ -189,8 +189,8 @@ namespace
             g.size = 0;
             g.lost = false;
             Providing p{ item.fn, name, &sink, 0 };
-            const wxl::stack::Outermost::Here inside(t_inside);
-            const bool returned = owners::Call(item.owner, "a provider of wxl.storage", &CallProvide, &p);
+            bool      returned = false;
+            t_inside.Around([&](bool) { returned = owners::Call(item.owner, "a provider of wxl.storage", &CallProvide, &p); });
             if (!returned || !p.claimed) continue;
             if (g.lost)
             {

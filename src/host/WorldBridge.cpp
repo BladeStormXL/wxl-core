@@ -33,10 +33,8 @@ namespace
         ev::Emit<ev::Event::OnWorldLeave>(leave);
     }
 
-    void OnLife(uint32_t event, uint32_t mapId, bool self)
+    void Raise(uint32_t event, uint32_t mapId, bool self)
     {
-        if (g_over) return;
-        const wxl::stack::Outermost::Here inside(g_inside);
         if (event == world::kEnter && self && !g_entered)
         {
             g_entered = true;
@@ -46,6 +44,11 @@ namespace
         }
         else if (event == world::kWorldLeave)
             RaiseLeave();
+    }
+
+    void OnLife(uint32_t event, uint32_t mapId, bool self)
+    {
+        if (!g_over) g_inside.Around([&](bool) { Raise(event, mapId, self); });
     }
 }
 

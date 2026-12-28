@@ -19,7 +19,7 @@ namespace wxl::runtime::owners
 {
     namespace
     {
-        /// Why what an owner holds is taken back after its end: another thread, or a client that refused its functions (Holding).
+        /// Why what an owner holds is taken back after its end: another thread, or a client that refused its functions (Hold).
         constexpr int kNotLate = 0, kLateThread = 1, kLateHeld = 2;
 
         struct Owner
@@ -49,11 +49,10 @@ namespace wxl::runtime::owners
             return kinds;
         }
 
-        /// Both are left as they are by a script error that jumps over the call that set them: they count while one stands.
-        thread_local Id               g_current = kCore;
-        thread_local stack::Outermost g_calls; ///< the calls of this thread into an owner, or into the core for one
+        thread_local Id               g_current = kCore; ///< it counts while a call of g_calls stands
+        thread_local stack::Outermost g_calls;           ///< the calls of this thread into an owner, or into the core for one
         thread_local const char*      g_held = nullptr;
-        thread_local stack::Noted     g_holding; ///< the outermost Holding of this thread, whose text g_held is
+        thread_local stack::Outermost g_holding; ///< the calls of Hold of this thread: g_held is the text of the outermost
 
         void (*g_note)(Place& place)                        = nullptr;
         void (*g_putBack)(const Place& place, bool damaged) = nullptr;
@@ -249,26 +248,20 @@ namespace wxl::runtime::owners
 
         bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last)
         {
-            const Id                     previous = Current();
-            const stack::Outermost::Here here(g_calls);
-            g_current = owner;
-            if (owner == kCore)
-            {
-                fn(context);
-                g_current = previous;
-                return true;
-            }
             // Disabled and not taken back yet: none of its code runs, whatever still names it.
-            if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire))
-            {
-                g_current = previous;
-                return false;
-            }
+            if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire)) return false;
+            const Id   previous = Current();
             seh::Fault fault;
             Place      place{};
-            if (g_note) g_note(place);
-            const bool returned = Guarded(fn, context, &fault);
-            g_current           = previous;
+            bool       returned = true;
+            g_calls.Around(
+                [&](bool) {
+                    g_current = owner;
+                    if (owner == kCore) return fn(context);
+                    if (g_note) g_note(place);
+                    returned = Guarded(fn, context, &fault);
+                },
+                [&](bool) { g_current = previous; });
             if (returned) return true;
 
             if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
@@ -330,13 +323,12 @@ namespace wxl::runtime::owners
         WLOG_INFO("extensions: '%s' ends; %s", o->name.c_str(), held.c_str());
     }
 
-    Holding::Holding(const char* why) : first_(!g_holding.Stands())
+    void Hold(const char* why, void (*fn)(void*), void* context)
     {
-        if (first_) g_holding = stack::Noted(place_), g_held = why;
-    }
-    Holding::~Holding()
-    {
-        if (first_) g_holding = {};
+        g_holding.Around([&](bool first) {
+            if (first) g_held = why;
+            fn(context);
+        });
     }
     const char* Held() { return g_holding.Stands() ? g_held : nullptr; }
 

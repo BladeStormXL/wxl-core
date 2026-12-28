@@ -206,8 +206,7 @@ namespace
         return false;
     }
 
-    /// The files the client has read for a LoadFiles in progress; one made from a file of another has its own. A script error may jump
-    /// over a LoadFiles, whose files are then kept for nothing and go with the next one or the next file read.
+    /// The files the client has read for a LoadFiles in progress; one made from a file of another has its own.
     using Files = std::set<std::string>;
     wxl::stack::Kept<Files> g_reading;
     bool                    g_watching = false; ///< the client tells them
@@ -263,12 +262,14 @@ namespace
         for (const std::string& name : names) list.push_back(name.c_str());
         const std::string owned = addon ? addon : "";
         uint32_t          left  = 0;
+        bool              taken = false;
         const owners::Id  owner = owners::Current();
-        const wxl::stack::Kept<Files>::Here reading(g_reading, Files());
-        Watch(true);
-        const bool taken = ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left);
-        if (taken && left) NameLeft(*reading, names, left, owner);
-        if (g_reading.Standing().size() == 1) Watch(false);
+        g_reading.Around(Files(), [&](const Files& read) {
+            Watch(true);
+            taken = ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left);
+            if (taken && left) NameLeft(read, names, left, owner);
+        });
+        if (g_reading.Standing().empty()) Watch(false);
         if (!taken) return WXL_E_DENIED;
         if (failed) *failed = left;
         return WXL_OK;

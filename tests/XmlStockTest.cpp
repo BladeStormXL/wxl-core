@@ -2137,19 +2137,21 @@ int main(int argc, char** argv)
     // ---- a reload keeps the declarations and drops what waited ----------------------------------------------------
     {
         const uint32_t words = xml::Words();
-        const xml::Mark scope(xml::Mark::kScope);
-        Widget&         frame = New("Frame", nullptr);
-        MakeTexture(El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" }, { "relativeKey", "Nowhere" } }) }) }), &frame);
-        CHECK(xml::Waiting() == 1);
-        Native<off::FrameScript_DestroyFn>(reinterpret_cast<uintptr_t>(g_hooks["FrameScript_Destroy"].detour))();
-        CHECK(xml::Waiting() == 0 && xml::OpenLevels() == 0 && xml::Words() == words);
-        g_widgets.clear();
-        OpenState();
-        LoadInterface();
-        Prepare();
-        g_order.clear();
-        Widget& again = Create(El("Frame", { { "mixin", "M" } }));
-        CHECK(g_order == "mixin;" && Field(again, "kind") == "mixed");
+        xml::Marked(xml::Around::Scope, [&] {
+            Widget& frame = New("Frame", nullptr);
+            MakeTexture(El("Texture", {}, { El("Anchors", {}, { El("Anchor", { { "point", "TOP" }, { "relativeKey", "Nowhere" } }) }) }),
+                        &frame);
+            CHECK(xml::Waiting() == 1);
+            Native<off::FrameScript_DestroyFn>(reinterpret_cast<uintptr_t>(g_hooks["FrameScript_Destroy"].detour))();
+            CHECK(xml::Waiting() == 0 && xml::OpenLevels() == 0 && xml::Words() == words);
+            g_widgets.clear();
+            OpenState();
+            LoadInterface();
+            Prepare();
+            g_order.clear();
+            Widget& again = Create(El("Frame", { { "mixin", "M" } }));
+            CHECK(g_order == "mixin;" && Field(again, "kind") == "mixed");
+        });
     }
 
     // Whole and Done are given a level without a parent and without a next element, on a child frame too.

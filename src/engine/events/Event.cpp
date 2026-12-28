@@ -63,6 +63,7 @@ namespace wxl::events
             std::vector<uint32_t> free;
             std::vector<Entry*>   pending; ///< connected during a walk: inserted after it
             std::vector<Entry*>   ended;   ///< ended: released and freed after the walks
+            bool                  untidy = false; ///< a bucket holds an ended one, or one waits to join its bucket
             std::atomic<int>      walking{ 0 }; ///< threads in a walk
             uint64_t              sequence    = 0;
             uint32_t              withSubject = 0; ///< live connections about an object
@@ -74,8 +75,7 @@ namespace wxl::events
             return *bus;
         }
 
-        /// The outermost walk of this thread, and whether the bus counts it. A script error may jump over a walk, which nothing then
-        /// takes from the count but the next look at it from the same thread.
+        /// The outermost walk of this thread, and whether the bus counts it.
         thread_local stack::Outermost t_walk;
         thread_local bool             t_counted = false;
 
@@ -91,26 +91,24 @@ namespace wxl::events
             return bus.walking.load() != 0;
         }
 
-        /// Around one walk.
-        class Walking
+        /// Makes one walk. A script error that jumps over it ends it as well.
+        template <class F>
+        void Walking(Bus& bus, F&& walk)
         {
-        public:
-            explicit Walking(Bus& bus) : bus_(bus), here_(t_walk)
-            {
-                if (!here_.First()) return;
-                Uncount(bus_);
-                ++bus_.walking;
-                t_counted = true;
-            }
-            ~Walking()
-            {
-                if (here_.First()) Uncount(bus_);
-            }
-
-        private:
-            Bus&                         bus_;
-            const stack::Outermost::Here here_;
-        };
+            t_walk.Around(
+                [&](bool first) {
+                    if (first)
+                    {
+                        Uncount(bus); // one left behind (common/Standing.hpp)
+                        ++bus.walking;
+                        t_counted = true;
+                    }
+                    walk();
+                },
+                [&](bool first) {
+                    if (first) Uncount(bus);
+                });
+        }
 
         bool IsEmpty(WXL_Handle h) { return h.generation == 0; }
         bool Same(WXL_Handle a, WXL_Handle b) { return a.index == b.index && a.generation == b.generation; }
@@ -127,16 +125,11 @@ namespace wxl::events
             list.erase(std::remove_if(list.begin(), list.end(), [](const Entry* x) { return x->ended; }), list.end());
         }
 
-        /// What waited for the walks to end: ended connections leave their buckets, connections made
-        /// during a walk join theirs, then the ended ones are released and freed.
-        void Settle(Bus& bus)
+        /// Ended connections leave their buckets, connections made during a walk join theirs.
+        void Tidy(Bus& bus)
         {
-            if (Walked(bus) || (bus.pending.empty() && bus.ended.empty())) return;
-
-            std::vector<Entry*> ended, pending;
-            ended.swap(bus.ended);
-            pending.swap(bus.pending);
-            for (Entry* entry : ended)
+            if (!std::exchange(bus.untidy, false)) return;
+            for (const Entry* entry : bus.ended)
             {
                 Bucket& bucket = bus.buckets[size_t(entry->event)];
                 if (!bucket.hasEnded) continue;
@@ -144,21 +137,29 @@ namespace wxl::events
                 Compact(bucket.open);
                 Compact(bucket.about);
             }
-            for (Entry* entry : pending)
+            for (Entry* entry : bus.pending)
                 if (!entry->ended) Insert(bus, entry);
-            for (Entry* entry : ended)
+            bus.pending.clear();
+        }
+
+        /// What waited for the walks to end: the lists are put in order, then the ended ones are released and freed. One at a time,
+        /// each off the list and freed before its release runs: that may end others, walk, or be left by a script error, and those
+        /// behind it are then released the next time.
+        void Settle(Bus& bus)
+        {
+            while (!Walked(bus))
             {
-                Slot& slot = bus.slots[entry->slot];
+                Tidy(bus);
+                if (bus.ended.empty()) return;
+                const Entry entry = *bus.ended.front();
+                delete bus.ended.front();
+                bus.ended.erase(bus.ended.begin());
+                Slot& slot = bus.slots[entry.slot];
                 slot.entry = nullptr;
                 ++slot.generation;
-                bus.free.push_back(entry->slot);
-                if (entry->release && owners::Running(entry->owner))
-                {
-                    void*         user    = entry->user;
-                    WXL_ReleaseFn release = entry->release;
-                    owners::Run(entry->owner, "a release", [&] { release(user); });
-                }
-                delete entry;
+                bus.free.push_back(entry.slot);
+                if (entry.release && owners::Running(entry.owner))
+                    owners::Run(entry.owner, "a release", [&] { entry.release(entry.user); });
             }
         }
 
@@ -170,6 +171,7 @@ namespace wxl::events
             if (!IsEmpty(entry->subject)) --bus.withSubject;
             bus.buckets[size_t(entry->event)].hasEnded = true;
             bus.ended.push_back(entry);
+            bus.untidy = true;
         }
 
         /// One emit, as the walk hands it to each handler.
@@ -212,7 +214,6 @@ namespace wxl::events
         {
             const Bucket& bucket = bus.buckets[size_t(e)];
             const Raised  raised{ Name(e), AnswerOf(e), args };
-            const Walking walking(bus);
             const size_t openCount  = bucket.open.size();
             const size_t aboutCount = IsEmpty(subject) ? 0 : bucket.about.size();
             size_t       i = 0, j = 0;
@@ -230,7 +231,7 @@ namespace wxl::events
         {
             if (e >= Event::Count) return;
             Bus& bus = TheBus();
-            WalkLists(bus, e, subject, args);
+            Walking(bus, [&] { WalkLists(bus, e, subject, args); });
             Settle(bus);
         }
 
@@ -274,8 +275,12 @@ namespace wxl::events
         slot.entry = entry;
         if (!IsEmpty(subject)) ++bus.withSubject;
 
-        if (Walked(bus)) bus.pending.push_back(entry);
-        else Insert(bus, entry);
+        if (!Walked(bus)) Insert(bus, entry);
+        else
+        {
+            bus.pending.push_back(entry);
+            bus.untidy = true;
+        }
         *out = WXL_Connection{ index, slot.generation };
         return WXL_OK;
     }
@@ -332,15 +337,14 @@ namespace wxl::events
         std::vector<Entry*> own;
         for (Entry* entry : bus.buckets[size_t(e)].open)
             if (!entry->ended && entry->owner == owner) own.push_back(entry);
-        {
-            const Walking walking(bus);
+        Walking(bus, [&] {
             for (Entry* entry : own)
             {
                 const Handler fn   = entry->fn;
                 void*         user = entry->user;
                 owners::Run(owner, Name(e), [&] { fn(user, args); });
             }
-        }
+        });
         Settle(bus);
         return uint32_t(own.size());
     }

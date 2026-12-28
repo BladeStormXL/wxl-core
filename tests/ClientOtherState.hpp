@@ -96,6 +96,19 @@ namespace
         g_outerRuns = [&](WXL_ScriptCall* call) { read = script->Number(call, 1); };
         CHECK(Jumped([] { Call("Try_Inner"); }) && !Call("Try_Outer", { N(6) }).raised && read == 6);
 
+        // ---- a kept function: let go at the client once it is dropped, also after its calls were jumped over ----
+        {
+            const size_t held = g_keptFns.size();
+            CHECK(Jumped([&] { As("served-a", [&] { script->FunctionCall(kept, nullptr, 0); }); }) && nobody());
+            CHECK(As("served-a", [&] { script->FunctionDrop(kept); }) && g_keptFns.size() + 1 == held);
+            static WXL_KeptFunction s_drops = 0;
+            const auto drops = [](const std::vector<Value>&) { return script->FunctionDrop(s_drops), LeaveByError(), true; };
+            CHECK(!Call("Try_Keep", { FunctionValue(drops) }).raised && (s_drops = kept) && g_keptFns.size() == held);
+            CHECK(Jumped([&] { As("served-a", [&] { script->FunctionCall(kept, nullptr, 0); }); }) && nobody());
+            Frames(1);
+            CHECK(g_keptFns.size() + 1 == held);
+        }
+
         // ---- the ends of widgets: those that were not told yet are, at the next frame ----
         WidgetHeard a{ { "a", nullptr }, nullptr }, b{ { "b", nullptr }, nullptr };
         for (WidgetHeard* const one : { &a, &b })
@@ -109,6 +122,17 @@ namespace
         CHECK(Jumped([] { Frames(1); }) && Told() == All("a" + std::to_string(first)) && nobody());
         Frames(1);
         CHECK(Told() == All("a" + std::to_string(second), "b" + std::to_string(second)));
+        // A frame that began while a script ran, and was jumped over: the script goes on as its extension.
+        g_outerRuns = [&](WXL_ScriptCall*) {
+            const uint32_t before = g_whoRuns();
+            const uint64_t third  = MakeWidget("", "Frame");
+            a.with                = [](uint64_t) { LeaveByError(); };
+            EndWidget(third);
+            CHECK(Jumped([] { Frames(1); }) && before && g_whoRuns() == before);
+        };
+        CHECK(!Call("Try_Outer").raised && nobody());
+        a.with = nullptr;
+        Told();
 
         // ---- the list of characters: the state that waited is told before the next one ----
         ListHeard list;

@@ -55,7 +55,7 @@ namespace
     std::map<std::string, Addon> g_addons;                           ///< by the name in lower case
     std::string                  g_text;                             ///< the last line a table of contents answered
     int                          g_loads    = 0;                     ///< the calls of Load that have not come back
-    stack::Outermost             g_loading;                          ///< one of them is still open
+    stack::Outermost             g_loading;                          ///< those still open
     owners::Id                   g_lastLoad = owners::kCore;
     std::set<std::string>        g_circles;                          ///< those the log has told of
 
@@ -97,16 +97,22 @@ namespace
     };
 
     /// A question that waits for its answer. Tell ends a script error raised on the state it runs with; one raised on another state
-    /// jumps over the question, which then waits no more (common/Standing.hpp).
+    /// jumps over the question, which then waits no more.
     struct Question
     {
         const char* what; ///< one of the texts below: compared as it is
         std::string name, key;
     };
     stack::Kept<Question> g_waiting;
-    using Waiting = stack::Kept<Question>::Here;
 
-    Question Put(const char* what, const Asked& asked) { return { what, asked.addon.name, asked.key ? asked.key : "" }; }
+    /// Puts it to the extension: fn(&asked), as its code. False: no answer came.
+    bool Ask(const char* what, Asked& asked, void (*fn)(void*))
+    {
+        bool answered = false;
+        g_waiting.Around({ what, asked.addon.name, asked.key ? asked.key : "" },
+                         [&](const Question&) { answered = wxl::host::Tell(asked.addon.owner, what, fn, &asked); });
+        return answered;
+    }
 
     /// Whether the same is asked already; the log says so once.
     bool Waits(const char* what, const Asked& asked)
@@ -141,14 +147,10 @@ namespace
         if (!Find(name, asked.addon)) return WXL_ADDON_UNKNOWN;
         if (!asked.addon.answers.State) return WXL_ADDON_NOT_LOADED;
         if (Waits(kState, asked)) return WXL_ADDON_UNKNOWN;
-        const Waiting waiting(g_waiting, Put(kState, asked));
-        wxl::host::Tell(
-            asked.addon.owner, kState,
-            [](void* p) {
-                auto* const a = static_cast<Asked*>(p);
-                a->said       = a->addon.answers.State(a->addon.user, a->addon.name);
-            },
-            &asked);
+        Ask(kState, asked, [](void* p) {
+            auto* const a = static_cast<Asked*>(p);
+            a->said       = a->addon.answers.State(a->addon.user, a->addon.name);
+        });
         return asked.said <= WXL_ADDON_LOADED ? asked.said : WXL_ADDON_UNKNOWN;
     }
 
@@ -159,16 +161,12 @@ namespace
         if (!Find(name, asked.addon)) return *reason = WXL_ADDON_MISSING, false;
         if (!asked.addon.answers.Loadable) return true;
         if (Waits(kLoadable, asked)) return true;
-        const Waiting waiting(g_waiting, Put(kLoadable, asked));
         asked.demand        = demand;
-        const bool answered = wxl::host::Tell(
-            asked.addon.owner, kLoadable,
-            [](void* p) {
-                auto* const a = static_cast<Asked*>(p);
-                a->said =
-                    a->addon.answers.Loadable(a->addon.user, a->addon.name, a->demand ? 1 : 0, &a->reason, &a->dependencyReason) ? 1u : 0u;
-            },
-            &asked);
+        const bool answered = Ask(kLoadable, asked, [](void* p) {
+            auto* const a = static_cast<Asked*>(p);
+            a->said =
+                a->addon.answers.Loadable(a->addon.user, a->addon.name, a->demand ? 1 : 0, &a->reason, &a->dependencyReason) ? 1u : 0u;
+        });
         if (answered && asked.said) return true;
         // An answer that did not come has no reason either: the client says that the addon is missing.
         if (answered) *reason = asked.reason, *dependencyReason = asked.dependencyReason;
@@ -180,16 +178,18 @@ namespace
         Asked asked;
         if (!Find(name, asked.addon) || !asked.addon.answers.Load) return false;
         // Where an error jumped over a Load inside this one and a script caught it, nothing is left to be told.
-        const stack::Outermost::Here loading(g_loading);
-        const int                    loads    = g_loads++;
-        const owners::Id             outer    = std::exchange(g_lastLoad, asked.addon.owner);
-        const bool                   returned = owners::Call(
-            asked.addon.owner, "WXL_AddonAnswers::Load",
-            [](void* p) {
-                auto* const a = static_cast<Asked*>(p);
-                a->said       = a->addon.answers.Load(a->addon.user, a->addon.name) ? 1u : 0u;
-            },
-            &asked);
+        const int        loads    = g_loads++;
+        const owners::Id outer    = std::exchange(g_lastLoad, asked.addon.owner);
+        bool             returned = false;
+        g_loading.Around([&](bool) {
+            returned = owners::Call(
+                asked.addon.owner, "WXL_AddonAnswers::Load",
+                [](void* p) {
+                    auto* const a = static_cast<Asked*>(p);
+                    a->said       = a->addon.answers.Load(a->addon.user, a->addon.name) ? 1u : 0u;
+                },
+                &asked);
+        });
         g_loads    = loads;
         g_lastLoad = outer;
         return returned && asked.said;
@@ -201,15 +201,11 @@ namespace
         if (!Find(name, asked.addon) || !asked.addon.answers.Metadata) return nullptr;
         asked.key = key;
         if (Waits(kMetadata, asked)) return nullptr;
-        const Waiting waiting(g_waiting, Put(kMetadata, asked));
-        const bool    answered = wxl::host::Tell(
-            asked.addon.owner, kMetadata,
-            [](void* p) {
-                auto* const       a    = static_cast<Asked*>(p);
-                const char* const text = a->addon.answers.Metadata(a->addon.user, a->addon.name, a->key);
-                if (text) g_text = text, a->said = 1; // read here: a bad pointer is the extension's own fault
-            },
-            &asked);
+        const bool answered = Ask(kMetadata, asked, [](void* p) {
+            auto* const       a    = static_cast<Asked*>(p);
+            const char* const text = a->addon.answers.Metadata(a->addon.user, a->addon.name, a->key);
+            if (text) g_text = text, a->said = 1; // read here: a bad pointer is the extension's own fault
+        });
         return answered && asked.said ? g_text.c_str() : nullptr;
     }
 

@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "common/Standing.hpp"
 #include "wxl/abi/Common.h"
 
 #include <cstddef>
@@ -101,26 +100,22 @@ namespace wxl::runtime::owners
     /// A host that never calls this takes back on whatever thread disables.
     void MainThread();
 
-    /// For a host whose client refuses the functions of its main thread for the time of one call it makes: while one is alive on
-    /// a thread, the services refuse there and say `why` ("while ...", a text that stays), and a Disable stops the owner at once
-    /// and takes nothing back, for that would call the client too: it waits for TakeBackLate, as after another thread's.
-    class Holding
+    /// For a host whose client refuses the functions of its main thread for the time of one call it makes: runs fn(context), and
+    /// meanwhile, on this thread, the services refuse and say `why` ("while ...", a text that stays), and a Disable stops the owner at
+    /// once and takes nothing back, for that would call the client too: it waits for TakeBackLate, as after another thread's.
+    void Hold(const char* why, void (*fn)(void*), void* context);
+
+    template <class F>
+    void Hold(const char* why, F&& f)
     {
-    public:
-        explicit Holding(const char* why);
-        ~Holding();
-        Holding(const Holding&)            = delete;
-        Holding& operator=(const Holding&) = delete;
+        using Fn = std::remove_reference_t<F>;
+        Hold(why, [](void* p) { (*static_cast<Fn*>(p))(); }, const_cast<void*>(static_cast<const void*>(&f)));
+    }
 
-    private:
-        stack::Place place_;
-        const bool   first_;
-    };
-
-    /// What the outermost Holding of the calling thread says; null for none, and for one that a script error jumped over.
+    /// What the outermost Hold of the calling thread says; null for none.
     const char* Held();
 
-    /// For a call that a Holding refuses and another thread may make: whether there is one here, and then a line of the log.
+    /// For a call that a Hold refuses and another thread may make: whether there is one here, and then a line of the log.
     /// `call` names the service and the function, "net: Connected".
     bool RefusedHere(const char* call);
 

@@ -114,9 +114,8 @@ namespace
     int OnClientLine(uint32_t id, char* text, uint32_t size, uint32_t* argb)
     {
         if (!g_serving || !text || !size || !argb) return 0;
-        const owners::Holding holding("while the tooltip of an item is written");
-        size_t                length = 0;
-        g_lines.Each("WXL_ItemsApi::OnNameLine", [&](LineFn fn, void* user) {
+        size_t     length = 0;
+        const auto append = [&](LineFn fn, void* user) {
             char     line[ci::kLineSize] = {};
             uint32_t colour              = 0xFFFFFFFFu;
             if (!fn(user, id, line, sizeof line, &colour)) return;
@@ -138,7 +137,8 @@ namespace
             if (!length) *argb = colour;
             std::snprintf(text + length, size - length, "%s%s%s", open, line, close);
             length += all;
-        });
+        };
+        owners::Hold("while the tooltip of an item is written", [&] { g_lines.Each("WXL_ItemsApi::OnNameLine", append); });
         return length ? 1 : 0;
     }
 

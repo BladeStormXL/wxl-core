@@ -25,6 +25,7 @@
 #include "host/Bridges.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
 #include "host/XmlSteps.hpp"
 #include "runtime/extensions/Services.hpp"
@@ -394,10 +395,17 @@ namespace
 
     // ---- what the client tells -------------------------------------------------------------------------------------
 
-    void OnElement(uint32_t moment, uint64_t widget, const ext_xml_node* node)
+    /// What a moment has the words do. A script error may jump over it, into a load further out that goes on: g_told is put back then too.
+    template <class F>
+    void Telling(const Told& told, F&& f)
     {
         const Told outer = g_told;
-        g_told           = Told{ widget, moment };
+        g_told           = told;
+        wxl::stack::Around(f, [&] { g_told = outer; });
+    }
+
+    void Hear(uint32_t moment, uint64_t widget, const ext_xml_node* node)
+    {
         void* const object = Object(widget);
         void* const level  = const_cast<void*>(static_cast<const void*>(node));
         switch (moment)
@@ -411,15 +419,16 @@ namespace
                 break;
             default: break; // a later client may tell more
         }
-        g_told = outer;
+    }
+
+    void OnElement(uint32_t moment, uint64_t widget, const ext_xml_node* node)
+    {
+        Telling(Told{ widget, moment }, [&] { Hear(moment, widget, node); });
     }
 
     void OnDone(uint64_t, int complete)
     {
-        const Told outer = g_told;
-        g_told           = Told{ 0, 0 };
-        xml::LoadEnded(complete != 0);
-        g_told = outer;
+        Telling(Told{ 0, 0 }, [&] { xml::LoadEnded(complete != 0); });
     }
 
     /// The first word is declared, or the last one is gone.

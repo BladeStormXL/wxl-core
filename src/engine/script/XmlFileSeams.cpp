@@ -25,6 +25,7 @@
 #include "engine/script/XmlFileSeams.hpp"
 
 #include "common/Log.hpp"
+#include "common/Standing.hpp"
 #include "engine/hook/Hook.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/xml/Files.hpp"
@@ -150,44 +151,24 @@ namespace
     FileFn    g_origFile    = nullptr;
     BufferFn  g_origBuffer  = nullptr;
 
-    /// Stands on the stack around a function of the client that is about to make one call: Take, from the detour of that
-    /// call, answers whether it is that one, once. A script error or a fault that jumps over it leaves nothing behind: one
-    /// that stands no more is told by its place on the stack and the number written there.
-    template <class Tag>
+    /// A function of the client that is about to make one call: Take, from the detour of that call, answers whether it is that one,
+    /// once. A script error or a fault that jumps over it leaves nothing behind.
     class Expected
     {
     public:
-        Expected() : m_number(++s_last), m_outer(s_now) { s_now = Standing{ this, m_number }; }
-        ~Expected()
+        template <class F>
+        void Around(F&& f)
         {
-            m_number = 0;
-            s_now    = m_outer;
+            const volatile char     place = 0;
+            const wxl::stack::Noted outer = std::exchange(m_now, wxl::stack::Noted(&place));
+            wxl::stack::Around(f, [&] { m_now = outer; });
         }
-        Expected(const Expected&)            = delete;
-        Expected& operator=(const Expected&) = delete;
-
-        /// `below`: something in the frame of the caller.
-        static bool Take(const void* below)
-        {
-            const Standing now = s_now;
-            s_now              = Standing{};
-            // The stack grows down: what stands lies above.
-            return now.at && static_cast<const void*>(now.at) > below && now.at->m_number == now.number;
-        }
+        bool Take() { return std::exchange(m_now, {}).Stands(); }
 
     private:
-        struct Standing
-        {
-            const Expected* at     = nullptr;
-            uint32_t        number = 0;
-        };
-        volatile uint32_t      m_number;
-        const Standing         m_outer;
-        inline static Standing s_now;
-        inline static uint32_t s_last = 0;
+        wxl::stack::Noted m_now;
     };
-    struct Parse;
-    struct Compile;
+    Expected g_parse, g_compile;
 
     /// As FrameXML_ProcessFile tells the two (0x00813FA5): what is after the last dot.
     bool IsScript(const char* file)
@@ -203,14 +184,12 @@ namespace
             g_origProcess(file, wrapper, checksum, status);
             return;
         }
-        const Expected<Parse> expected;
-        g_origProcess(file, wrapper, checksum, status);
+        g_parse.Around([=] { g_origProcess(file, wrapper, checksum, status); });
     }
 
     void* __cdecl LoadDetour(const char* file, void* checksum, void* status)
     {
-        const char  here = 0;
-        const bool  told = Expected<Parse>::Take(&here);
+        const bool  told = g_parse.Take();
         void* const tree = g_origLoad(file, checksum, status);
         if (told && tree) files::Parsed(file, *static_cast<void**>(tree));
         return tree;
@@ -219,8 +198,9 @@ namespace
     int __cdecl FileDetour(const char* file, void* wrapper, void* checksum, void* status)
     {
         if (files::NobodyHearsSources()) return g_origFile(file, wrapper, checksum, status);
-        const Expected<Compile> expected;
-        return g_origFile(file, wrapper, checksum, status);
+        int ran = 0;
+        g_compile.Around([&] { ran = g_origFile(file, wrapper, checksum, status); });
+        return ran;
     }
 
     /// The text to compile in place of the file's, in a block of the client's; null for the file's own. The frame around the
@@ -237,8 +217,7 @@ namespace
 
     int __cdecl BufferDetour(const char* text, size_t size, const char* name, void* status, void* wrapper)
     {
-        const char here = 0;
-        if (!Expected<Compile>::Take(&here) || !name || *name != '@') return g_origBuffer(text, size, name, status, wrapper);
+        if (!g_compile.Take() || !name || *name != '@') return g_origBuffer(text, size, name, status, wrapper);
         size_t      otherSize = 0;
         char* const other     = Given(text, size, name, &otherSize);
         if (!other) return g_origBuffer(text, size, name, status, wrapper);
