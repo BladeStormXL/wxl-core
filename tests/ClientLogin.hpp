@@ -7,6 +7,7 @@
 #include "wxl/abi/Files.h"
 #include "wxl/abi/Interface.h"
 #include "wxl/abi/Script.h"
+#include "wxl/abi/Xml.h"
 
 namespace
 {
@@ -211,6 +212,47 @@ namespace
         CHECK(As("served-b", [&] { CHECK(ui->LoadFiles(main, 2, "One", &failed) == WXL_OK && failed == 1 && nested == 1); }));
         CHECK(g_loginLoaded == All(std::string(main[0]) + "|One", std::string(main[1]) + "|One", std::string(main[2]) + "|Two") && g_whoRuns() == 0);
         g_loginFiles.erase(main[1]);
+
+        // ---- which ones: not read, by name; of those read, by the error, or by name when there is no other ----
+        const std::string  unread = "interface:   not there, or not to be read: ", stopped = "interface:   stopped on a script error: ";
+        const char* const  many[] = { "Interface\\Try\\Good.lua", "Interface\\Try\\Gone.lua", "Interface\\Try\\Bad.xml", "Interface\\Try\\Good.xml", "Interface\\Try\\Stops.lua",
+                                      "Interface\\Try\\Gone.xml" };
+        const char* const  stops = "Interface\\Try\\Stops.lua";
+        for (const char* const name : { many[0], many[3] }) g_loginFiles[name] = [] { return true; };
+        g_loginFiles[many[2]] = [] { return false; };
+        g_loginFiles[stops]   = [&] { // one inside another names its own
+            const char* const inside = "Interface\\Try\\Inside.lua";
+            CHECK(As("served-a", [&] { CHECK(ui->LoadFiles(&inside, 1, nullptr, nullptr) == WXL_OK); }));
+            return Error(nullptr, "stops"), true;
+        };
+        const auto loads = [&](const char* const* list, uint32_t count) {
+            uint32_t left = 0;
+            CHECK(As("served-b", [&] { CHECK(ui->LoadFiles(list, count, "One", &left) == WXL_OK); }));
+            CHECK(!g_onParsed && !g_onSource); // the client tells nobody when none is loading
+            return left;
+        };
+        const std::string other  = "interface:   1 stopped on a script error, which names its file";
+        const size_t      before = Count(unread), others = Count(other);
+        CHECK(loads(many, 6) == 4 && Count(unread) == before + 4 && Logged("interface: 4 of the 6 file(s) 'served-b' loads did not load"));
+        for (const char* const name : { many[1], many[2], many[5], "Interface\\Try\\Inside.lua" }) CHECK(Count(unread + name) == 1);
+        CHECK(!Logged(unread + stops) && !Logged(stopped + stops) && Count(other) == others + 1);
+        CHECK(Logged("interface: 1 of the 1 file(s) 'served-a' loads did not load"));
+        CHECK(loads(&stops, 1) == 1 && Count(stopped + stops) == 1);
+        const size_t lines = Count("did not load");
+        CHECK(loads(many, 1) == 0 && Count("did not load") == lines);
+        // An extension that hears the files hears those of a load, and still does after it.
+        const auto* const words = Found<WXL_XmlApi>(WXL_XML_API_NAME);
+        static bool       s_notes = true; // for the loads just below
+        CHECK(words && As("served-b", [&] {
+            CHECK(words->OnFile([](WXL_XmlFile*) { if (s_notes) g_told.push_back("file"); }, nullptr) == WXL_OK);
+            CHECK(words->OnSource([](WXL_XmlSource*) { if (s_notes) g_told.push_back("source"); }, nullptr) == WXL_OK);
+        }));
+        uint32_t wrong = 0;
+        CHECK(As("served-b", [&] { CHECK(ui->LoadFiles(many, 4, nullptr, &wrong) == WXL_OK); }) && wrong == 2 && Told() == All("source", "file"));
+        CHECK(g_onParsed && g_onSource && Count(unread + many[1]) == 2);
+        s_notes = false;
+        const std::vector<const char*> gone(40, many[1]);
+        CHECK(As("served-b", [&] { CHECK(ui->LoadFiles(gone.data(), 40, "One", &wrong) == WXL_OK); }) && wrong == 40 && Logged("interface:   and 8 more") && Count(unread + many[1]) == 34);
 
         // ---- the end of the screens: each is told, whatever the one before did ----
         Heard a{ "a", nullptr }, b{ "b", nullptr }, c{ "c", nullptr }, d{ "d", nullptr };

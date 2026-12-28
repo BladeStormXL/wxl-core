@@ -1394,7 +1394,12 @@ namespace
                 *s->good      = s->run();
                 return 0;
             };
+            // A script is told once read, before it runs; an XML once parsed, so not one whose function here says it did not load.
+            const char* other = nullptr;
+            size_t      size  = 0;
+            if (script.run && name.ends_with(".lua") && g_onSource) AsClient([&] { CHECK(!g_onSource(name.c_str(), "x", 1, &other, &size)); });
             if (script.run && Protect(&g_state, 0, run, &script) < 0) g.stack.pop_back();
+            if (good && name.ends_with(".xml") && g_onParsed) AsClient([&] { g_onParsed(name.c_str(), El("Ui")); });
             if (!good) ++wrong;
         }
         --g_loadDepth;

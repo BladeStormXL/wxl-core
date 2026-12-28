@@ -17,6 +17,9 @@
 // the host does not set that aside. Where it did, for a Signal or a FunctionCallOwn such code led to, the client sees none, and
 // LoadFiles refuses by itself. The files may end the extension that asked: nothing of its memory is read once the client has
 // the names, and `failed` is written by the call that is still its own.
+//
+// The client says how many files did not load, not which. It tells each one it has read, though, so one of the list it did not tell is
+// one that was not read, and the log names it. Which of the others stopped on a script error it does not say: the error does.
 
 #include "host/Bridges.hpp"
 
@@ -27,8 +30,10 @@
 #include "runtime/script/Interface.hpp"
 #include "runtime/script/Script.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -195,6 +200,51 @@ namespace
         return false;
     }
 
+    /// The files the client has read for a LoadFiles in progress; one made from a file of another has its own.
+    struct Reading
+    {
+        std::set<std::string> files;
+        Reading*              outer;
+        bool                  told; ///< the client tells them
+
+        static inline Reading* s_innermost = nullptr;
+
+        static std::string Key(std::string name)
+        {
+            for (char& c : name) c = c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+            return name;
+        }
+        static void OnRead(const char* file)
+        {
+            if (file && s_innermost) s_innermost->files.insert(Key(file));
+        }
+
+        Reading() : outer(s_innermost), told(outer ? outer->told : wxl::host::WatchFiles(&OnRead)) { s_innermost = this; }
+        ~Reading()
+        {
+            s_innermost = outer;
+            if (!outer) wxl::host::WatchFiles(nullptr);
+        }
+        Reading(const Reading&)            = delete;
+        Reading& operator=(const Reading&) = delete;
+    };
+
+    /// Names in the log what can be told of the `left` files of the list that did not load.
+    void NameLeft(const Reading& reading, const std::vector<std::string>& names, uint32_t left, owners::Id owner)
+    {
+        constexpr size_t         kNamed = 32;
+        std::vector<std::string> unread, read;
+        for (const std::string& name : names) (reading.files.count(Reading::Key(name)) ? read : unread).push_back(name);
+        WLOG_WARN("interface: %u of the %u file(s) '%s' loads did not load; the client's Logs\\Extensions.log says why", left,
+                  static_cast<uint32_t>(names.size()), owners::Name(owner));
+        if (!reading.told || unread.size() > left) return;
+        for (size_t i = 0; i < (std::min)(unread.size(), kNamed); ++i) WLOG_WARN("interface:   not there, or not to be read: %s", unread[i].c_str());
+        if (unread.size() > kNamed) WLOG_WARN("interface:   and %u more", static_cast<uint32_t>(unread.size() - kNamed));
+        const uint32_t stopped = left - static_cast<uint32_t>(unread.size());
+        if (stopped == 1 && read.size() == 1) WLOG_WARN("interface:   stopped on a script error: %s", read[0].c_str());
+        else if (stopped) WLOG_WARN("interface:   %u stopped on a script error, which names its file", stopped);
+    }
+
     int __cdecl LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
     {
         if ((count && !files) || count > ui::kFilesMost) return WXL_E_INVALID_ARGUMENT;
@@ -211,7 +261,10 @@ namespace
         for (const std::string& name : names) list.push_back(name.c_str());
         const std::string owned = addon ? addon : "";
         uint32_t          left  = 0;
+        const owners::Id  owner = owners::Current();
+        const Reading     reading;
         if (!ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left)) return WXL_E_DENIED;
+        if (left) NameLeft(reading, names, left, owner);
         if (failed) *failed = left;
         return WXL_OK;
     }

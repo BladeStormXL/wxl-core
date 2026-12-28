@@ -24,6 +24,9 @@ namespace wxl::host
     /// The files of a glue or of a game interface are about to be read, in a new script state: what waited for the one
     /// before is dropped, and the core's own script functions for the words are made, before any addon runs.
     void XmlInterfaceBegins();
+    /// `fn` is told each file of the interface once read, a script before it is compiled and an XML once parsed; null: none. False for a
+    /// client without the "xml" table, which tells none.
+    bool WatchFiles(void (*fn)(const char* file));
     /// wxl.net: over the "net" table.
     bool PublishNet();
     /// wxl.files: over the "files" table.

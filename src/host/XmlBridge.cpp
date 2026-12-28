@@ -431,14 +431,22 @@ namespace
 
     // ---- the files -------------------------------------------------------------------------------------------------
 
-    void OnParsed(const char* file, ext_xml_node* root) { xml::files::Parsed(file, root); }
+    bool g_filesHeard = false, g_sourcesHeard = false;  ///< by the extensions
+    void (*g_watch)(const char* file) = nullptr;        ///< the host's own: each file that was read
+
+    void OnParsed(const char* file, ext_xml_node* root)
+    {
+        if (g_watch) g_watch(file);
+        if (g_filesHeard) xml::files::Parsed(file, root);
+    }
 
     int OnSource(const char* file, const char* text, size_t size, const char** other, size_t* otherSize)
     {
         // The client copies it once this has returned, and before it tells another file.
         static std::string given;
         std::string        told;
-        if (!xml::files::Read(file, text, static_cast<uint32_t>(size), &told)) return 0;
+        if (g_watch) g_watch(file);
+        if (!g_sourcesHeard || !xml::files::Read(file, text, static_cast<uint32_t>(size), &told)) return 0;
         given.swap(told);
         *other     = given.c_str();
         *otherSize = given.size();
@@ -447,12 +455,14 @@ namespace
 
     bool ListenFiles(bool heard)
     {
-        files::SetParsed(heard ? &OnParsed : nullptr);
+        g_filesHeard = heard;
+        files::SetParsed(heard || g_watch ? &OnParsed : nullptr);
         return true;
     }
     bool ListenSources(bool heard)
     {
-        files::SetSource(heard ? &OnSource : nullptr);
+        g_sourcesHeard = heard;
+        files::SetSource(heard || g_watch ? &OnSource : nullptr);
         return true;
     }
 
@@ -527,6 +537,15 @@ namespace wxl::host
         if (!g_published) return;
         xml::InterfaceEnded();
         MakeSteps();
+    }
+
+    bool WatchFiles(void (*fn)(const char* file))
+    {
+        if (!client::g_xml) return false;
+        g_watch = fn;
+        ListenFiles(g_filesHeard);
+        ListenSources(g_sourcesHeard);
+        return true;
     }
 
     void WithdrawXml()
