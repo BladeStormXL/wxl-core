@@ -66,6 +66,8 @@
 //   characters  wxl.characters: the states of the list, one inside another, the order, the limit, the answers, the look and the name of
 //            a creation, several extensions on each, their ends
 //   characters-short, characters-none  a client whose "characters" table ends before check_name, one without it: no service
+//   variables  wxl.variables: declared, read, set, told to several extensions, one inside another, faults and ends
+//   variables-short, variables-none  a client whose "variables" table ends before set_changed, one without it: no service
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -1334,6 +1336,7 @@ namespace
 
     /// The login screens: up from their first file to the notice of their end. What their files do is the test's.
     bool g_loginUp = false, g_loadStarts = false;
+    bool g_gameLoads = false, g_gameUp = false; ///< a client that loads files in the game too, and whether that is up
     int  g_loginTooltip = 0, g_tooltipSets = 0, g_loadDepth = 0;
     void (*g_loginClosing)() = nullptr;
     std::map<std::string, std::function<bool()>> g_loginFiles; ///< by name; whether it loaded
@@ -1341,7 +1344,7 @@ namespace
 
     int LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
     {
-        if (!g_loginUp || g_loadStarts || g_taint || g_loadDepth == 8 || count > 1024 || (count && !files)) return 0;
+        if (!(g_loginUp || (g_gameLoads && g_gameUp)) || g_loadStarts || g_taint || g_loadDepth == 8 || count > 1024 || (count && !files)) return 0;
         std::vector<std::string> names;
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -1412,7 +1415,9 @@ namespace
             count = static_cast<uint32_t>(own.size());
         }
         g_events.assign(names, names + count);
-        g_loginUp = g_loadStarts = where == 1;
+        g_loginUp    = where == 1;
+        g_gameUp     = where == 2;
+        g_loadStarts = true;
         if (g_load) g_load(where, 0, toc, nullptr);
         g_loadStarts = false;
         if (g_load) g_load(where, 1, toc, nullptr);
@@ -7278,6 +7283,8 @@ namespace
 
 #include "tests/ClientCharacters.hpp"
 
+#include "tests/ClientVariables.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7286,7 +7293,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|variables|variables-short|variables-none|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7415,6 +7422,9 @@ int main(int argc, char** argv)
     else if (mode == "characters") CharacterScreens();
     else if (mode == "characters-short") CharacterScreensNone(true);
     else if (mode == "characters-none") CharacterScreensNone(false);
+    else if (mode == "variables") Variables();
+    else if (mode == "variables-short") VariablesNone(true);
+    else if (mode == "variables-none") VariablesNone(false);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;

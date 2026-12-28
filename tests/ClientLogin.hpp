@@ -189,7 +189,27 @@ namespace
         a.does = nullptr;
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         CHECK(Told() == All("a1 clean", "b1 clean", "d1 clean"));
-        CHECK(ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_E_DENIED); // in the game
+        CHECK(ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_E_DENIED); // in the game, for a client that loads none there
+        // For one that does, nothing here is against it: from the notice of the load, after a reload too, with a name and without.
+        Asking inGame{ ui, main, {} };
+        CHECK(As("served-b", [&] {
+            CHECK(ui->OnLoad(WXL_INTERFACE_GAME, [](void* user, const WXL_InterfaceLoad* load) {
+                auto&    asks = *static_cast<Asking*>(user);
+                uint32_t left = 0;
+                for (const char* const addon : { static_cast<const char*>(nullptr), "One" })
+                    asks.said.push_back(asks.ui->LoadFiles(asks.files, 1, addon, &left) * 1000 + int(load->when * 10 + left));
+            }, &inGame) == WXL_OK);
+        }));
+        g_gameLoads = true;
+        for (int load = 0; load < 2; ++load)
+        {
+            g_loginLoaded.clear(), inGame.said.clear();
+            BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+            CHECK(inGame.said == std::vector<int>({ WXL_E_DENIED * 1000 + 10, WXL_E_DENIED * 1000 + 10, 20, 20 }));
+            CHECK(g_loginLoaded == All(std::string(main[0]) + "|-", std::string(main[0]) + "|One"));
+            CHECK(ui->LoadFiles(main, 1, "One", nullptr) == WXL_OK);
+        }
+        g_gameLoads = false;
         BuildInterface(1, { "SHOW" }, kGlueToc);
         CHECK(Told().empty());
 

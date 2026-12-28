@@ -469,6 +469,17 @@ extern "C"
         int (*set_creation_look)(const uint8_t* look, uint32_t mask);
         int (*check_name)(const char* name, uint32_t* code, const char** token);
     };
+    /// Settings saved with the client's own: declared by a name, a default and a scope, 1 for done. The function is told each change
+    /// of a declared one after the value is written, as the client's own code.
+    struct ext_variables_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        int (*declare)(const char* name, const char* value, uint32_t scope);
+        uint32_t (*get)(const char* name, char* out, uint32_t size);
+        int (*set)(const char* name, const char* value);
+        int (*set_changed)(void (*fn)(const char* name, const char* value, uint32_t why));
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -480,6 +491,8 @@ static_assert(sizeof(ext_character_answer) == 32 && offsetof(ext_character_answe
 static_assert(sizeof(ext_characters_api) == 56 && offsetof(ext_characters_api, set_list) == 8 && offsetof(ext_characters_api, set_order) == 16 &&
               offsetof(ext_characters_api, set_limit) == 24 && offsetof(ext_characters_api, set_answer) == 32 &&
               offsetof(ext_characters_api, set_creation_look) == 40 && offsetof(ext_characters_api, check_name) == 48);
+static_assert(sizeof(ext_variables_api) == 40 && offsetof(ext_variables_api, declare) == 8 && offsetof(ext_variables_api, get) == 16 &&
+              offsetof(ext_variables_api, set) == 24 && offsetof(ext_variables_api, set_changed) == 32);
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
@@ -533,7 +546,7 @@ namespace wxl::host::client
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
-                       kDrawingVersion = 1, kCharactersVersion = 1;
+                       kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -579,6 +592,7 @@ namespace wxl::host::client
     inline const ext_looks_api*     g_looks     = nullptr;
     inline const ext_drawing_api*   g_drawing   = nullptr;
     inline const ext_characters_api* g_characters = nullptr;
+    inline const ext_variables_api* g_variables = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
@@ -643,6 +657,7 @@ namespace wxl::host::client
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
         g_characters = Get<ext_characters_api>("characters", kCharactersVersion);
+        g_variables = Get<ext_variables_api>("variables", kVariablesVersion);
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last two functions too: files::HasProvider and files::HasList say which.
@@ -655,7 +670,7 @@ namespace wxl::host::client
     inline void Release()
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
-        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr;
+        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -1942,6 +1957,55 @@ namespace wxl::host::client
             if (!g_characters) return 0;
             const Into into;
             return g_characters->check_name(name, code, token);
+        }
+    }
+
+    namespace variables
+    {
+        /// Where a setting is saved, why one changed, and the most of each, the same as the wxl.variables service's.
+        constexpr uint32_t kMachine = 1, kAccount = 2, kCharacter = 3;
+        constexpr uint32_t kSet = 1, kRead = 2, kEnded = 3;
+        constexpr uint32_t kMost = 512, kNameMost = 63, kNameAndValueMost = 251;
+
+        namespace detail
+        {
+            inline void (*g_changed)(const char* name, const char* value, uint32_t why) = nullptr;
+
+            inline void OnChanged(const char* name, const char* value, uint32_t why)
+            {
+                const Back back;
+                if (g_changed) g_changed(name, value, why);
+            }
+        }
+
+        /// It stays until the client ends. 0: declared otherwise, a name of the client's, too many, or not one at all.
+        inline int Declare(const char* name, const char* value, uint32_t scope)
+        {
+            if (!g_variables) return 0;
+            const Into into;
+            return g_variables->declare(name, value, scope);
+        }
+        /// The length of the value of any setting of the client, and the value cut to `size` bytes.
+        inline uint32_t Get(const char* name, char* out, uint32_t size)
+        {
+            if (!g_variables) return 0;
+            const Into into;
+            return g_variables->get(name, out, size);
+        }
+        /// 0: not declared, a value that cannot be one, one that is being told of, or before the file of the machine is read.
+        inline int Set(const char* name, const char* value)
+        {
+            if (!g_variables) return 0;
+            const Into into;
+            return g_variables->set(name, value);
+        }
+        /// `fn` is told each change of a declared setting, inside the call that made it. Null: none.
+        inline int SetChanged(void (*fn)(const char* name, const char* value, uint32_t why))
+        {
+            if (!g_variables) return 0;
+            if (fn) detail::g_changed = fn;
+            const Into into;
+            return g_variables->set_changed(fn ? &detail::OnChanged : nullptr);
         }
     }
 

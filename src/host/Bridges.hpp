@@ -67,6 +67,13 @@ namespace wxl::host
     /// The client tells nothing more and every call is refused from here on; the order and the limit stay.
     void WithdrawCharacters();
 
+    /// wxl.variables: over the "variables" table. After PublishInterface.
+    bool PublishVariables();
+    /// Once in a frame, outside of any call of the client: its function is taken back when nobody listens any more.
+    void VariablesFrame();
+    /// The client tells nothing more and every call is refused from here on; the settings stay, and are saved.
+    void WithdrawVariables();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();
