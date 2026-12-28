@@ -198,10 +198,32 @@ namespace
         ToneFrame();
         CHECK(Told() == All(text("a", song), text("A", song)));
 
+        // One that fades out by itself is no more the music: it is not replaced, and its number stays good.
+        {
+            const uint64_t fading = play("served-a", 2);
+            CHECK(fading && stop("served-a", fading, 5) == WXL_OK && play("served-b", 2) && g_tones[fading].leaving &&
+                  ask("served-a", [&] { return api.SetVolume(fading, 0.5f); }) == WXL_OK && stop("served-a", fading) == WXL_OK &&
+                  !g_tones.contains(fading));
+        }
+
         // ---- the places: half for one, the last ones for those that hold none ----
         Silence([](const HeldTone&) { return true; });
         ToneFrame();
         Told();
+        // One stopped at once leaves its place at once, one that fades out does not; the end is told as always.
+        {
+            uint64_t loops[4] = {};
+            for (uint64_t& one : loops) one = play("served-c", 1, 1);
+            CHECK(loops[3] && stop("served-c", loops[0], 2) == WXL_OK && !play("served-c", 1, 1));
+            CHECK(stop("served-c", loops[0]) == WXL_OK && play("served-c", 1, 1) && !play("served-c", 1, 1));
+            CHECK(stop("served-c", loops[1], -1) == WXL_OK && play("served-c", 1, 1) && g_tones.size() == 4);
+            // With the 16 of one, too.
+            uint64_t last = 0;
+            for (int i = 0; i < 12; ++i) last = play("served-c");
+            CHECK(last && !play("served-c") && stop("served-c", last) == WXL_OK && play("served-c") && !play("served-c"));
+            Silence([](const HeldTone&) { return true; });
+            ToneFrame();
+        }
         const auto many = [&](const char* who, int count, uint32_t channel, uint32_t flags) {
             int held = 0;
             for (int i = 0; i < count; ++i) held += play(who, channel, flags) != 0;
@@ -221,7 +243,22 @@ namespace
         for (const auto& [number, tone] : g_tones) g_tonesOver.push_back(number);
         g_tones.clear();
         Told();
+        // What is started while the ends of the old widgets are told is of the new one: it has its place.
+        const auto* const script = Found<WXL_ScriptApi>(WXL_SCRIPT_API_NAME);
+        WidgetHeard       d{ { "d", nullptr }, nullptr };
+        int               begun = 0;
+        d.with                  = [&](uint64_t) {
+            const WXL_SoundPlay early = { sizeof early, 0, "early.ogg", 1, WXL_SOUND_PLAY_LOOP, 1, 0 };
+            WXL_HeldSound       sound = 0;
+            while (begun < 9 && api.Play(&early, &sound) == WXL_OK) ++begun;
+        };
+        CHECK(ask("served-d", [&] { return script->OnWidgetEnd(&OnWidgetTold, &d); }) == WXL_OK);
+        const uint64_t frame = MakeWidget("", "Frame");
+        Frames(1);
+        EndWidget(frame);
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
+        CHECK(begun == 4 && Told() == All("d" + std::to_string(frame)) && many("served-d", 1, 1, 1) == 0);
+        Silence([](const HeldTone& tone) { return tone.file == "early.ogg"; });
         CHECK(many("served-a", 20, 1, 0) == 16);
         ToneFrame();
         CHECK(Told().size() == 16 * 2 + 10 && g_tones.size() == 16);

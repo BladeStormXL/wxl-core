@@ -147,7 +147,8 @@ namespace
         if (!May("Stop")) return WXL_E_DENIED;
         Held* const held = Own(sound);
         if (!held || !cs::Stop(sound, fade)) return WXL_E_DENIED;
-        held->music = false; // it leaves its place
+        if (fade <= 0) held->over = true; // the client has freed its place, and tells the end at the next frame
+        held->music = false;              // it leaves its place
         return WXL_OK;
     }
 

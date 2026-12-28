@@ -1484,8 +1484,10 @@ namespace
                          });
     }
     /// Told: how far the first corner goes to the right, 0 for null.
+    int g_cornersAsked = 0;
     int DrawCorners(uint64_t texture, const float* offsets)
     {
+        ++g_cornersAsked;
         const bool known = !offsets || std::all_of(offsets, offsets + 8, [](float one) { return std::fabs(one) <= 10000; });
         return DrawJudge(DrawCall{ 'q', texture, offsets && known ? int32_t(offsets[0]) : 0, offsets ? 1u : 0u, "", 0 }, kRegions, false,
                          [&](WidgetObject& w) {
@@ -6529,7 +6531,9 @@ namespace
             CHECK(Call("WxlDrawing_Corners", { At(rest).object }).Printed() == "'done'" && At(rest).corners.empty());
             DrawnSince();
             // Numbers that cannot be read: the fault of the extension, and the client is not asked.
-            CHECK(!As("drawn-r", [&] { api.Corners(art, reinterpret_cast<const float*>(uintptr_t(16))); }) && DrawnSince() == none);
+            const int asked = g_cornersAsked;
+            CHECK(!As("drawn-r", [&] { api.Corners(art, reinterpret_cast<const float*>(uintptr_t(16))); }) && DrawnSince() == none &&
+                  g_cornersAsked == asked);
             CHECK(LineWith("extensions: 'drawn-r' is disabled").find("taken back: 2 drawing requests") != std::string::npos);
             Frames(1);
             // In the combat already, and what is another's stays.

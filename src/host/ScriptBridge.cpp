@@ -546,8 +546,7 @@ namespace
                       nameRead, argumentsRead, known->owner.c_str(), known->arguments.c_str());
         else
             WLOG_WARN("script: '%s' does not get the script type %s for %s with the arguments %s: the client has it, or takes no such "
-                      "name, kind or "
-                      "arguments",
+                      "name, kind or arguments",
                       owners::Name(owner), nameRead, kindRead, argumentsRead);
         return WXL_E_DENIED;
     }

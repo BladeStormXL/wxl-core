@@ -315,8 +315,11 @@ namespace
         Told();
 
         // ---- the client closes: it takes back the rest itself ----
+        CHECK(api.OnMouseButton(&OnButtonTold, &a) == WXL_OK); // of the core, whose functions no end of an extension takes back
+        Frames(1);
+        CHECK(g_mouseButton);
         g_stage(3);
-        CHECK(!g_modelReady && At(after).kept);
+        CHECK(!g_modelReady && !g_mouseButton && At(after).kept);
         PoisonTables();
         CHECK(api.ModelAnimation(after, 1, -1) == WXL_E_DENIED && api.ModelKeep(after, 0) == WXL_E_DENIED &&
               api.OnModelReady(&OnWidgetTold, &a) == WXL_E_DENIED && api.OnMouseButton(&OnButtonTold, &a) == WXL_E_DENIED &&

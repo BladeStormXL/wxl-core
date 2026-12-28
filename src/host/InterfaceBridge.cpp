@@ -182,10 +182,10 @@ namespace
         if (!after && where != ui::kAddon)
         {
             wxl::runtime::script::InterfaceEnded();
+            wxl::host::SoundsInterfaceBegins(); // first: ScriptInterfaceBegins runs extensions, and what they start is of the new one
             wxl::host::ScriptInterfaceBegins();
             wxl::host::XmlInterfaceBegins();
             wxl::host::DrawingInterfaceBegins();
-            wxl::host::SoundsInterfaceBegins();
         }
         iface::Load(where, after ? WXL_INTERFACE_AFTER_LOAD : WXL_INTERFACE_BEFORE_LOAD, toc, addon);
     }
