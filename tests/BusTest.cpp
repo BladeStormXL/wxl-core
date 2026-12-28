@@ -5,6 +5,8 @@
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
 
+#include <windows.h>
+
 #include <csetjmp>
 #include <cstdio>
 #include <string>
@@ -62,6 +64,14 @@ namespace
         __asm__ volatile("" : : "r"(room) : "memory");
         fn();
         __asm__ volatile("" : : "r"(room) : "memory");
+    }
+
+    /// Until the stack is used up.
+    WXL_NOINLINE int Deep(int depth)
+    {
+        volatile char pad[4096];
+        pad[depth & 4095] = 1;
+        return Deep(depth + 1) + pad[(depth + 1) & 4095];
     }
 
     WXL_Connection Connect(ev::Event e, int32_t priority, ev::Handler fn, const char* tag, WXL_Handle subject = {},
@@ -266,6 +276,13 @@ int main()
             s_over += "c";
         }
         CHECK(s_over == "rioioioioc" || (std::printf("over %s\n", s_over.c_str()), false));
+        // By a stack overflow, twice as the guard page is back, and by the exception of Microsoft's C++ runtime.
+        s_over.clear();
+        for (const char* name : { "overflowing", "overflowing again" })
+            CHECK(!owners::Run(owners::Add(name), "test", [] { s_ends([] { Deep(0); }); }));
+        CHECK(s_over == "ioio");
+        CHECK(!owners::Run(owners::Add("throwing"), "test", [] { s_ends([] { RaiseException(0xE06D7363, 0, 0, nullptr); }); }));
+        CHECK(s_over == "ioioio" && owners::Current() == owners::kCore);
         // A jump inside one that goes on ends that one alone.
         s_last = [] { CHECK(!Returned([] { s_ends([] { Raise(nullptr, nullptr); }); })); s_over += "l"; };
         s_over.clear();

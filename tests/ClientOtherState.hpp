@@ -175,6 +175,45 @@ namespace
         TellList(WXL_CHARACTERS_ARRIVED, { { 1, "One" } });
         CHECK(Told() == All("l3", "l2") && list.guids == std::vector<uint64_t>({ 1 }));
 
+        // ---- a taint set aside, by a call whose caller covers the place of one that was jumped over, and writes there meanwhile ----
+        if (older)
+        {
+            static std::function<void()> s_inside;
+            static volatile char*        s_room = nullptr;
+            g_loginFiles[file]                  = [] { return true; };
+            CHECK(!Call("Try_Keep", { FunctionValue([](const std::vector<Value>&) { return s_inside(), true; }) }).raised && kept);
+            static const auto own = [] { As("served-a", [] { script->FunctionCallOwn(kept, nullptr, 0); }); };
+            const auto small = [] {
+                volatile char room[600];
+                room[0] = 1;
+                own();
+                room[1] = 1;
+            };
+            const auto large = [] {
+                char room[8192];
+                s_room = room;
+                __asm__ volatile("" : : "r"(room) : "memory");
+                own();
+                __asm__ volatile("" : : "r"(room) : "memory");
+            };
+            int said = -1;
+            for (const char* const taint : { "Player", static_cast<const char*>(nullptr) })
+            {
+                g_taint  = "Player";
+                s_inside = [] { LeaveByError(); };
+                CHECK(Jumped(small));
+                s_inside = [&] {
+                    for (int i = 0; i < 8192; ++i) s_room[i] = 0x55;
+                    said = loads();
+                };
+                g_taint = taint;
+                large();
+                CHECK(said == (taint ? WXL_E_DENIED : WXL_OK) && g_taint == taint);
+            }
+            s_inside = nullptr;
+            CHECK(nobody());
+        }
+
         // ---- a line of an item: every service refuses while it is written, and no longer ----
         Liner line{ "Rare" };
         CHECK(As("served-a", [&] { CHECK(items->OnNameLine(&OnItemLine, &line) == WXL_OK); }) && g_itemLine);

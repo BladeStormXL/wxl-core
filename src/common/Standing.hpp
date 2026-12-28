@@ -11,8 +11,9 @@
 //
 // NOT COVERED: a jump that has no handler called, one that puts the registers back by itself. Neither client has one; an extension that
 // jumps so over the core's functions leaves their notes behind. A place is kept with most of them for that: a call can only be open for
-// one further in on the stack, so such a note is over as soon as something further out, or as far, asks. Until then it is believed: a
-// walk of the bus is taken for open and lets nothing go, and what ran further in is still named.
+// one further in on the stack, so such a note is over once something further out than the function that made the call asks. Asked from
+// that function itself, or from further in, it is believed: a walk of the bus is taken for open and lets nothing go, and what ran
+// further in is still named.
 
 #pragma once
 
