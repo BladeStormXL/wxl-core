@@ -87,6 +87,9 @@
 //   addons   wxl.addons: names of several extensions, what is asked of each, files loaded for an addon and refused elsewhere, faults,
 //            a reload
 //   addons-none  a client without the "addons" table: no service
+//   stages   wxl.stages: stages and models of several extensions, what each is told, the places they share, those that leave slowly, a
+//            reload, the end of one
+//   stages-short, stages-none  a client whose "stages" table ends before has_bone, one without it: no service
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
 //            faults, the other services from inside, a text of a spell asked through another service
 //   amounts-itemless, amounts-pointless  a client whose "amounts" table ends before set_enchantment_text, before set_effect_points
@@ -7664,6 +7667,8 @@ namespace
 
 #include "tests/ClientAddons.hpp"
 
+#include "tests/ClientStages.hpp"
+
 #include "tests/ClientAmounts.hpp"
 
 int main(int argc, char** argv)
@@ -7681,7 +7686,8 @@ int main(int argc, char** argv)
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|amounts|amounts-itemless|amounts-pointless|amounts-short|"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|stages|stages-short|stages-none|amounts|amounts-itemless|"
+            "amounts-pointless|amounts-short|"
             "amounts-none|given> "
             "<WarcraftXL64.dll> <built> <current> <scratch> "
             "[extension.dll]\n");
@@ -7836,6 +7842,9 @@ int main(int argc, char** argv)
     else if (mode == "sounds-none") HeldSoundsNone(false);
     else if (mode == "addons") AddonsServed();
     else if (mode == "addons-none") AddonsNone();
+    else if (mode == "stages") StagesServed();
+    else if (mode == "stages-short") StagesNone(true);
+    else if (mode == "stages-none") StagesNone(false);
     else if (mode == "amounts") ShownAmounts();
     else if (mode == "amounts-itemless") ShownAmountsFirst(false);
     else if (mode == "amounts-pointless") ShownAmountsFirst(true);

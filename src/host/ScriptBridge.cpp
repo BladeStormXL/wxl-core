@@ -58,6 +58,7 @@
 #include "common/Log.hpp"
 #include "host/ClientTables.hpp"
 #include "host/Listeners.hpp"
+#include "host/Outfit.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
@@ -470,12 +471,8 @@ namespace
     {
         if (!Allowed()) return WXL_E_DENIED;
         if (!outfit) return Release(g_worn, frame, [=] { return widgets::SetModelOutfit(frame, nullptr); }) ? WXL_OK : WXL_E_DENIED;
-        if (outfit->structSize < offsetof(WXL_ModelOutfit, items) + sizeof outfit->items) return WXL_E_INVALID_ARGUMENT;
-        ext_model_outfit asked = {
-            sizeof(ext_model_outfit), outfit->display, outfit->race, outfit->sex, outfit->classId, outfit->skin,
-            outfit->face, outfit->hairStyle, outfit->hairColour, outfit->facialHair, {},
-        };
-        std::copy_n(outfit->items, WXL_OUTFIT_ITEMS, asked.items);
+        ext_model_outfit asked;
+        if (!wxl::host::ReadOutfit(*outfit, asked)) return WXL_E_INVALID_ARGUMENT;
         return Give(g_worn, frame, asked.display, [&] { return widgets::SetModelOutfit(frame, &asked); }) ? WXL_OK : WXL_E_DENIED;
     }
 

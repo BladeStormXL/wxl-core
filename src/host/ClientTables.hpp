@@ -577,6 +577,74 @@ extern "C"
         uint32_t version;
         int (*set_source)(const ext_addon_source* source); ///< copied; null: none
     };
+    /// Stages: models a DLL puts together in one frame of the type Model, seen by one camera. A number is never given again. Each answers
+    /// 1, or 0 with nothing changed; the four that read write nothing then.
+    struct ext_stage_camera
+    {
+        uint32_t struct_size;
+        float    x, y, z;
+        float    target_x, target_y, target_z;
+        float    roll;
+        float    field_of_view; ///< of the diagonal
+        float    near_clip, far_clip;
+    };
+    struct ext_stage_model
+    {
+        uint32_t                struct_size;
+        uint32_t                file_id;
+        const char*             file;   ///< under 260 bytes
+        const ext_model_outfit* outfit; ///< for this display
+        uint32_t                display;
+        uint32_t                reserved;
+    };
+    struct ext_stage_place
+    {
+        uint32_t struct_size;
+        uint32_t flags;  ///< 1: hidden
+        uint64_t parent; ///< a model of the same stage; 0 for the stage
+        uint32_t point;
+        float    x, y, z;
+        float    yaw, pitch, roll;
+        float    scale;
+        float    alpha;
+        uint32_t reserved;
+    };
+    struct ext_stage_animation
+    {
+        uint32_t struct_size;
+        int32_t  animation, variation, key_bone;
+        uint32_t start; ///< in ms
+        float    speed;
+        uint32_t flags; ///< 1: blended; 2: once
+    };
+    struct ext_stage_point
+    {
+        uint32_t struct_size;
+        float    x, y, z;
+        float    forward_x, forward_y, forward_z;
+        float    up_x, up_y, up_z;
+    };
+    struct ext_stages_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        /// A stage ends with `close`, its frame, the interface and this DLL.
+        int (*open)(uint64_t frame, uint64_t* stage);
+        int (*close)(uint64_t stage);
+        int (*set_camera)(uint64_t stage, const ext_stage_camera* camera);
+        int (*add)(uint64_t stage, const ext_stage_model* what, uint64_t* model);
+        int (*place)(uint64_t model, const ext_stage_place* place);
+        int (*animate)(uint64_t model, const ext_stage_animation* what);
+        /// With all that stands on it, whose numbers end here. `flags` 1: they are seen, and counted, until their particles are gone, 30
+        /// seconds at most.
+        int (*remove)(uint64_t model, uint32_t flags);
+        /// fn is told what becomes of the models, at the start of a frame and never inside a call of this table.
+        int (*set_told)(void (*fn)(uint64_t model, uint32_t what, int32_t key_bone));
+        int (*camera)(uint64_t model, uint32_t index, ext_stage_camera* out);
+        int (*point)(uint64_t model, uint32_t attachment, ext_stage_point* out);
+        int (*sequence)(uint64_t model, uint32_t animation, int32_t variation, uint32_t* ms);
+        int (*has_bone)(uint64_t model, uint32_t key_bone);
+    };
     /// Amounts: the shown numbers, multiplied by a factor for each kind, and what a text of an enchantment or of a spell is made of. Each
     /// answers 1, or 0 with nothing changed. While one of the two functions runs every table of the main thread refuses.
     struct ext_amount_factors
@@ -653,6 +721,20 @@ static_assert(sizeof(ext_addon_source) == 48 && offsetof(ext_addon_source, owns)
               offsetof(ext_addon_source, loadable) == 24 && offsetof(ext_addon_source, load) == 32 &&
               offsetof(ext_addon_source, metadata) == 40);
 static_assert(sizeof(ext_addons_api) == 16 && offsetof(ext_addons_api, set_source) == 8);
+static_assert(sizeof(ext_stage_camera) == 44 && offsetof(ext_stage_camera, target_x) == 16 && offsetof(ext_stage_camera, roll) == 28 &&
+              offsetof(ext_stage_camera, far_clip) == 40);
+static_assert(sizeof(ext_stage_model) == 32 && offsetof(ext_stage_model, file) == 8 && offsetof(ext_stage_model, outfit) == 16 &&
+              offsetof(ext_stage_model, display) == 24);
+static_assert(sizeof(ext_stage_place) == 56 && offsetof(ext_stage_place, parent) == 8 && offsetof(ext_stage_place, point) == 16 &&
+              offsetof(ext_stage_place, x) == 20 && offsetof(ext_stage_place, scale) == 44 && offsetof(ext_stage_place, reserved) == 52);
+static_assert(sizeof(ext_stage_animation) == 28 && offsetof(ext_stage_animation, key_bone) == 12 &&
+              offsetof(ext_stage_animation, flags) == 24);
+static_assert(sizeof(ext_stage_point) == 40 && offsetof(ext_stage_point, forward_x) == 16 && offsetof(ext_stage_point, up_x) == 28);
+static_assert(sizeof(ext_stages_api) == 104 && offsetof(ext_stages_api, open) == 8 && offsetof(ext_stages_api, close) == 16 &&
+              offsetof(ext_stages_api, set_camera) == 24 && offsetof(ext_stages_api, add) == 32 && offsetof(ext_stages_api, place) == 40 &&
+              offsetof(ext_stages_api, animate) == 48 && offsetof(ext_stages_api, remove) == 56 &&
+              offsetof(ext_stages_api, set_told) == 64 && offsetof(ext_stages_api, camera) == 72 && offsetof(ext_stages_api, point) == 80 &&
+              offsetof(ext_stages_api, sequence) == 88 && offsetof(ext_stages_api, has_bone) == 96);
 static_assert(sizeof(ext_amounts_api) == 32 && offsetof(ext_amounts_api, set_factors) == 8 &&
               offsetof(ext_amounts_api, set_enchantment_text) == 16 && offsetof(ext_amounts_api, set_effect_points) == 24);
 static_assert(sizeof(ext_amount_factors) == 40 && offsetof(ext_amount_factors, factors) == 8 && offsetof(ext_amount_factors, count) == 16 &&
@@ -708,7 +790,7 @@ namespace wxl::host::client
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
                        kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1,
                        kSpellsVersion = 1, kItemsVersion = 1, kAmountsVersion = 1, kSoundVersion = 1,
-                       kAddonsVersion = 1;
+                       kAddonsVersion = 1, kStagesVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -759,6 +841,7 @@ namespace wxl::host::client
     inline const ext_items_api*     g_items     = nullptr;
     inline const ext_sound_api*     g_sound     = nullptr;
     inline const ext_addons_api*    g_addons    = nullptr;
+    inline const ext_stages_api*    g_stages    = nullptr;
     inline const ext_amounts_api*   g_amounts   = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
@@ -829,6 +912,7 @@ namespace wxl::host::client
         g_items     = Get<ext_items_api>("items", kItemsVersion);
         g_sound     = Get<ext_sound_api>("sound", kSoundVersion);
         g_addons    = Get<ext_addons_api>("addons", kAddonsVersion);
+        g_stages    = Get<ext_stages_api>("stages", kStagesVersion);
         // Taken without its last two functions too: amounts::HasItems and amounts::HasPoints say which.
         g_amounts   = Get<ext_amounts_api>("amounts", kAmountsVersion, offsetof(ext_amounts_api, set_enchantment_text));
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
@@ -845,6 +929,7 @@ namespace wxl::host::client
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
         g_items = nullptr, g_amounts = nullptr, g_sound = nullptr, g_addons = nullptr;
+        g_stages = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -2570,6 +2655,103 @@ namespace wxl::host::client
             const int  taken = g_addons->set_source(source ? &given : nullptr);
             detail::g_source = taken ? source : before;
             return taken;
+        }
+    }
+
+    namespace stages
+    {
+        /// What is told, the flags and the bounds, the same as those of wxl.stages.
+        constexpr uint32_t kReady = 1, kNever = 2, kEnded = 3, kHidden = 1, kBlend = 1, kOnce = 2, kLetEnd = 1;
+        constexpr float    kFarthest = 100000, kSmallest = 0.0001f, kLargest = 1000;
+        /// The most stages and the most models of all of them held at once, the longest time in ms a model without a number is still
+        /// counted, and the room for a path with its zero.
+        constexpr uint32_t kMost = 256, kModelsMost = 64, kLeaveMost = 30000;
+        constexpr size_t   kFileSize = 260;
+
+        namespace detail
+        {
+            inline void (*g_told)(uint64_t model, uint32_t what, int32_t keyBone) = nullptr;
+            inline void OnTold(uint64_t model, uint32_t what, int32_t keyBone)
+            {
+                const Back back;
+                if (g_told) g_told(model, what, keyBone);
+            }
+        }
+
+        /// Nothing of the scripts runs inside, nor in any of those below.
+        inline int Open(uint64_t frame, uint64_t* stage)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->open(frame, stage);
+        }
+        inline int Close(uint64_t stage)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->close(stage);
+        }
+        inline int SetCamera(uint64_t stage, const ext_stage_camera* camera)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->set_camera(stage, camera);
+        }
+        inline int Add(uint64_t stage, const ext_stage_model* what, uint64_t* model)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->add(stage, what, model);
+        }
+        inline int Place(uint64_t model, const ext_stage_place* place)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->place(model, place);
+        }
+        inline int Animate(uint64_t model, const ext_stage_animation* what)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->animate(model, what);
+        }
+        inline int Remove(uint64_t model, uint32_t flags)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->remove(model, flags);
+        }
+        /// `fn` is told what becomes of the models, at the start of a frame. Null: none.
+        inline int SetTold(void (*fn)(uint64_t model, uint32_t what, int32_t keyBone))
+        {
+            if (!g_stages) return 0;
+            if (fn) detail::g_told = fn;
+            const Into into;
+            return g_stages->set_told(fn ? &detail::OnTold : nullptr);
+        }
+        inline int Camera(uint64_t model, uint32_t index, ext_stage_camera* out)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->camera(model, index, out);
+        }
+        inline int Point(uint64_t model, uint32_t attachment, ext_stage_point* out)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->point(model, attachment, out);
+        }
+        inline int Sequence(uint64_t model, uint32_t animation, int32_t variation, uint32_t* ms)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->sequence(model, animation, variation, ms);
+        }
+        inline int HasBone(uint64_t model, uint32_t keyBone)
+        {
+            if (!g_stages) return 0;
+            const Into into;
+            return g_stages->has_bone(model, keyBone);
         }
     }
 

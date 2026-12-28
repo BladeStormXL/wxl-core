@@ -182,7 +182,9 @@ namespace
         if (!after && where != ui::kAddon)
         {
             wxl::runtime::script::InterfaceEnded();
-            wxl::host::SoundsInterfaceBegins(); // first: ScriptInterfaceBegins runs extensions, and what they start is of the new one
+            // First: ScriptInterfaceBegins runs extensions, and what they start is of the new one.
+            wxl::host::SoundsInterfaceBegins();
+            wxl::host::StagesInterfaceBegins();
             wxl::host::ScriptInterfaceBegins();
             wxl::host::XmlInterfaceBegins();
             wxl::host::DrawingInterfaceBegins();

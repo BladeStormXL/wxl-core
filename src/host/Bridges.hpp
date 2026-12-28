@@ -114,6 +114,15 @@ namespace wxl::host
     /// No name is known from here on, and every call is refused.
     void WithdrawAddons();
 
+    /// wxl.stages: over the "stages" table. After PublishInterface.
+    bool PublishStages();
+    /// Before the first file of an interface: the client has ended every stage of the one before.
+    void StagesInterfaceBegins();
+    /// Once in a frame, outside of any call of the client: the stages of the extensions that ended are closed.
+    void StagesFrame();
+    /// The stages go with this DLL, and every call is refused from here on.
+    void WithdrawStages();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();

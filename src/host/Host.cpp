@@ -70,6 +70,7 @@ namespace
         wxl::host::WithdrawAmounts();
         wxl::host::WithdrawSounds();
         wxl::host::WithdrawAddons();
+        wxl::host::WithdrawStages();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
@@ -121,6 +122,7 @@ namespace
         wxl::host::AmountsFrame();
         wxl::host::SoundsFrame();
         wxl::host::AddonsFrame();
+        wxl::host::StagesFrame();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -169,6 +171,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     if (!wxl::host::PublishAmounts()) WLOG_INFO("host: no wxl.amounts: the client lacks the \"amounts\" table");
     if (!wxl::host::PublishSounds()) WLOG_INFO("host: no wxl.held-sounds: the client lacks the \"sound\" table");
     if (!wxl::host::PublishAddons()) WLOG_INFO("host: no wxl.addons: the client lacks the \"addons\" table");
+    if (!wxl::host::PublishStages()) WLOG_INFO("host: no wxl.stages: the client lacks the \"stages\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);
