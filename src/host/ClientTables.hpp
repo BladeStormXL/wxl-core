@@ -433,6 +433,7 @@ extern "C"
         int (*set_scale)(uint64_t region, float scale);
         // With it came kAnimationHoldStart, which a client that ends before it refuses.
         int (*play_from)(uint64_t group, float seconds); ///< runs scripts, as Play; 1 or 0
+        int (*set_corners)(uint64_t texture, const float* offsets); ///< eight, copied; null for none. 1 or 0
     };
     /// One character of a list, and a list, as "characters" tells them; valid during the call only. The step from one character to
     /// the next is `character_size`.
@@ -612,14 +613,14 @@ static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 &
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
 static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
               offsetof(ext_rows_api, text) == 40);
-static_assert(sizeof(ext_drawing_api) == 128 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
+static_assert(sizeof(ext_drawing_api) == 136 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
               offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
               offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48 &&
               offsetof(ext_drawing_api, set_masks) == 56 && offsetof(ext_drawing_api, set_effect) == 64 &&
               offsetof(ext_drawing_api, set_own_drawing) == 72 && offsetof(ext_drawing_api, set_animation) == 80 &&
               offsetof(ext_drawing_api, set_group_end) == 88 && offsetof(ext_drawing_api, set_text) == 96 &&
               offsetof(ext_drawing_api, set_look) == 104 && offsetof(ext_drawing_api, set_scale) == 112 &&
-              offsetof(ext_drawing_api, play_from) == 120);
+              offsetof(ext_drawing_api, play_from) == 120 && offsetof(ext_drawing_api, set_corners) == 128);
 static_assert(sizeof(ext_drawing_text) == 24 && offsetof(ext_drawing_text, max_lines) == 4 && offsetof(ext_drawing_text, scale) == 8 &&
               offsetof(ext_drawing_text, fade_start) == 12 && offsetof(ext_drawing_text, fade_length) == 16);
 static_assert(sizeof(ext_drawing_animation) == 72 && offsetof(ext_drawing_animation, target) == 8 &&
@@ -2391,6 +2392,11 @@ namespace wxl::host::client
             return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, play_from) + sizeof g_drawing->play_from;
         }
 
+        inline bool HasCorners()
+        {
+            return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_corners) + sizeof g_drawing->set_corners;
+        }
+
         /// Whether masks and effects would be drawn now. Not so at the start, nor ever without the files.
         inline bool ProgramReady()
         {
@@ -2505,6 +2511,13 @@ namespace wxl::host::client
             if (!HasStarts()) return kDrawRefused;
             const Into into;
             return g_drawing->play_from(group, seconds);
+        }
+        /// Eight numbers, x then y; null is the stock state.
+        inline int SetCorners(uint64_t texture, const float* offsets)
+        {
+            if (!HasCorners()) return kDrawRefused;
+            const Into into;
+            return g_drawing->set_corners(texture, offsets);
         }
     }
 }

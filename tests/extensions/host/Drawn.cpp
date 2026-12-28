@@ -67,6 +67,9 @@ namespace
         if (!std::strcmp(what, "look")) answer.number = g_drawing->Look(widget, flags);
         if (!std::strcmp(what, "scale")) answer.number = g_drawing->Scale(widget, float(number) / 1000);
         if (!std::strcmp(what, "play")) answer.number = g_drawing->PlayFrom(widget, float(number) / 1000);
+        // The number is how far the upper left corner goes to the right, 0 the stock state.
+        const float corners[8] = { float(number) };
+        if (!std::strcmp(what, "corners")) answer.number = g_drawing->Corners(widget, corners);
         if (!std::strcmp(what, "fault"))
         {
             g_drawing->Clip(widget, flags);

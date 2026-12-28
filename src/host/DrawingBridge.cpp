@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <utility>
 #include <vector>
@@ -66,7 +67,10 @@ namespace
     static_assert(client::kLookOwnAlpha == WXL_LOOK_OWN_ALPHA && client::kLookFlat == WXL_LOOK_FLAT &&
                   client::kLookWholePixels == WXL_LOOK_WHOLE_PIXELS);
 
-    enum class Kind : uint32_t { Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing, Animation, GroupEnd, Text, Look, Scale };
+    enum class Kind : uint32_t
+    {
+        Clip, Level, SubLevel, Picture, Turn, Masks, Effect, OwnDrawing, Animation, GroupEnd, Text, Look, Scale, Corners
+    };
     using Thing = std::pair<WXL_Widget, Kind>;
 
     /// Something the client did for an extension that is not the stock state.
@@ -156,6 +160,7 @@ namespace
         if (!std::strcmp(what, WXL_DRAWING_TEXT)) return cd::HasText() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_LOOKS)) return cd::HasLooks() ? 1 : 0;
         if (!std::strcmp(what, WXL_DRAWING_SCALE)) return cd::HasScale() ? 1 : 0;
+        if (!std::strcmp(what, WXL_DRAWING_CORNERS)) return cd::HasCorners() ? 1 : 0;
         return 0;
     }
 
@@ -292,6 +297,17 @@ namespace
         return cd::PlayFrom(group, seconds) == client::kDrawDone ? WXL_DRAWING_DONE : WXL_DRAWING_REFUSED;
     }
 
+    int __cdecl ApiCorners(WXL_Widget texture, const float* offsets)
+    {
+        if (!Allowed("Corners")) return WXL_DRAWING_REFUSED;
+        if (!offsets) return Settle(cd::SetCorners(texture, nullptr), texture, Kind::Corners, true);
+        // Read here: what cannot be read is the fault of the caller, and the client is not asked.
+        float asked[WXL_CORNER_LOWER_RIGHT * 2 + 2];
+        std::memcpy(asked, offsets, sizeof asked);
+        const bool stock = std::all_of(std::begin(asked), std::end(asked), [](float one) { return one == 0; });
+        return Settle(cd::SetCorners(texture, asked), texture, Kind::Corners, stock);
+    }
+
     // ---- the end of an extension ----------------------------------------------------------------------------------------
 
     uint32_t DropOwner(owners::Id owner)
@@ -329,6 +345,7 @@ namespace
             case Kind::Text: return cd::SetText(widget, nullptr);
             case Kind::Look: return cd::SetLook(widget, 0);
             case Kind::Scale: return cd::SetScale(widget, 1);
+            case Kind::Corners: return cd::SetCorners(widget, nullptr);
         }
         return client::kDrawRefused;
     }
@@ -363,7 +380,7 @@ namespace
     const WXL_DrawingApi g_api = {
         sizeof(WXL_DrawingApi), WXL_DRAWING_API_VERSION, &ApiCan, &ApiClip, &ApiLevel, &ApiSubLevel, &ApiPicture, &ApiTurn,
         &ApiMasks, &ApiEffect, &ApiOwnDrawing, &ApiAnimation, &ApiGroupEnd,
-        &ApiText, &ApiLook, &ApiScale, &ApiPlayFrom,
+        &ApiText, &ApiLook, &ApiScale, &ApiPlayFrom, &ApiCorners,
     };
 }
 

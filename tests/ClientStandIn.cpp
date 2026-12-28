@@ -55,10 +55,10 @@
 //            request that was blocked, two extensions on one thing, a fault in the middle of a script, the end of an extension in
 //            a combat then out of it, a reload, many widgets made and lost
 //   drawing-first, drawing-turnless, drawing-maskless, drawing-effectless, drawing-ownless, drawing-animationless,
-//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless, drawing-startless
+//   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless, drawing-startless, drawing-cornerless
 //            a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
-//            set_animation, set_group_end, set_text, set_look, set_scale, play_from: what is there is served, the animations and the ends
-//            of groups together or not at all
+//            set_animation, set_group_end, set_text, set_look, set_scale, play_from, set_corners: what is there is served, the
+//            animations and the ends of groups together or not at all
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
 //   login    the files, the end and the tooltips of the login screens, a folder of the archives, the frame under the mouse
 //   login-older, login-mouseless  a client whose "interface", "files" and "widgets" tables end before those, and one whose
@@ -495,6 +495,7 @@ namespace
         float                  turn[3] = {}; ///< turns, and the point
         std::vector<ext_drawing_mask>     masks;
         std::optional<ext_drawing_effect> effect;
+        std::vector<float>                corners; ///< eight, or none at rest
         bool                              ownOff = false;
         std::optional<ext_drawing_animation> change; ///< of an animation
         uint32_t                             end = 0; ///< of a group
@@ -1362,6 +1363,19 @@ namespace
                              return true;
                          });
     }
+    /// Told: how far the first corner goes to the right, 0 for null.
+    int DrawCorners(uint64_t texture, const float* offsets)
+    {
+        const bool known = !offsets || std::all_of(offsets, offsets + 8, [](float one) { return std::fabs(one) <= 10000; });
+        return DrawJudge(DrawCall{ 'q', texture, offsets && known ? int32_t(offsets[0]) : 0, offsets ? 1u : 0u, "", 0 }, kRegions, false,
+                         [&](WidgetObject& w) {
+                             if (!known || w.type != "Texture") return false;
+                             w.corners.clear();
+                             if (offsets && std::any_of(offsets, offsets + 8, [](float one) { return one != 0; }))
+                                 w.corners.assign(offsets, offsets + 8);
+                             return true;
+                         });
+    }
     /// The table as it is told now, and as a later client's: longer, what follows being none of ours to call.
     struct
     {
@@ -1369,7 +1383,7 @@ namespace
         void (*later[10])();
     } g_drawingApi = { { sizeof(ext_drawing_api), 1, &DrawCan, &DrawClip, &DrawLevel, &DrawSubLevel, &DrawPicture, &DrawTurn,
                          &DrawMasks, &DrawEffect, &DrawOwn, &DrawAnimation, &DrawGroupEnd,
-                         &DrawWords, &DrawLook, &DrawScale, &DrawPlay }, {} };
+                         &DrawWords, &DrawLook, &DrawScale, &DrawPlay, &DrawCorners }, {} };
 
     // ---- the interface ----
 
@@ -5541,7 +5555,7 @@ namespace
                    masks = size > offsetof(ext_drawing_api, set_masks), effects = size > offsetof(ext_drawing_api, set_effect),
                    own = size > offsetof(ext_drawing_api, set_own_drawing), animations = size > offsetof(ext_drawing_api, set_group_end),
                    texts = size > offsetof(ext_drawing_api, set_text), looks = size > offsetof(ext_drawing_api, set_look),
-                   scales = size > offsetof(ext_drawing_api, set_scale);
+                   scales = size > offsetof(ext_drawing_api, set_scale), starts = size > offsetof(ext_drawing_api, play_from);
         StageDrawn("drawn-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
@@ -5555,7 +5569,7 @@ namespace
         CHECK(!api.Can(WXL_DRAWING_MASKS) == !masks && !api.Can(WXL_DRAWING_EFFECTS) == !effects && !api.Can(WXL_DRAWING_OWN_DRAWING) == !own &&
               !api.Can(WXL_DRAWING_ANIMATIONS) == !animations);
         CHECK(!api.Can(WXL_DRAWING_TEXT) == !texts && !api.Can(WXL_DRAWING_LOOKS) == !looks && !api.Can(WXL_DRAWING_SCALE) == !scales &&
-              !api.Can(WXL_DRAWING_ANIMATION_STARTS));
+              !api.Can(WXL_DRAWING_ANIMATION_STARTS) == !starts && !api.Can(WXL_DRAWING_CORNERS));
         BuildInterface(1, { "SHOW", "HIDE" }, "Interface\\GlueXML\\GlueXML.toc");
         const uint64_t frame = MakeWidget("Frame", "Frame"), art = MakeWidget("", "Texture", frame), over = MakeWidget("", "Texture", frame),
                        bar = MakeWidget("", "StatusBar", frame), group = MakeWidget("", "AnimationGroup", frame), moves = MakeWidget("", "Alpha", group),
@@ -5577,7 +5591,10 @@ namespace
             CHECK(api.Text(words, nullptr) == done(texts) && api.Text(words, &two) == done(texts) && api.Look(art, 0) == done(looks) && api.Look(art, 1) == done(looks));
             CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 1) == done(scales) &&
                   api.Scale(art, 2) == done(scales) && DrawnSince().size() == size_t(2 * scales));
-            CHECK(api.PlayFrom(group, 1) == WXL_DRAWING_REFUSED && DrawnSince().empty());
+            CHECK(api.PlayFrom(group, 1) == done(starts) && DrawnSince().empty() == !starts);
+            const float bent[8] = { 1 };
+            CHECK(api.Corners(art, bent) == WXL_DRAWING_REFUSED && api.Corners(art, nullptr) == WXL_DRAWING_REFUSED &&
+                  DrawnSince().empty());
         }));
         CHECK(
             !As("drawn-a", [] { *g_absent = 1; }) &&
@@ -5603,7 +5620,7 @@ namespace
         }
         const Lines none;
         for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i",
-                                  "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p", "drawn-q" })
+                                  "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p", "drawn-q", "drawn-r" })
             StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
@@ -6337,6 +6354,69 @@ namespace
             DrawnSince();
         }
 
+        // ---- the corners of a texture: a look, never blocked, and at rest again at the end of the extension ----
+        {
+            CHECK(api.Can(WXL_DRAWING_CORNERS) && !api.Can("corner") && Count("wxl-drawing: corners: yes") == 1);
+            const uint64_t held = newFrame(true), art = MakeWidget("", "Texture", held), rest = MakeWidget("", "Texture", held),
+                           other = MakeWidget("", "Texture", held), mine = MakeWidget("", "Texture", held),
+                           text = MakeWidget("", "FontString", held), gone = MakeWidget("", "Texture", held);
+            g_widgetObjects[size_t(gone - 1)].alive = false;
+            const std::vector<float> bent = { 1, 2, -3, 4.5f, 5, -10000, 10000, 8 };
+            const float              zeros[8] = { 0, -0.0f };
+            const uint64_t           zeroed   = MakeWidget("", "Texture", held);
+            DrawnSince();
+            CHECK(As("drawn-r", [&] {
+                // Every number at its place, and copied.
+                {
+                    std::vector<float> given = bent;
+                    CHECK(api.Corners(art, given.data()) == WXL_DRAWING_DONE);
+                    std::fill(given.begin(), given.end(), 77.0f);
+                }
+                CHECK(At(art).corners == bent && DrawnSince() == (Lines{ Line('q', art, 1, 1, 1) }));
+                // What is refused leaves the shape there was.
+                for (const float wrong : { NAN, INFINITY, -INFINITY, 10001.0f, -10001.0f })
+                    for (size_t i = 0; i < 8; ++i)
+                    {
+                        std::vector<float> bad = bent;
+                        bad[i]                 = wrong;
+                        CHECK(api.Corners(art, bad.data()) == WXL_DRAWING_REFUSED);
+                    }
+                for (const uint64_t wrong : { uint64_t(0), gone, uint64_t(1) << 40, held, text })
+                    CHECK(api.Corners(wrong, bent.data()) == WXL_DRAWING_REFUSED && api.Corners(wrong, nullptr) == WXL_DRAWING_REFUSED);
+                CHECK(At(art).corners == bent);
+                // Null and eight zeros are the stock shape: nothing to put back.
+                CHECK(api.Corners(rest, bent.data()) == WXL_DRAWING_DONE && api.Corners(rest, nullptr) == WXL_DRAWING_DONE &&
+                      At(rest).corners.empty());
+                CHECK(api.Corners(zeroed, bent.data()) == WXL_DRAWING_DONE && api.Corners(zeroed, zeros) == WXL_DRAWING_DONE &&
+                      At(zeroed).corners.empty());
+                CHECK(api.Corners(other, bent.data()) == WXL_DRAWING_DONE);
+            }));
+            int answers = 1;
+            CHECK(OnThread([&] { answers = api.Corners(art, nullptr) + api.Can(WXL_DRAWING_CORNERS); }) && answers == 0 &&
+                  g_drawWrong == 0 && Logged("drawing: Corners called by 'core' off the main thread: refused"));
+            // Another extension takes the place of the first on one of them.
+            const float theirs[8] = { 9 };
+            CHECK(As("drawn-a", [&] { CHECK(api.Corners(other, theirs) == WXL_DRAWING_DONE); }));
+            // An addon's script, in a combat, on a protected frame: as a turn.
+            Fight(true);
+            const int notices = g_blocked;
+            CHECK(AskedBy(addon, "drawn-r", "corners", mine, 12, 0) == "1.0" && At(mine).corners[0] == 12 && g_blocked == notices);
+            CHECK(Call("WxlDrawing_Corners", { At(rest).object, fakelua::Number(1), fakelua::Number(2) }).Printed() == "'done'" &&
+                  At(rest).corners == std::vector<float>({ 1, 2, 0, 0, 0, 0, 0, 0 }));
+            CHECK(Call("WxlDrawing_Corners", { At(rest).object }).Printed() == "'done'" && At(rest).corners.empty());
+            DrawnSince();
+            // Numbers that cannot be read: the fault of the extension, and the client is not asked.
+            CHECK(!As("drawn-r", [&] { api.Corners(art, reinterpret_cast<const float*>(uintptr_t(16))); }) && DrawnSince() == none);
+            CHECK(LineWith("extensions: 'drawn-r' is disabled").find("taken back: 2 drawing requests") != std::string::npos);
+            Frames(1);
+            // In the combat already, and what is another's stays.
+            CHECK(DrawnSince() == (Lines{ Line('q', art, 0, 0, 1), Line('q', mine, 0, 0, 1) }));
+            CHECK(At(art).corners.empty() && At(mine).corners.empty() && At(other).corners[0] == 9);
+            Fight(false);
+            Frames(2);
+            CHECK(DrawnSince() == none);
+        }
+
         // ---- a reload with an end that waits: all of it went with the widgets ----
         {
             const uint64_t waits = newFrame(false);
@@ -6368,6 +6448,7 @@ namespace
             CHECK(!api.Can(WXL_DRAWING_ANIMATIONS) && api.Animation(last, nullptr) == WXL_DRAWING_REFUSED && api.GroupEnd(last, 0) == WXL_DRAWING_REFUSED);
             CHECK(!api.Can(WXL_DRAWING_TEXT) && !api.Can(WXL_DRAWING_LOOKS) && !api.Can(WXL_DRAWING_SCALE) && api.Text(last, nullptr) == WXL_DRAWING_REFUSED &&
                   api.Look(last, 0) == WXL_DRAWING_REFUSED && api.Scale(last, 1) == WXL_DRAWING_REFUSED);
+            CHECK(!api.Can(WXL_DRAWING_CORNERS) && api.Corners(last, nullptr) == WXL_DRAWING_REFUSED);
             Frames(2);
             g_stop();
             CHECK(g_trapped == 0 && g_drawWrong == 0 && FreeLibrary(g_dll));
@@ -7588,6 +7669,7 @@ int main(int argc, char** argv)
     else if (mode == "drawing-lookless") DrawingFirst(offsetof(ext_drawing_api, set_look));
     else if (mode == "drawing-scaleless") DrawingFirst(offsetof(ext_drawing_api, set_scale));
     else if (mode == "drawing-startless") DrawingFirst(offsetof(ext_drawing_api, play_from));
+    else if (mode == "drawing-cornerless") DrawingFirst(offsetof(ext_drawing_api, set_corners));
     else if (mode == "drawing-short") DrawingNone(true);
     else if (mode == "drawing-none") DrawingNone(false);
     else if (mode == "login") Login();

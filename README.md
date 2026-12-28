@@ -33,7 +33,8 @@ the characters when the client draws them, through `wxl.dbc` the rows of the gam
 them, and through `wxl.drawing` what the client can draw for the interface beside its own methods, when it can: frames that
 cut what they hold, levels, an order inside a layer, borders of a texture that do not stretch, textures that are turned,
 masks and sweeps where the player has the newer files they need, animations of another piece than the one their group is
-on, a group of animations played from its middle, texts of so many lines, frames drawn as one piece, a scale of a texture.
+on, a group of animations played from its middle, texts of so many lines, frames drawn as one piece, a scale of a texture,
+its corners moved.
 When the client can, `wxl.interface` loads files of the interface and tells the end of the login screens, `wxl.files` lists a
 folder of the archives, and `wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the
 widgets that have ended, and gives the login screens tooltips, and shows a creature in a model frame, with the clothes

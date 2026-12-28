@@ -207,7 +207,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
                      xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless
                      drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-textless
-                     drawing-lookless drawing-scaleless drawing-startless drawing-short drawing-none
+                     drawing-lookless drawing-scaleless drawing-startless drawing-cornerless drawing-short drawing-none
                      login login-older login-mouseless characters characters-short characters-none
                      variables variables-short variables-none spells spells-short spells-none
                      tooltips tooltips-older tooltips-endless models models-older
