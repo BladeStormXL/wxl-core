@@ -127,7 +127,7 @@ namespace
     void CharacterScreens()
     {
         Serve("characters", g_charactersApi);
-        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e" }) StageServed(name);
+        for (const char* name : { "served-a", "served-b", "served-c", "served-d", "served-e", "served-f", "served-g" }) StageServed(name);
         CHECK(g_start(&g_api) == 1 && g_asked["characters"] == 1 && !Logged("host: no wxl.characters"));
         const auto* const found = Found<WXL_CharactersApi>(WXL_CHARACTERS_API_NAME);
         CHECK(found);
@@ -236,6 +236,14 @@ namespace
         CHECK(look("served-b", lb, 31) == WXL_OK && g_lookMask == 31 && g_lookBytes[0] == 6 && look("served-a", nullptr, 0) == WXL_OK && g_lookMask == 31);
         CHECK(look("served-b", nullptr, 1) == WXL_E_INVALID_ARGUMENT && look("served-b", lb, 32) == WXL_E_INVALID_ARGUMENT && g_lookMask == 31);
         CHECK(look("served-b", nullptr, 0) == WXL_OK && g_lookMask == 0 && look("served-b", lb, 4) == WXL_OK);
+        // The end of one whose look holds, and another's look before the next frame: that one stays.
+        CHECK(look("served-f", la, 3) == WXL_OK && !As("served-f", [] { *g_absent = 1; }) && g_lookMask == 3 && look("served-b", lb, 4) == WXL_OK);
+        Frames(2);
+        CHECK(g_lookMask == 4 && g_lookBytes[0] == 6);
+        // The end of one whose look another's has replaced.
+        CHECK(look("served-g", la, 3) == WXL_OK && look("served-b", lb, 4) == WXL_OK && !As("served-g", [] { *g_absent = 1; }));
+        Frames(2);
+        CHECK(g_lookMask == 4 && g_lookBytes[0] == 6 && Count("1 looks of a creation") == 1);
 
         // ---- the name ----
         uint32_t    code  = 7;

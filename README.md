@@ -34,7 +34,7 @@ them, and through `wxl.drawing` what the client can draw for the interface besid
 cut what they hold, levels, an order inside a layer, borders of a texture that do not stretch, textures that are turned,
 masks and sweeps where the player has the newer files they need, animations of another piece than the one their group is
 on, texts of so many lines, frames drawn as one piece, a scale of a texture. When the client
-can, `wxl.interface` loads files on the login screens and tells their end, `wxl.files` lists a folder of the archives, and
+can, `wxl.interface` loads files of the interface and tells the end of the login screens, `wxl.files` lists a folder of the archives, and
 `wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the widgets that have ended, and gives
 the login screens tooltips, and `wxl.characters` tells the list of characters
 and the server's answers, and takes an order, a limit and the look of a new character.

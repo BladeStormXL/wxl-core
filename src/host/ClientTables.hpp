@@ -880,6 +880,9 @@ namespace wxl::host::client
                 return called->fn(state, called->user);
             }
 
+            /// Main thread, as all that runs scripts.
+            inline bool g_taintAside = false;
+
             struct Own
             {
                 void (*fn)(void*);
@@ -1012,7 +1015,10 @@ namespace wxl::host::client
             if (!g_lua) return 0;
             const detail::Called called{ fn, user };
             const Into           into;
-            return g_lua->protect(s, args, fn ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called));
+            const bool           aside  = detail::g_taintAside; // an error may jump over the AsOwn that changed it
+            const int            answer = g_lua->protect(s, args, fn ? &detail::OnCalled : nullptr, const_cast<detail::Called*>(&called));
+            detail::g_taintAside        = aside;
+            return answer;
         }
 
         /// Nonzero when no addon's taint is on the code that runs.
@@ -1030,8 +1036,16 @@ namespace wxl::host::client
             if (!g_lua) return;
             const detail::Own own{ fn, user };
             const Into        into;
+            const bool        aside = detail::g_taintAside;
+            void* const       state = g_lua->state();
+            if (state && !g_lua->is_secure(state)) detail::g_taintAside = true;
             g_lua->as_own(fn ? &detail::OnOwn : nullptr, const_cast<detail::Own*>(&own));
+            detail::g_taintAside = aside;
         }
+
+        /// Whether an AsOwn that is open found a taint and set it aside: an addon's code led here, though IsSecure says nothing of it.
+        /// What the client itself sets aside, for a notice, is not seen here.
+        inline bool TaintAside() { return detail::g_taintAside; }
 
         /// Whether this client's table has Keep, CallKept, Drop, IsKept and Forward: all five, or none is used.
         inline bool HasKept() { return g_lua && g_lua->struct_size >= offsetof(ext_lua_api, get_global); }

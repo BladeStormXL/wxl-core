@@ -14,7 +14,8 @@
 // changed where the name is pushed.
 //
 // Files. LoadFiles goes to the client as it comes, with the taint in place: the client refuses it while an addon's code runs, and
-// the host does not set that aside. The files may end the extension that asked: nothing of its memory is read once the client has
+// the host does not set that aside. Where it did, for a Signal or a FunctionCallOwn such code led to, the client sees none, and
+// LoadFiles refuses by itself. The files may end the extension that asked: nothing of its memory is read once the client has
 // the names, and `failed` is written by the call that is still its own.
 
 #include "host/Bridges.hpp"
@@ -197,7 +198,7 @@ namespace
     int __cdecl LoadFiles(const char* const* files, uint32_t count, const char* addon, uint32_t* failed)
     {
         if ((count && !files) || count > ui::kFilesMost) return WXL_E_INVALID_ARGUMENT;
-        if (!May("LoadFiles")) return WXL_E_DENIED;
+        if (!May("LoadFiles") || lua::TaintAside()) return WXL_E_DENIED;
         std::vector<std::string> names;
         names.reserve(count);
         for (uint32_t i = 0; i < count; ++i)

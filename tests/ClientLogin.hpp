@@ -120,6 +120,19 @@ namespace
         g_loginFiles[main[0]] = [&] { return order.push_back(std::string("main ") + RunningAs()), true; };
         g_loginFiles[main[2]] = [&] { return order.push_back("last"), true; };
         CHECK(ui->LoadFiles(main, 3, nullptr, &failed) == WXL_E_DENIED && failed == 77 && g_loginLoaded.empty()); // no login screens
+        // An event and two script functions, for what runs with the taint set aside.
+        static const WXL_InterfaceApi* s_ui     = ui;
+        static const WXL_ScriptApi*    s_script = script;
+        static WXL_KeptFunction        s_kept   = 0;
+        static const char*             s_file   = main[0];
+        static std::vector<int>        s_said;
+        WXL_InterfaceEvent             event = 0;
+        const WXL_PushArguments        push  = [](void*, void*) { return s_said.push_back(s_ui->LoadFiles(&s_file, 1, nullptr, nullptr)), 0; };
+        CHECK(As("served-a", [&] {
+            CHECK(ui->AddEvent("TRY_LOAD", WXL_INTERFACE_GLUE, &event) == WXL_OK);
+            CHECK(script->AddFunction("Try_Keep", [](WXL_ScriptCall* call) { s_kept = s_script->Function(call, 1); }) == WXL_OK);
+            CHECK(script->AddFunction("Try_Own", [](WXL_ScriptCall*) { CHECK(s_script->FunctionCallOwn(s_kept, nullptr, 0) == 1); }) == WXL_OK);
+        }));
         // From the notice of a load: after the first file only.
         struct Asking
         {
@@ -152,6 +165,36 @@ namespace
         g_taint = "Addon";
         CHECK(ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_E_DENIED && RunningAs() == "Addon");
         g_taint = nullptr;
+        // Nor where the core put it aside for that code: in a kept function run as the client's own, one inside another, and in a Signal.
+        CHECK(!Call("Try_Keep", { FunctionValue([&](const std::vector<Value>&) {
+            CHECK(RunningAs() == "clean");
+            const int said = ui->LoadFiles(main, 1, nullptr, nullptr);
+            CHECK(As("served-a", [&] { CHECK(ui->Signal(event, push, nullptr) == WXL_OK); }) && s_said.back() == said);
+            return s_said.push_back(ui->LoadFiles(main, 1, nullptr, nullptr)), true;
+        }) }).raised && s_kept);
+        for (const char* const taint : { "Addon", static_cast<const char*>(nullptr), "Addon" })
+        {
+            const int expected = taint ? WXL_E_DENIED : WXL_OK;
+            s_said.clear(), g_loginLoaded.clear();
+            g_taint = taint;
+            CHECK(!Call("Try_Own").raised && As("served-a", [&] { CHECK(ui->Signal(event, push, nullptr) == WXL_OK); }) && g_taint == taint);
+            g_taint = nullptr;
+            CHECK(s_said == std::vector<int>({ expected, expected, expected }) && g_loginLoaded.size() == (taint ? 0u : 4u));
+            CHECK(ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_OK); // over with the call
+        }
+        // The same without a script function around it.
+        g_taint = "Addon";
+        CHECK(As("served-a", [&] { CHECK(script->FunctionCallOwn(s_kept, nullptr, 0) == 1); }));
+        g_taint = nullptr;
+        CHECK(s_said.back() == WXL_E_DENIED && ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_OK);
+        // A script error that jumps over it ends it too.
+        g_taint  = "Addon";
+        g.raise  = &RaiseMemory;
+        g.failAt = g.allocations + 1;
+        CHECK(As("served-a", [&] { CHECK(ui->Signal(event, nullptr, nullptr) == WXL_E_INVALID_ARGUMENT); }) && g_taint);
+        g.failAt = 0;
+        g_taint  = nullptr;
+        CHECK(ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_OK);
         CHECK(OnThread([&] { CHECK(ui->LoadFiles(main, 1, nullptr, nullptr) == WXL_E_DENIED && script->LoginTooltip(1) == WXL_E_DENIED && !script->MouseFocus()); }));
         CHECK(Logged("interface: LoadFiles called by 'core' off the main thread: refused"));
         // Loads nest, each with its own count; a script error stops one file; the names are the core's by then.
