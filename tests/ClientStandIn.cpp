@@ -57,8 +57,8 @@
 //   drawing-first, drawing-turnless, drawing-maskless, drawing-effectless, drawing-ownless, drawing-animationless,
 //   drawing-groupless, drawing-textless, drawing-lookless, drawing-scaleless, drawing-startless
 //            a client whose "drawing" table ends before set_picture, set_turn, set_masks, set_effect, set_own_drawing,
-//            set_animation, set_group_end, set_text, set_look, set_scale, play_from: what is there is served, the animations and the ends of
-//            groups together or not at all
+//            set_animation, set_group_end, set_text, set_look, set_scale, play_from: what is there is served, the animations and the ends
+//            of groups together or not at all
 //   drawing-longer, drawing-short, drawing-none  a client whose "drawing" table holds more, ends before set_sub_level, is absent
 //   login    the files, the end and the tooltips of the login screens, a folder of the archives, the frame under the mouse
 //   login-older, login-mouseless  a client whose "interface", "files" and "widgets" tables end before those, and one whose
@@ -77,6 +77,7 @@
 //   models-older  a client whose "widgets" table ends before set_model_display
 //   items    wxl.items: the answers, the range and the lines of several extensions, every other service from inside a line, while
 //            the client refuses its functions, a fault there
+//   items-held  from inside a line: the settings, the messages, a table of entities, what a script gave, ranges of the disabled
 //   items-short, items-none  a client whose "items" table ends before set_name_line, one without it: no service
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
 //            faults, the other services from inside, a text of a spell asked through another service
@@ -645,7 +646,9 @@ namespace
     int WidgetOutfit(uint64_t widget, const ext_model_outfit* outfit)
     {
         WidgetObject* const w = ModelOf(widget);
-        if (!w || (outfit && (outfit->struct_size < sizeof *outfit || !outfit->display || outfit->display > 1000 || !outfit->race || outfit->race > 11))) return 0;
+        if (!w || (outfit && (outfit->struct_size < sizeof *outfit || !outfit->display || outfit->display > 1000 || !outfit->race ||
+                              outfit->race > 11)))
+            return 0;
         const bool lost = outfit && outfit->race == 9;
         if (outfit && !lost) w->outfit = *outfit;
         if (!outfit) w->outfit.reset();
@@ -1302,7 +1305,8 @@ namespace
             const ext_drawing_animation& c = *change;
             const WidgetObject* const group  = WidgetOf(w.parent);
             const WidgetObject* const target = WidgetOf(c.target ? c.target : group ? group->parent : 0);
-            if (c.struct_size != sizeof c || c.property < 1 || c.property > 8 || c.flags > 3 || !target || (c.flags & 2 && c.property != 1)) return false;
+            if (c.struct_size != sizeof c || c.property < 1 || c.property > 8 || c.flags > 3 || !target || (c.flags & 2 && c.property != 1))
+                return false;
             const bool texture = target->type == "Texture", text = target->type == "FontString", colour = c.property == 1 || c.property == 8;
             if (target->type == "Alpha" || target->type == "Translation" || target->type == "AnimationGroup") return false;
             if (!texture && !(text ? colour || c.property == 3 : c.property <= 4)) return false;
@@ -1349,12 +1353,14 @@ namespace
     int DrawPlay(uint64_t group, float seconds)
     {
         const bool known = seconds >= 0 && seconds <= 86400;
-        return DrawJudge(DrawCall{ 'f', group, known ? int32_t(std::lround(seconds * 1000)) : 0, 0, "", 0 }, kGroups, false, [&](WidgetObject& w) {
-            if (!known || w.plays) return false;
-            w.plays = true, w.playedFrom = seconds;
-            RunScript(w);
-            return true;
-        });
+        return DrawJudge(DrawCall{ 'f', group, known ? int32_t(std::lround(seconds * 1000)) : 0, 0, "", 0 }, kGroups, false,
+                         [&](WidgetObject& w)
+                         {
+                             if (!known || w.plays) return false;
+                             w.plays = true, w.playedFrom = seconds;
+                             RunScript(w);
+                             return true;
+                         });
     }
     /// The table as it is told now, and as a later client's: longer, what follows being none of ours to call.
     struct
@@ -5569,10 +5575,14 @@ namespace
                   api.GroupEnd(group, 0) == done(animations) && api.GroupEnd(group, 1) == done(animations) && DrawnSince().empty() == !animations);
             const WXL_DrawingText two = { sizeof two, 2, 1, -1, 0, 0 };
             CHECK(api.Text(words, nullptr) == done(texts) && api.Text(words, &two) == done(texts) && api.Look(art, 0) == done(looks) && api.Look(art, 1) == done(looks));
-            CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 1) == done(scales) && api.Scale(art, 2) == done(scales) && DrawnSince().size() == size_t(2 * scales));
+            CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 1) == done(scales) &&
+                  api.Scale(art, 2) == done(scales) && DrawnSince().size() == size_t(2 * scales));
             CHECK(api.PlayFrom(group, 1) == WXL_DRAWING_REFUSED && DrawnSince().empty());
         }));
-        CHECK(!As("drawn-a", [] { *g_absent = 1; }) && Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects + own + 2 * animations + texts + looks + scales) + " drawing requests"));
+        CHECK(
+            !As("drawn-a", [] { *g_absent = 1; }) &&
+            Logged("taken back: " + std::to_string(2 + pictures + turns + masks + effects + own + 2 * animations + texts + looks + scales) +
+                   " drawing requests"));
         Frames(2);
         CHECK(At(frame).clip == 0 && At(art).subLevel == 0 && !At(art).picture && At(art).turn[0] == 0 && At(art).masks.empty() && !At(art).effect && !At(bar).ownOff);
         CHECK(!At(moves).change && At(group).end == 0 && !At(words).text && At(art).look == 0 && At(art).ownScale == 1);
@@ -5592,7 +5602,9 @@ namespace
             for (auto& slot : g_drawingApi.later) slot = &Trap;
         }
         const Lines none;
-        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i", "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p", "drawn-q" }) StageDrawn(name);
+        for (const char* name : { "drawn-a", "drawn-b", "drawn-c", "drawn-d", "drawn-e", "drawn-f", "drawn-g", "drawn-h", "drawn-i",
+                                  "drawn-j", "drawn-k", "drawn-l", "drawn-m", "drawn-n", "drawn-o", "drawn-p", "drawn-q" })
+            StageDrawn(name);
         Stage("wxl-drawing", g_built + "\\wxl-drawing\\wxl-drawing.dll", ManifestOf(g_built + "\\wxl-drawing\\wxl.json"));
         CHECK(g_start(&g_api) == 1 && g_asked["drawing"] == 1);
         g_stage(1);
@@ -6046,10 +6058,13 @@ namespace
         // ---- the start of an animation, and of a group ----
         {
             CHECK(api.Can(WXL_DRAWING_ANIMATION_STARTS) && !api.Can("animation-start"));
-            const uint64_t held = newFrame(true), group = MakeWidget("", "AnimationGroup", held), second = MakeWidget("", "AnimationGroup", held),
-                           fade = MakeWidget("", "Alpha", group), gone = MakeWidget("", "AnimationGroup", held);
+            const uint64_t held = newFrame(true), group = MakeWidget("", "AnimationGroup", held),
+                           second = MakeWidget("", "AnimationGroup", held), fade = MakeWidget("", "Alpha", group),
+                           gone = MakeWidget("", "AnimationGroup", held);
             g_widgetObjects[size_t(gone - 1)].alive = false;
-            const WXL_DrawingAnimation waits = { sizeof waits, WXL_ANIMATE_ALPHA, 0, { 0.25f }, { 1 }, 0, 0, WXL_ANIMATION_HOLD_START, 0, 0, 0 };
+            const WXL_DrawingAnimation waits = {
+                sizeof waits, WXL_ANIMATE_ALPHA, 0, { 0.25f }, { 1 }, 0, 0, WXL_ANIMATION_HOLD_START, 0, 0, 0
+            };
             DrawnSince();
             CHECK(As("drawn-q", [&] {
                 CHECK(api.Animation(fade, &waits) == WXL_DRAWING_DONE && At(fade).change->flags == 2 && At(fade).change->from[0] == 0.25f);
@@ -6059,10 +6074,12 @@ namespace
                 change = waits, change.property = WXL_ANIMATE_TURN; // refused by the client, with what was there kept
                 CHECK(api.Animation(fade, &change) == WXL_DRAWING_REFUSED && At(fade).change->flags == 3);
                 DrawnSince();
-                CHECK(api.PlayFrom(group, 2.5f) == WXL_DRAWING_DONE && At(group).playedFrom == 2.5f && DrawnSince() == (Lines{ Line('f', group, 2500, 0, 1) }));
+                CHECK(api.PlayFrom(group, 2.5f) == WXL_DRAWING_DONE && At(group).playedFrom == 2.5f &&
+                      DrawnSince() == (Lines{ Line('f', group, 2500, 0, 1) }));
                 CHECK(api.PlayFrom(group, 0) == WXL_DRAWING_REFUSED); // it plays
                 for (const float wrong : { -0.5f, 86401.0f, NAN, INFINITY }) CHECK(api.PlayFrom(second, wrong) == WXL_DRAWING_REFUSED);
-                for (const uint64_t wrong : { uint64_t(0), gone, uint64_t(1) << 40, held, fade }) CHECK(api.PlayFrom(wrong, 1) == WXL_DRAWING_REFUSED);
+                for (const uint64_t wrong : { uint64_t(0), gone, uint64_t(1) << 40, held, fade })
+                    CHECK(api.PlayFrom(wrong, 1) == WXL_DRAWING_REFUSED);
                 CHECK(!At(second).plays);
                 // Its OnPlay leads back here, on the group that plays now and on another.
                 int inside[2] = { -1, -1 };
@@ -6070,10 +6087,12 @@ namespace
                     g_widgetObjects[size_t(group - 1)].plays = false;
                     inside[0] = api.PlayFrom(second, 3), inside[1] = api.PlayFrom(group, 4);
                 };
-                CHECK(api.PlayFrom(second, 86400) == WXL_DRAWING_DONE && inside[0] == WXL_DRAWING_REFUSED && inside[1] == WXL_DRAWING_DONE && At(group).playedFrom == 4);
+                CHECK(api.PlayFrom(second, 86400) == WXL_DRAWING_DONE && inside[0] == WXL_DRAWING_REFUSED &&
+                      inside[1] == WXL_DRAWING_DONE && At(group).playedFrom == 4);
             }));
             int answers = 1;
-            CHECK(OnThread([&] { answers = api.PlayFrom(group, 0) + api.Can(WXL_DRAWING_ANIMATION_STARTS); }) && answers == 0 && g_drawWrong == 0);
+            CHECK(OnThread([&] { answers = api.PlayFrom(group, 0) + api.Can(WXL_DRAWING_ANIMATION_STARTS); }) && answers == 0 &&
+                  g_drawWrong == 0);
             // An addon, in a combat, on a protected frame: as Play. The OnPlay ends the extension that asked: the play goes on.
             Fight(true);
             const auto stop = [&] { g_widgetObjects[size_t(group - 1)].plays = false; };
@@ -6081,10 +6100,12 @@ namespace
             stop();
             CHECK(AskedBy(addon, "drawn-q", "play", group, 1500, 0) == "1.0" && At(group).playedFrom == 1.5f && g_blocked == notices);
             stop();
-            g_widgetObjects[size_t(group - 1)].script = [&] { CHECK(Call("TD_drawn-q", { fakelua::String("fault"), At(held).object, fakelua::Number(0), fakelua::Number(0) }).raised); };
+            g_widgetObjects[size_t(group - 1)].script = [&]
+            { CHECK(Call("TD_drawn-q", { fakelua::String("fault"), At(held).object, fakelua::Number(0), fakelua::Number(0) }).raised); };
             DrawnSince();
             CHECK(AskedBy(nullptr, "drawn-q", "play", group, 7000, 0) == "1.0");
-            CHECK(At(group).plays && At(group).playedFrom == 7 && LineWith("extensions: 'drawn-q' is disabled").find("taken back: 1 drawing requests") != std::string::npos);
+            CHECK(At(group).plays && At(group).playedFrom == 7 &&
+                  LineWith("extensions: 'drawn-q' is disabled").find("taken back: 1 drawing requests") != std::string::npos);
             Frames(1);
             CHECK(!At(fade).change && At(group).plays && api.PlayFrom(second, 1) == WXL_DRAWING_REFUSED);
             Fight(false);
@@ -7439,7 +7460,13 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|tooltips|tooltips-older|tooltips-endless|models|models-older|items|items-short|items-none|amounts|amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|"
+                    "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
+                    "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
+                    "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
+                    "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
+                    "tooltips|tooltips-older|tooltips-endless|models|models-older|items|items-held|items-short|items-none|amounts|"
+                    "amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7581,6 +7608,7 @@ int main(int argc, char** argv)
     else if (mode == "models") Models();
     else if (mode == "models-older") ModelsOlder();
     else if (mode == "items") Items();
+    else if (mode == "items-held") ItemsHeld();
     else if (mode == "items-short") ItemsNone(true);
     else if (mode == "items-none") ItemsNone(false);
     else if (mode == "amounts") ShownAmounts();

@@ -61,7 +61,8 @@ namespace
                   client::kAnimateMove == WXL_ANIMATE_MOVE && client::kAnimateTurn == WXL_ANIMATE_TURN &&
                   client::kAnimateCoordinates == WXL_ANIMATE_COORDINATES && client::kAnimateFrames == WXL_ANIMATE_FRAMES &&
                   client::kAnimateAngles == WXL_ANIMATE_ANGLES && client::kAnimateColour == WXL_ANIMATE_COLOUR);
-    static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kAnimationHoldStart == WXL_ANIMATION_HOLD_START && client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
+    static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kAnimationHoldStart == WXL_ANIMATION_HOLD_START &&
+                  client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
     static_assert(client::kLookOwnAlpha == WXL_LOOK_OWN_ALPHA && client::kLookFlat == WXL_LOOK_FLAT &&
                   client::kLookWholePixels == WXL_LOOK_WHOLE_PIXELS);
 

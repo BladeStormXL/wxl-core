@@ -66,12 +66,14 @@ namespace
         return false;
     }
 
-    /// From the lowest number of all to the highest; `gap` says whether one between them is in no range.
+    /// From the lowest number of all to the highest; `gap` says whether one between them is in no range. An extension that was disabled
+    /// in a line and still waits for its frame asks for nothing any more.
     Range Cover(const Ranges& ranges, bool& gap)
     {
         gap = false;
         std::vector<Range> all;
-        for (const auto& [owner, range] : ranges) all.push_back(range);
+        for (const auto& [owner, range] : ranges)
+            if (owners::Running(owner)) all.push_back(range);
         if (all.empty()) return {};
         std::sort(all.begin(), all.end(), [](const Range& a, const Range& b) { return a.first < b.first; });
         Range cover = all.front();
@@ -90,7 +92,8 @@ namespace
         const Range wanted = Cover(g_ranges, gap);
         if (wanted != g_range && !ci::SetVolatile(wanted.first, wanted.last)) return false;
         g_range = wanted;
-        if (gap && !g_gap) WLOG_INFO("items: the range %u to %u goes on over the numbers an extension no longer asks for", wanted.first, wanted.last);
+        if (gap && !g_gap)
+            WLOG_INFO("items: the range %u to %u goes on over the numbers an extension no longer asks for", wanted.first, wanted.last);
         g_gap = gap;
         return true;
     }
@@ -127,7 +130,8 @@ namespace
             if (length + all >= size)
             {
                 if (!g_roomTold)
-                    WLOG_WARN("items: the line of '%s' for item %u has no room under those before it: left out", owners::Name(owners::Current()), id);
+                    WLOG_WARN("items: the line of '%s' for item %u has no room under those before it: left out",
+                              owners::Name(owners::Current()), id);
                 g_roomTold = true;
                 return;
             }

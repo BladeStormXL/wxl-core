@@ -33,9 +33,12 @@ namespace
     static_assert(ca::kKinds == WXL_AMOUNT_KINDS && ca::kShort == WXL_AMOUNTS_SHORT && ca::kGrouped == WXL_AMOUNTS_GROUPED &&
                   ca::kSeparatorMost == WXL_AMOUNTS_SEPARATOR && ca::kFactorMost == WXL_AMOUNT_FACTOR_MOST);
     static_assert(ca::kRead == WXL_POINTS_READ && ca::kFinished == WXL_POINTS_FINISHED && ca::kNoSlot == WXL_POINTS_NO_SLOT);
-    static_assert(sizeof(WXL_EffectPoints) == sizeof(ext_effect_points) && offsetof(WXL_EffectPoints, slot) == offsetof(ext_effect_points, slot) &&
-                  offsetof(WXL_EffectPoints, unit) == offsetof(ext_effect_points, unit) && offsetof(WXL_EffectPoints, lowest) == offsetof(ext_effect_points, lowest));
-    static_assert(WXL_AMOUNTS_EVERY == (WXL_AMOUNTS_FIGHT | WXL_AMOUNTS_SPELLS | WXL_AMOUNTS_ITEMS | WXL_AMOUNTS_ENCHANTMENTS | WXL_AMOUNTS_POINTS));
+    static_assert(sizeof(WXL_EffectPoints) == sizeof(ext_effect_points) &&
+                  offsetof(WXL_EffectPoints, slot) == offsetof(ext_effect_points, slot) &&
+                  offsetof(WXL_EffectPoints, unit) == offsetof(ext_effect_points, unit) &&
+                  offsetof(WXL_EffectPoints, lowest) == offsetof(ext_effect_points, lowest));
+    static_assert(WXL_AMOUNTS_EVERY ==
+                  (WXL_AMOUNTS_FIGHT | WXL_AMOUNTS_SPELLS | WXL_AMOUNTS_ITEMS | WXL_AMOUNTS_ENCHANTMENTS | WXL_AMOUNTS_POINTS));
 
     using TextFn   = int(__cdecl*)(void* user, uint32_t enchantment, const char* name, int32_t value, char* out, uint32_t size);
     using PointsFn = int(__cdecl*)(void* user, WXL_EffectPoints* points);
@@ -74,7 +77,8 @@ namespace
     bool Free(const Hold& hold)
     {
         if (!hold.held || hold.owner == owners::Current() || !owners::Running(hold.owner)) return true;
-        WLOG_WARN("amounts: '%s' asks for %s, which '%s' holds: refused", owners::Name(owners::Current()), hold.what, owners::Name(hold.owner));
+        WLOG_WARN("amounts: '%s' asks for %s, which '%s' holds: refused", owners::Name(owners::Current()), hold.what,
+                  owners::Name(hold.owner));
         return false;
     }
     void Take(Hold& hold) { hold.held = true, hold.owner = owners::Current(), hold.given = true; }
@@ -145,7 +149,9 @@ namespace
         factors.fill(1.0);
         if (given)
         {
-            if (given->structSize < sizeof *given || (given->flags & ~(ca::kShort | ca::kGrouped)) || (given->count && !given->factors)) return WXL_E_INVALID_ARGUMENT;
+            if (given->structSize < sizeof *given || (given->flags & ~(ca::kShort | ca::kGrouped)) || given->reserved ||
+                (given->count && !given->factors))
+                return WXL_E_INVALID_ARGUMENT;
             for (uint32_t i = 0; i < (std::min)(given->count, ca::kKinds); ++i)
             {
                 factors[i] = given->factors[i];
@@ -197,7 +203,8 @@ namespace
         return Give(g_points, "SetEffectPoints", ca::HasPoints(), fn, user, [] { return ca::SetEffectPoints(&OnClientPoints); });
     }
 
-    const WXL_AmountsApi g_api = { sizeof(WXL_AmountsApi), WXL_AMOUNTS_API_VERSION, &Served, &SetFactors, &SetEnchantmentText, &SetEffectPoints };
+    const WXL_AmountsApi g_api = { sizeof(WXL_AmountsApi), WXL_AMOUNTS_API_VERSION, &Served, &SetFactors,
+                                   &SetEnchantmentText,    &SetEffectPoints };
 }
 
 namespace wxl::host
@@ -206,9 +213,11 @@ namespace wxl::host
     {
         if (!client::g_amounts) return false;
         g_serving = true;
-        g_served.store(WXL_AMOUNTS_FIGHT | WXL_AMOUNTS_SPELLS | (ca::HasItems() ? WXL_AMOUNTS_ITEMS | WXL_AMOUNTS_ENCHANTMENTS : 0) | (ca::HasPoints() ? WXL_AMOUNTS_POINTS : 0),
+        g_served.store(WXL_AMOUNTS_FIGHT | WXL_AMOUNTS_SPELLS | (ca::HasItems() ? WXL_AMOUNTS_ITEMS | WXL_AMOUNTS_ENCHANTMENTS : 0) |
+                           (ca::HasPoints() ? WXL_AMOUNTS_POINTS : 0),
                        std::memory_order_release);
-        owners::OnDisable("amount requests", [](owners::Id owner) { return LetGo(g_factors, owner) + LetGo(g_text, owner) + LetGo(g_points, owner); });
+        owners::OnDisable("amount requests",
+                          [](owners::Id owner) { return LetGo(g_factors, owner) + LetGo(g_text, owner) + LetGo(g_points, owner); });
         runtime::extensions::PublishInterface(WXL_AMOUNTS_API_NAME, WXL_AMOUNTS_API_VERSION, const_cast<WXL_AmountsApi*>(&g_api));
         return true;
     }

@@ -118,6 +118,10 @@ namespace wxl::runtime::owners
     /// What the innermost Holding of the calling thread says; null for none.
     const char* Held();
 
+    /// For a call that a Holding refuses and another thread may make: whether there is one here, and then a line of the log.
+    /// `call` names the service and the function, "net: Connected".
+    bool RefusedHere(const char* call);
+
     /// Takes back what the owners that were disabled and still hold everything have, one line of the log each. On the main thread;
     /// answers how many owners.
     uint32_t TakeBackLate();

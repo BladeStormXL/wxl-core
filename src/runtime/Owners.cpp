@@ -329,6 +329,13 @@ namespace wxl::runtime::owners
     Holding::~Holding() { g_held = before_; }
     const char* Held() { return g_held; }
 
+    bool RefusedHere(const char* call)
+    {
+        if (!g_held) return false;
+        WLOG_WARN("%s called by '%s' %s: refused", call, Name(Current()), g_held);
+        return true;
+    }
+
     void MainThread() { g_mainThread.store(GetCurrentThreadId(), std::memory_order_release); }
 
     uint32_t TakeBackLate()

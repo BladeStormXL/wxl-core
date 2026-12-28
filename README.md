@@ -34,9 +34,10 @@ them, and through `wxl.drawing` what the client can draw for the interface besid
 cut what they hold, levels, an order inside a layer, borders of a texture that do not stretch, textures that are turned,
 masks and sweeps where the player has the newer files they need, animations of another piece than the one their group is
 on, a group of animations played from its middle, texts of so many lines, frames drawn as one piece, a scale of a texture.
-When the client can, `wxl.interface` loads files of the interface and tells the end of the login screens, `wxl.files` lists a folder of the archives, and
-`wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the widgets that have ended, and gives
-the login screens tooltips, and shows a creature in a model frame, with the clothes and the face an extension gives it, and
+When the client can, `wxl.interface` loads files of the interface and tells the end of the login screens, `wxl.files` lists a
+folder of the archives, and `wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the
+widgets that have ended, and gives the login screens tooltips, and shows a creature in a model frame, with the clothes
+and the face an extension gives it, and
 `wxl.characters` tells the list of characters and the server's answers, and takes an order, a limit and the look of a new character.
 `wxl.variables` keeps settings among the client's own, for the machine, the account or the character.
 `wxl.spells` gives the text of a spell, lets the player hold tools without an item and auras replace spells, and says what the

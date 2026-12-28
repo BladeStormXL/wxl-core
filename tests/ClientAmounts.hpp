@@ -61,16 +61,18 @@ namespace
     int __cdecl OnPointsAsked(void* user, WXL_EffectPoints* points)
     {
         const auto& pointer = *static_cast<Pointer*>(user);
-        CHECK(points->structSize == sizeof *points && points->effect == 1 && points->effects == 6 && points->stacks == 3 && points->pet == 1 && points->slot == 12 &&
-              points->unit == 0x0000000500000006ull);
-        g_told.push_back(std::to_string(points->spell) + "/" + std::to_string(points->stage) + "/" + std::to_string(int(points->lowest)) + "/" + std::to_string(int(points->highest)));
+        CHECK(points->structSize == sizeof *points && points->effect == 1 && points->effects == 6 && points->stacks == 3 &&
+              points->pet == 1 && points->slot == 12 && points->unit == 0x0000000500000006ull);
+        g_told.push_back(std::to_string(points->spell) + "/" + std::to_string(points->stage) + "/" + std::to_string(int(points->lowest)) +
+                         "/" + std::to_string(int(points->highest)));
         points->lowest = pointer.lowest, points->highest = pointer.highest;
         points->spell = 9, points->stacks = 9, points->unit = 9;
         if (pointer.does) pointer.does();
         return pointer.said;
     }
 
-    WXL_AmountFactors FactorsOf(const std::vector<double>& factors, uint32_t flags = 0, const char* thousands = nullptr, const char* decimal = nullptr)
+    WXL_AmountFactors FactorsOf(const std::vector<double>& factors, uint32_t flags = 0, const char* thousands = nullptr,
+                                const char* decimal = nullptr)
     {
         return { sizeof(WXL_AmountFactors), flags, factors.data(), uint32_t(factors.size()), 0, thousands, decimal };
     }
@@ -96,10 +98,13 @@ namespace
             CHECK(As(who, [&] { said = call(); }));
             return said;
         };
-        const auto multiply = [&](const char* who, const WXL_AmountFactors& factors) { return ask(who, [&] { return api.SetFactors(&factors); }); };
+        const auto multiply = [&](const char* who, const WXL_AmountFactors& factors)
+        { return ask(who, [&] { return api.SetFactors(&factors); }); };
         const auto real     = [&](const char* who) { return ask(who, [&] { return api.SetFactors(nullptr); }); };
-        const auto name     = [&](const char* who, Namer* namer) { return ask(who, [&] { return api.SetEnchantmentText(namer ? &OnEnchantmentName : nullptr, namer); }); };
-        const auto change   = [&](const char* who, Pointer* pointer) { return ask(who, [&] { return api.SetEffectPoints(pointer ? &OnPointsAsked : nullptr, pointer); }); };
+        const auto name = [&](const char* who, Namer* namer)
+        { return ask(who, [&] { return api.SetEnchantmentText(namer ? &OnEnchantmentName : nullptr, namer); }); };
+        const auto change = [&](const char* who, Pointer* pointer)
+        { return ask(who, [&] { return api.SetEffectPoints(pointer ? &OnPointsAsked : nullptr, pointer); }); };
         const auto ends     = [](const char* who) { return !As(who, [] { *g_absent = 1; }); };
         const auto shown    = [](std::vector<double> factors, uint32_t flags, const char* separators) {
             factors.resize(14, 1.0);
@@ -113,7 +118,8 @@ namespace
         g_stage(2);
         BuildInterface(1, { "SHOW" }, kGlueToc);
         Frames(2);
-        CHECK(g_factorSets == 1 && multiply("served-b", FactorsOf({ 2 })) == WXL_E_DENIED && shown({ 100, 50 }, 0, ",|.") && g_factorSets == 1);
+        CHECK(g_factorSets == 1 && multiply("served-b", FactorsOf({ 2 })) == WXL_E_DENIED && shown({ 100, 50 }, 0, ",|.") &&
+              g_factorSets == 1);
         CHECK(Logged("amounts: 'served-b' asks for the factors, which 'served-a' holds: refused"));
         CHECK(real("served-b") == WXL_OK && g_factorSets == 1); // it gives up what it does not hold
         CHECK(multiply("served-a", FactorsOf({ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1e9, -5, 0 }, 3, "\xC2\xA0", "1234567")) == WXL_OK);
@@ -125,26 +131,33 @@ namespace
         for (const double bad : { 0.0, -1.0, 1.1e9, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN() })
             CHECK(multiply("served-a", FactorsOf({ 2, bad })) == WXL_E_INVALID_ARGUMENT);
         for (const char* bad : { "", "12345678" })
-            CHECK(multiply("served-a", FactorsOf({ 2 }, 0, bad)) == WXL_E_INVALID_ARGUMENT && multiply("served-a", FactorsOf({ 2 }, 0, nullptr, bad)) == WXL_E_INVALID_ARGUMENT);
+            CHECK(multiply("served-a", FactorsOf({ 2 }, 0, bad)) == WXL_E_INVALID_ARGUMENT &&
+                  multiply("served-a", FactorsOf({ 2 }, 0, nullptr, bad)) == WXL_E_INVALID_ARGUMENT);
         WXL_AmountFactors odd = FactorsOf({});
         odd.structSize        = sizeof odd - 1;
         CHECK(multiply("served-a", odd) == WXL_E_INVALID_ARGUMENT && multiply("served-a", FactorsOf({ 2 }, 4)) == WXL_E_INVALID_ARGUMENT);
         odd = FactorsOf({}), odd.factors = nullptr, odd.count = 1;
         CHECK(multiply("served-a", odd) == WXL_E_INVALID_ARGUMENT && g_factorSets == sets && shown(last, 3, "\xC2\xA0|1234567"));
-        odd.count = 0, odd.structSize = sizeof odd + 8;
+        odd = FactorsOf({}), odd.reserved = 1;
+        CHECK(multiply("served-a", odd) == WXL_E_INVALID_ARGUMENT && g_factorSets == sets && shown(last, 3, "\xC2\xA0|1234567"));
+        odd.reserved = 0, odd.count = 0, odd.structSize = sizeof odd + 8;
         CHECK(multiply("served-a", odd) == WXL_OK && shown({}, 0, ",|."));
         // A list that cannot be read is the extension's fault, and the client is not in it.
         odd.factors = reinterpret_cast<const double*>(uintptr_t(16)), odd.count = 3;
         sets        = g_factorSets;
-        CHECK(!As("served-f", [&] { api.SetFactors(&odd); }) && g_factorSets == sets && LineWith("extensions: 'served-f' is disabled").find("it held nothing to take back") != std::string::npos);
+        CHECK(!As("served-f", [&] { api.SetFactors(&odd); }) && g_factorSets == sets &&
+              LineWith("extensions: 'served-f' is disabled").find("it held nothing to take back") != std::string::npos);
         // Given up, another may ask at once; refused by the client, it holds nothing.
         CHECK(real("served-a") == WXL_OK && none() && real("served-a") == WXL_OK && g_factorSets == sets + 1);
         g_amountsRefuse = true;
         CHECK(multiply("served-a", FactorsOf({ 7 })) == WXL_E_DENIED);
         g_amountsRefuse = false;
-        CHECK(multiply("served-b", FactorsOf({ 2 })) == WXL_OK && shown({ 2 }, 0, ",|.") && multiply("served-a", FactorsOf({ 100 })) == WXL_E_DENIED);
+        CHECK(multiply("served-b", FactorsOf({ 2 })) == WXL_OK && shown({ 2 }, 0, ",|.") &&
+              multiply("served-a", FactorsOf({ 100 })) == WXL_E_DENIED);
         // The one that holds them ends: gone at the next frame, unless another has them by then.
-        CHECK(ends("served-b") && LineWith("extensions: 'served-b' is disabled").find("taken back: 1 amount requests") != std::string::npos && shown({ 2 }, 0, ",|."));
+        CHECK(ends("served-b") &&
+              LineWith("extensions: 'served-b' is disabled").find("taken back: 1 amount requests") != std::string::npos &&
+              shown({ 2 }, 0, ",|."));
         Frames(1);
         CHECK(none());
         CHECK(multiply("served-e", FactorsOf({ 3 })) == WXL_OK && ends("served-e") && multiply("served-a", FactorsOf({ 4 })) == WXL_OK);
@@ -155,8 +168,10 @@ namespace
         // ---- the names of enchantments ----
         Namer a{ "+2000 Strength", 1, nullptr }, c{ "c", 1, nullptr };
         CHECK(EnchantmentName(5, "+20 Strength", 0) == "+20 Strength" && name("served-a", &a) == WXL_OK && g_amountTextSets == 1);
-        CHECK(EnchantmentName(5, "+20 Strength", 0) == "+2000 Strength" && EnchantmentName(6, "+$i Strength", -7) == "+2000 Strength" && Told() == All("5/+20 Strength/0", "6/+$i Strength/-7"));
-        CHECK(name("served-c", &c) == WXL_E_DENIED && Logged("amounts: 'served-c' asks for the names of enchantments, which 'served-a' holds: refused"));
+        CHECK(EnchantmentName(5, "+20 Strength", 0) == "+2000 Strength" && EnchantmentName(6, "+$i Strength", -7) == "+2000 Strength" &&
+              Told() == All("5/+20 Strength/0", "6/+$i Strength/-7"));
+        CHECK(name("served-c", &c) == WXL_E_DENIED &&
+              Logged("amounts: 'served-c' asks for the names of enchantments, which 'served-a' holds: refused"));
         a.said = 0;
         CHECK(EnchantmentName(5, "+20 Strength", 0) == "+20 Strength");
         a.said = -1;
@@ -169,14 +184,17 @@ namespace
         // It may be another function of the same extension; given up, another has it.
         Namer second{ "second", 1, nullptr };
         CHECK(name("served-a", &second) == WXL_OK && EnchantmentName(5, "", 0) == "second" && g_amountTextSets == 1);
-        CHECK(name("served-c", nullptr) == WXL_OK && g_amountText && name("served-a", nullptr) == WXL_OK && !g_amountText && name("served-c", &c) == WXL_OK && EnchantmentName(5, "", 0) == "c");
+        CHECK(name("served-c", nullptr) == WXL_OK && g_amountText && name("served-a", nullptr) == WXL_OK && !g_amountText &&
+              name("served-c", &c) == WXL_OK && EnchantmentName(5, "", 0) == "c");
         Told();
 
         // ---- the points of effects ----
         Pointer p{ 12.5f, 14, 1, nullptr }, q{ 1, 2, 1, nullptr };
-        CHECK(change("served-a", &p) == WXL_OK && change("served-c", &q) == WXL_E_DENIED && Logged("'served-c' asks for the points of effects, which 'served-a' holds: refused"));
+        CHECK(change("served-a", &p) == WXL_OK && change("served-c", &q) == WXL_E_DENIED &&
+              Logged("'served-c' asks for the points of effects, which 'served-a' holds: refused"));
         ext_effect_points points = PointsOf(774, 0, 10, 20);
-        CHECK(AskPoints(points) == 1 && points.lowest == 12.5f && points.highest == 14 && points.spell == 774 && points.stacks == 3 && points.unit == 0x0000000500000006ull);
+        CHECK(AskPoints(points) == 1 && points.lowest == 12.5f && points.highest == 14 && points.spell == 774 && points.stacks == 3 &&
+              points.unit == 0x0000000500000006ull);
         p.said = 2, points = PointsOf(774, 1, 30, 40);
         CHECK(AskPoints(points) == 2 && points.lowest == 12.5f && points.highest == 14 && Told() == All("774/0/10/20", "774/1/30/40"));
         for (const int said : { 0, 3, -1 })
@@ -199,9 +217,11 @@ namespace
             ++inside;
             WXL_InterfaceEvent event = 0;
             char               out[16];
-            CHECK(ui->AddEvent("LATE_EVENT", WXL_INTERFACE_GLUE, &event) == WXL_E_DENIED && variables->Set("late", "1") == WXL_E_DENIED && net->Send(1, "x", 1) == WXL_E_DENIED);
+            CHECK(ui->AddEvent("LATE_EVENT", WXL_INTERFACE_GLUE, &event) == WXL_E_DENIED && variables->Set("late", "1") == WXL_E_DENIED &&
+                  net->Send(1, "x", 1) == WXL_E_DENIED);
             CHECK(spells->Description(133, out, sizeof out) == 0 && items->SetVolatile(1, 2) == WXL_E_DENIED);
-            CHECK(api.SetFactors(nullptr) == WXL_E_DENIED && api.SetEnchantmentText(nullptr, nullptr) == WXL_E_DENIED && api.SetEffectPoints(nullptr, nullptr) == WXL_E_DENIED);
+            CHECK(api.SetFactors(nullptr) == WXL_E_DENIED && api.SetEnchantmentText(nullptr, nullptr) == WXL_E_DENIED &&
+                  api.SetEffectPoints(nullptr, nullptr) == WXL_E_DENIED);
             CHECK(api.Served() == WXL_AMOUNTS_EVERY);
         };
         g_refusals.clear();
@@ -209,7 +229,8 @@ namespace
         points          = PointsOf(774, 0, 10, 20);
         CHECK(EnchantmentName(5, "", 0) == "c" && AskPoints(points) == 1 && inside == 2 && shown({ 4 }, 0, ",|."));
         CHECK(g_refusals.size() == 1 && g_refusals["lua"] == 2); // the host asked for the script state alone, and there was none
-        for (const char* what : { "interface: AddEvent", "variables: Set", "net: Send of 0x1", "spells: Description", "items: SetVolatile", "amounts: SetFactors", "amounts: SetEnchantmentText", "amounts: SetEffectPoints" })
+        for (const char* what : { "interface: AddEvent", "variables: Set", "net: Send of 0x1", "spells: Description", "items: SetVolatile",
+                                  "amounts: SetFactors", "amounts: SetEnchantmentText", "amounts: SetEffectPoints" })
         {
             CHECK(Count(std::string(what) + " called by 'served-c' while the name of an enchantment is written: refused") == 1);
             CHECK(Count(std::string(what) + " called by 'served-a' while the text of a spell is written: refused") == 1);
@@ -225,13 +246,21 @@ namespace
             return uint32_t(std::snprintf(out, size, "%g", read.lowest));
         };
         char text[32];
-        CHECK(As("served-d", [&] { CHECK(spells->Description(774, text, sizeof text) == 4 && !std::strcmp(text, "12.5") && variables->Declare("after", "0", 1) == WXL_OK); }) && asked);
+        CHECK(As("served-d",
+                 [&]
+                 {
+                     CHECK(spells->Description(774, text, sizeof text) == 4 && !std::strcmp(text, "12.5") &&
+                           variables->Declare("after", "0", 1) == WXL_OK);
+                 }) &&
+              asked);
         g_spellsApi.description = stock;
         Told();
 
         // ---- a fault: the client writes its own, and what the extension holds waits for the frame ----
         c.does = p.does = [] { *g_absent = 1; };
-        CHECK(EnchantmentName(5, "+20 Strength", 0) == "+20 Strength" && LineWith("extensions: 'served-c' is disabled").find("in WXL_AmountsApi::SetEnchantmentText; what it holds is taken back at the next frame") != std::string::npos);
+        CHECK(EnchantmentName(5, "+20 Strength", 0) == "+20 Strength" &&
+              LineWith("extensions: 'served-c' is disabled")
+                      .find("in WXL_AmountsApi::SetEnchantmentText; what it holds is taken back at the next frame") != std::string::npos);
         CHECK(g_amountText && EnchantmentName(5, "+20 Strength", 0) == "+20 Strength" && Told().size() == 1);
         // Another has it before that frame.
         CHECK(name("served-d", &second) == WXL_OK && EnchantmentName(5, "", 0) == "second");
@@ -246,18 +275,23 @@ namespace
 
         // ---- another thread, the close ----
         const int before = g_factorSets + g_amountTextSets + g_amountPointSets;
-        CHECK(OnThread([&] {
-            CHECK(api.SetFactors(nullptr) == WXL_E_DENIED && api.SetEnchantmentText(&OnEnchantmentName, &a) == WXL_E_DENIED && api.SetEffectPoints(&OnPointsAsked, &p) == WXL_E_DENIED &&
-                  api.Served() == WXL_AMOUNTS_EVERY);
-        }) && Count("off the main thread: refused") == 3 && before == g_factorSets + g_amountTextSets + g_amountPointSets);
+        CHECK(OnThread(
+                  [&]
+                  {
+                      CHECK(api.SetFactors(nullptr) == WXL_E_DENIED && api.SetEnchantmentText(&OnEnchantmentName, &a) == WXL_E_DENIED &&
+                            api.SetEffectPoints(&OnPointsAsked, &p) == WXL_E_DENIED && api.Served() == WXL_AMOUNTS_EVERY);
+                  }) &&
+              Count("off the main thread: refused") == 3 && before == g_factorSets + g_amountTextSets + g_amountPointSets);
         p.does = nullptr;
-        CHECK(multiply("served-d", FactorsOf({ 5 })) == WXL_OK && change("served-d", &p) == WXL_OK && !none() && g_amountPoints && g_amountText);
+        CHECK(multiply("served-d", FactorsOf({ 5 })) == WXL_OK && change("served-d", &p) == WXL_OK && !none() && g_amountPoints &&
+              g_amountText);
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");
         CHECK(shown({ 5 }, 0, ",|.") && g_amountPoints && g_amountText);
         g_stage(3);
         CHECK(none() && !g_amountPoints && !g_amountText && api.Served() == 0);
         PoisonTables();
-        CHECK(api.SetFactors(nullptr) == WXL_E_DENIED && api.SetEnchantmentText(&OnEnchantmentName, &a) == WXL_E_DENIED && api.SetEffectPoints(&OnPointsAsked, &p) == WXL_E_DENIED);
+        CHECK(api.SetFactors(nullptr) == WXL_E_DENIED && api.SetEnchantmentText(&OnEnchantmentName, &a) == WXL_E_DENIED &&
+              api.SetEffectPoints(&OnPointsAsked, &p) == WXL_E_DENIED);
         g_stop();
         CHECK(g_trapped == 0 && g_wrongUses == 0 && Told().empty() && FreeLibrary(g_dll));
     }
@@ -268,7 +302,8 @@ namespace
         Serve("amounts", g_amountsApi);
         const size_t size    = items ? offsetof(ext_amounts_api, set_effect_points) : offsetof(ext_amounts_api, set_enchantment_text);
         void (*const trap)() = &Trap;
-        for (size_t at = size; at < sizeof g_amountsApi; at += sizeof trap) std::memcpy(reinterpret_cast<char*>(&g_amountsApi) + at, &trap, sizeof trap);
+        for (size_t at = size; at < sizeof g_amountsApi; at += sizeof trap)
+            std::memcpy(reinterpret_cast<char*>(&g_amountsApi) + at, &trap, sizeof trap);
         g_amountsApi.struct_size = uint32_t(size);
         StageServed("served-a");
         CHECK(g_start(&g_api) == 1);
@@ -282,10 +317,14 @@ namespace
         Pointer           p{ 1, 2, 1, nullptr };
         const std::vector two{ 2.0 };
         const auto        factors = FactorsOf(two);
-        CHECK(As("served-a", [&] {
-            CHECK(api->SetFactors(&factors) == WXL_OK && api->SetEnchantmentText(&OnEnchantmentName, &a) == (items ? WXL_OK : WXL_E_UNSUPPORTED));
-            CHECK(api->SetEffectPoints(&OnPointsAsked, &p) == WXL_E_UNSUPPORTED && api->SetEffectPoints(nullptr, nullptr) == WXL_E_UNSUPPORTED);
-        }));
+        CHECK(As("served-a",
+                 [&]
+                 {
+                     CHECK(api->SetFactors(&factors) == WXL_OK &&
+                           api->SetEnchantmentText(&OnEnchantmentName, &a) == (items ? WXL_OK : WXL_E_UNSUPPORTED));
+                     CHECK(api->SetEffectPoints(&OnPointsAsked, &p) == WXL_E_UNSUPPORTED &&
+                           api->SetEffectPoints(nullptr, nullptr) == WXL_E_UNSUPPORTED);
+                 }));
         BuildInterface(1, { "SHOW" }, kGlueToc);
         Frames(2);
         CHECK(g_shownFactors.factors[0] == 2 && !g_amountText == !items);

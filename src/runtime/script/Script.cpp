@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace wxl::runtime::script
@@ -72,7 +73,7 @@ namespace wxl::runtime::script
             uint64_t   host      = 0; ///< the host's number; 0 once the interface it came from ended
             owners::Id owner     = owners::kCore;
             uint32_t   running   = 0;
-            bool       dropped   = false; ///< dropped while it ran: let go when the last call returns
+            bool       dropped   = false; ///< it answers no more: let go when the last call returns, or at the next frame (g_dropLater)
         };
 
         const Host* g_host = nullptr;
@@ -102,6 +103,10 @@ namespace wxl::runtime::script
         std::unordered_set<std::string> g_toldLists; ///< whose refused list the log has named
 
         bool Serving() { return g_host && iface::IsMainThread(); }
+
+        /// What was dropped or released while the client refused its functions (owners::Holding): kept functions by their own
+        /// number, objects once for each release the host is owed. LetGoLate lets them go.
+        std::vector<uint64_t> g_dropLater, g_releaseLater;
 
         /// The call whose function runs now, innermost: the only one that answers. A call kept by its function and
         /// used from another function that it reached (through a kept function it called) would read the stack frame
@@ -328,9 +333,10 @@ namespace wxl::runtime::script
         /// A kept function the caller may use: its own, or any when no extension is the current owner. An extension
         /// reached outside the owners' guard (a window procedure, a hook of its own) runs with the core as the current
         /// owner, and the numbers are not guessed: only another extension is refused.
-        Kept* FindKept(WXL_KeptFunction function)
+        /// `late`: also while the client refuses its functions, for what waits until it does not.
+        Kept* FindKept(WXL_KeptFunction function, bool late = false)
         {
-            if (!Serving() || !function) return nullptr;
+            if (!(Serving() || (late && g_host && owners::Held())) || !function) return nullptr;
             const auto found = g_kept.find(function);
             if (found == g_kept.end()) return nullptr;
             const owners::Id current = owners::Current();
@@ -435,11 +441,12 @@ namespace wxl::runtime::script
 
         void __cdecl ApiFunctionDrop(WXL_KeptFunction function)
         {
-            Kept* kept = FindKept(function);
+            Kept* kept = FindKept(function, true);
             if (!kept || kept->dropped) return;
-            if (kept->running)
+            if (kept->running || owners::Held())
             {
                 kept->dropped = true;
+                if (!kept->running) g_dropLater.push_back(function);
                 return;
             }
             if (kept->host) g_host->Drop(kept->host);
@@ -482,9 +489,10 @@ namespace wxl::runtime::script
         {
             return Serving() && type && type <= g_types.size() && Mine(g_types[type - 1].owner) ? &g_types[type - 1] : nullptr;
         }
-        Made* MadeOf(WXL_Object object)
+        /// `late` as for FindKept.
+        Made* MadeOf(WXL_Object object, bool late = false)
         {
-            if (!Serving() || !object) return nullptr;
+            if (!(Serving() || (late && g_host && owners::Held())) || !object) return nullptr;
             const auto found = g_made.find(object);
             return found != g_made.end() && Mine(found->second.type->owner) ? &found->second : nullptr;
         }
@@ -576,9 +584,25 @@ namespace wxl::runtime::script
 
         void __cdecl ApiObjectRelease(WXL_Object object)
         {
-            Made* made = MadeOf(object);
+            Made* made = MadeOf(object, true);
             if (!made || !made->holds || --made->holds) return;
-            g_host->ObjectRelease(object);
+            // One held again before the frame has two holds of the host's by then, and this one still goes.
+            if (owners::Held()) g_releaseLater.push_back(object);
+            else g_host->ObjectRelease(object);
+        }
+
+        /// Lets go of what could not be then: nothing calls a dropped function, so none of them runs.
+        void LetGoLate()
+        {
+            for (const uint64_t function : std::exchange(g_dropLater, {}))
+            {
+                const auto found = g_kept.find(function);
+                if (found == g_kept.end()) continue;
+                if (found->second.host && g_host) g_host->Drop(found->second.host);
+                g_kept.erase(found);
+            }
+            for (const uint64_t object : std::exchange(g_releaseLater, {}))
+                if (g_made.count(object) && g_host) g_host->ObjectRelease(object);
         }
 
         /// It ends before MouseFocus: a host whose client tells it publishes a longer one.
@@ -598,6 +622,7 @@ namespace wxl::runtime::script
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.
         uint32_t TakeBack(owners::Id owner)
         {
+            LetGoLate();
             uint32_t taken = 0;
             for (auto it = g_kept.begin(); it != g_kept.end();)
             {
@@ -781,6 +806,7 @@ namespace wxl::runtime::script
 
     void Frame()
     {
+        LetGoLate();
         if (g_ended.empty()) return;
         // Taken away first: an end may make, release or end other objects, and so add notes.
         std::vector<uint64_t> ended;
@@ -811,6 +837,8 @@ namespace wxl::runtime::script
         g_running = nullptr;
         g_pushings.clear();
         g_made.clear();
+        g_dropLater.clear();
+        g_releaseLater.clear();
         g_ended.clear();
         g_types.clear();
         g_toldLists.clear();

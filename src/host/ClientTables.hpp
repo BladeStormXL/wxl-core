@@ -575,10 +575,10 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
-static_assert(sizeof(ext_widgets_api) == 152 && offsetof(ext_widgets_api, from_script) == 8 && offsetof(ext_widgets_api, mouse_focus) == 104 &&
-              offsetof(ext_widgets_api, tooltip_line) == 112 && offsetof(ext_widgets_api, set_tooltip_sized) == 120 &&
-              offsetof(ext_widgets_api, set_ended) == 128 && offsetof(ext_widgets_api, set_model_display) == 136 &&
-              offsetof(ext_widgets_api, set_model_outfit) == 144);
+static_assert(sizeof(ext_widgets_api) == 152 && offsetof(ext_widgets_api, from_script) == 8 &&
+              offsetof(ext_widgets_api, mouse_focus) == 104 && offsetof(ext_widgets_api, tooltip_line) == 112 &&
+              offsetof(ext_widgets_api, set_tooltip_sized) == 120 && offsetof(ext_widgets_api, set_ended) == 128 &&
+              offsetof(ext_widgets_api, set_model_display) == 136 && offsetof(ext_widgets_api, set_model_outfit) == 144);
 static_assert(sizeof(ext_model_outfit) == 84 && offsetof(ext_model_outfit, display) == 4 && offsetof(ext_model_outfit, skin) == 20 &&
               offsetof(ext_model_outfit, items) == 40);
 static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, description) == 8 && offsetof(ext_spells_api, set_held_tools) == 16 &&
@@ -586,8 +586,8 @@ static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, descripti
               offsetof(ext_spells_api, set_replacements_changed) == 40 && offsetof(ext_spells_api, set_attack_policy) == 48);
 static_assert(sizeof(ext_items_api) == 32 && offsetof(ext_items_api, set_answer) == 8 && offsetof(ext_items_api, set_volatile) == 16 &&
               offsetof(ext_items_api, set_name_line) == 24);
-static_assert(sizeof(ext_amounts_api) == 32 && offsetof(ext_amounts_api, set_factors) == 8 && offsetof(ext_amounts_api, set_enchantment_text) == 16 &&
-              offsetof(ext_amounts_api, set_effect_points) == 24);
+static_assert(sizeof(ext_amounts_api) == 32 && offsetof(ext_amounts_api, set_factors) == 8 &&
+              offsetof(ext_amounts_api, set_enchantment_text) == 16 && offsetof(ext_amounts_api, set_effect_points) == 24);
 static_assert(sizeof(ext_amount_factors) == 40 && offsetof(ext_amount_factors, factors) == 8 && offsetof(ext_amount_factors, count) == 16 &&
               offsetof(ext_amount_factors, thousands) == 24 && offsetof(ext_amount_factors, decimal) == 32);
 static_assert(sizeof(ext_effect_points) == 48 && offsetof(ext_effect_points, slot) == 28 && offsetof(ext_effect_points, unit) == 32 &&
@@ -2333,7 +2333,11 @@ namespace wxl::host::client
 
         /// The tooltips of the items are multiplied, and the names of enchantments asked: these came together.
         inline bool HasItems() { return g_amounts && g_amounts->struct_size >= offsetof(ext_amounts_api, set_effect_points); }
-        inline bool HasPoints() { return g_amounts && g_amounts->struct_size >= offsetof(ext_amounts_api, set_effect_points) + sizeof g_amounts->set_effect_points; }
+        inline bool HasPoints()
+        {
+            return g_amounts &&
+                   g_amounts->struct_size >= offsetof(ext_amounts_api, set_effect_points) + sizeof g_amounts->set_effect_points;
+        }
 
         /// In place of those before, all of it copied; null for the real numbers.
         inline int SetFactors(const ext_amount_factors* factors)
@@ -2382,7 +2386,10 @@ namespace wxl::host::client
         inline bool HasScale() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, set_scale) + sizeof g_drawing->set_scale; }
 
         /// PlayFrom, and kAnimationHoldStart.
-        inline bool HasStarts() { return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, play_from) + sizeof g_drawing->play_from; }
+        inline bool HasStarts()
+        {
+            return g_drawing && g_drawing->struct_size >= offsetof(ext_drawing_api, play_from) + sizeof g_drawing->play_from;
+        }
 
         /// Whether masks and effects would be drawn now. Not so at the start, nor ever without the files.
         inline bool ProgramReady()

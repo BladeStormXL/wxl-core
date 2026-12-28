@@ -24,7 +24,8 @@ namespace
             CHECK(As(who, [&] { said = call(); }));
             return said;
         };
-        const auto show = [&](const char* who, uint64_t frame, uint32_t display) { return ask(who, [&] { return api.ModelDisplay(frame, display); }); };
+        const auto show = [&](const char* who, uint64_t frame, uint32_t display)
+        { return ask(who, [&] { return api.ModelDisplay(frame, display); }); };
         const auto wear = [&](const char* who, uint64_t frame, uint32_t display, uint32_t race = 1) {
             const WXL_ModelOutfit outfit = { sizeof outfit, display, race, 0, 1, 0, 0, 0, 0, 0, {} };
             return ask(who, [&] { return api.ModelOutfit(frame, &outfit); });
@@ -38,36 +39,45 @@ namespace
         const auto made = [] { return MakeWidget("", "PlayerModel"); };
 
         // ---- every number goes over, and what is refused changes nothing ----
-        const uint64_t player = made(), room = MakeWidget("", "DressUpModel"), plain = MakeWidget("", "Frame"), tabard = MakeWidget("", "TabardModel"), dead = made();
+        const uint64_t player = made(), room = MakeWidget("", "DressUpModel"), plain = MakeWidget("", "Frame"),
+                       tabard = MakeWidget("", "TabardModel"), dead = made();
         g_widgetObjects[size_t(dead - 1)].alive = false;
-        CHECK(show("served-a", player, 49) == WXL_OK && At(player).display == 49 && show("served-a", player, 0) == WXL_OK && At(player).display == 0);
+        CHECK(show("served-a", player, 49) == WXL_OK && At(player).display == 49 && show("served-a", player, 0) == WXL_OK &&
+              At(player).display == 0);
         struct
         {
             WXL_ModelOutfit known;
             uint32_t        later[4];
-        } longer = { { sizeof longer, 50, 5, 1, 8, 11, 12, 13, 14, 15, { 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111 } }, { ~0u, ~0u, ~0u, ~0u } };
+        } longer = { { sizeof longer, 50, 5, 1, 8, 11, 12, 13, 14, 15, { 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111 } },
+                     { ~0u, ~0u, ~0u, ~0u } };
         CHECK(ask("served-a", [&] { return api.ModelOutfit(room, &longer.known); }) == WXL_OK && At(room).outfit);
         const ext_model_outfit got = At(room).outfit.value_or(ext_model_outfit{});
-        CHECK(got.struct_size == sizeof got && got.display == 50 && got.race == 5 && got.sex == 1 && got.class_id == 8 && got.skin == 11 && got.face == 12 &&
-              got.hair_style == 13 && got.hair_colour == 14 && got.facial_hair == 15);
+        CHECK(got.struct_size == sizeof got && got.display == 50 && got.race == 5 && got.sex == 1 && got.class_id == 8 && got.skin == 11 &&
+              got.face == 12 && got.hair_style == 13 && got.hair_colour == 14 && got.facial_hair == 15);
         for (uint32_t i = 0; i < 11; ++i) CHECK(got.items[i] == 101 + i);
         for (const uint64_t wrong : { uint64_t(0), dead, uint64_t(1) << 40, plain, tabard })
-            CHECK(show("served-a", wrong, 49) == WXL_E_DENIED && wear("served-a", wrong, 49) == WXL_E_DENIED && bare("served-a", wrong) == WXL_E_DENIED);
-        CHECK(show("served-a", player, 1001) == WXL_E_DENIED && wear("served-a", room, 1001) == WXL_E_DENIED && wear("served-a", room, 50, 0) == WXL_E_DENIED && worn(room) == 50);
+            CHECK(show("served-a", wrong, 49) == WXL_E_DENIED && wear("served-a", wrong, 49) == WXL_E_DENIED &&
+                  bare("served-a", wrong) == WXL_E_DENIED);
+        CHECK(show("served-a", player, 1001) == WXL_E_DENIED && wear("served-a", room, 1001) == WXL_E_DENIED &&
+              wear("served-a", room, 50, 0) == WXL_E_DENIED && worn(room) == 50);
         const int asked = g_modelSets;
         longer.known.structSize = sizeof(WXL_ModelOutfit) - 4;
         CHECK(ask("served-a", [&] { return api.ModelOutfit(room, &longer.known); }) == WXL_E_INVALID_ARGUMENT && g_modelSets == asked);
         // What cannot be read is the extension's fault, and the frame keeps its outfit.
-        CHECK(!As("served-e", [&] { api.ModelOutfit(room, reinterpret_cast<const WXL_ModelOutfit*>(uintptr_t(16))); }) && g_modelSets == asked && worn(room) == 50);
+        CHECK(!As("served-e", [&] { api.ModelOutfit(room, reinterpret_cast<const WXL_ModelOutfit*>(uintptr_t(16))); }) &&
+              g_modelSets == asked && worn(room) == 50);
         CHECK(OnThread([&] {
             longer.known.structSize = sizeof longer;
-            CHECK(api.ModelDisplay(player, 1) == WXL_E_DENIED && api.ModelOutfit(player, &longer.known) == WXL_E_DENIED && api.ModelOutfit(room, nullptr) == WXL_E_DENIED);
+            CHECK(api.ModelDisplay(player, 1) == WXL_E_DENIED && api.ModelOutfit(player, &longer.known) == WXL_E_DENIED &&
+                  api.ModelOutfit(room, nullptr) == WXL_E_DENIED);
         }) && g_modelSets == asked);
 
         // ---- one for a frame: the last one holds, and the end of the first changes nothing ----
         const uint64_t both = made(), taken = made(), off = made(), refused = made(), seen = made();
-        CHECK(wear("served-b", both, 1) == WXL_OK && wear("served-b", taken, 2) == WXL_OK && wear("served-b", off, 3) == WXL_OK && wear("served-b", refused, 4) == WXL_OK);
-        CHECK(show("served-b", seen, 77) == WXL_OK && wear("served-a", both, 5) == WXL_OK && bare("served-a", off) == WXL_OK && !At(off).outfit);
+        CHECK(wear("served-b", both, 1) == WXL_OK && wear("served-b", taken, 2) == WXL_OK && wear("served-b", off, 3) == WXL_OK &&
+              wear("served-b", refused, 4) == WXL_OK);
+        CHECK(show("served-b", seen, 77) == WXL_OK && wear("served-a", both, 5) == WXL_OK && bare("served-a", off) == WXL_OK &&
+              !At(off).outfit);
         CHECK(wear("served-a", refused, 1001) == WXL_E_DENIED && worn(refused) == 4);
         CHECK(kill("served-b").find("taken back: 2 outfits") != std::string::npos && worn(taken) == 2);
         Frames(1);
@@ -80,7 +90,8 @@ namespace
         const uint64_t tooltip = MakeWidget("Tip", "GameTooltip"), inner = made(), lost = made(), ends = made(), cleared = made();
         WidgetHeard    c{ { "c", [] {} }, nullptr };
         CHECK(ask("served-c", [&] { return api.OnTooltipSized(&OnWidgetTold, &c); }) == WXL_OK);
-        const auto during = [&](uint64_t frame, std::function<void()> script) { g_widgetObjects[size_t(frame - 1)].script = std::move(script); };
+        const auto during = [&](uint64_t frame, std::function<void()> script)
+        { g_widgetObjects[size_t(frame - 1)].script = std::move(script); };
         // It gives the frame another outfit, whose extension then holds it.
         during(inner, [&] { CHECK(wear("served-d", inner, 7) == WXL_OK); });
         CHECK(wear("served-c", inner, 6) == WXL_OK && worn(inner) == 7);
@@ -103,7 +114,8 @@ namespace
         WidgetHeard d{ { "d", nullptr }, [](uint64_t) { *g_absent = 1; } };
         CHECK(ask("served-d", [&] { return api.OnTooltipSized(&OnWidgetTold, &d); }) == WXL_OK);
         during(lost, fault);
-        CHECK(wear("served-a", lost, 10, 9) == WXL_E_DENIED && worn(lost) == 9 && Told().size() == 1 && Logged("extensions: 'served-d' is disabled"));
+        CHECK(wear("served-a", lost, 10, 9) == WXL_E_DENIED && worn(lost) == 9 && Told().size() == 1 &&
+              Logged("extensions: 'served-d' is disabled"));
         Frames(1);
         CHECK(!At(lost).outfit && !At(inner).outfit && !At(cleared).outfit && !At(refused).outfit && worn(room) == 50 && worn(both) == 5);
 
@@ -125,7 +137,8 @@ namespace
         const int last = g_modelSets;
         CHECK(worn(game) == 20); // the client takes it off itself
         PoisonTables();
-        CHECK(api.ModelDisplay(game, 1) == WXL_E_DENIED && api.ModelOutfit(game, nullptr) == WXL_E_DENIED && api.ModelOutfit(game, &longer.known) == WXL_E_DENIED && g_modelSets == last);
+        CHECK(api.ModelDisplay(game, 1) == WXL_E_DENIED && api.ModelOutfit(game, nullptr) == WXL_E_DENIED &&
+              api.ModelOutfit(game, &longer.known) == WXL_E_DENIED && g_modelSets == last);
         g_stop();
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }
@@ -135,14 +148,16 @@ namespace
     {
         const size_t size = offsetof(ext_widgets_api, set_model_display);
         void (*const trap)() = &Trap;
-        for (size_t at = size; at < sizeof g_widgets; at += sizeof trap) std::memcpy(reinterpret_cast<char*>(&g_widgets) + at, &trap, sizeof trap);
+        for (size_t at = size; at < sizeof g_widgets; at += sizeof trap)
+            std::memcpy(reinterpret_cast<char*>(&g_widgets) + at, &trap, sizeof trap);
         g_widgets.struct_size = uint32_t(size);
         StageServed("served-a");
         CHECK(g_start(&g_api) == 1);
         g_stage(1);
         g_stage(2);
         const auto* const api = Found<WXL_ScriptApi>(WXL_SCRIPT_API_NAME);
-        CHECK(api && api->OnWidgetEnd && api->structSize == offsetof(WXL_ScriptApi, ModelDisplay) && !api->ModelDisplay && !api->ModelOutfit);
+        CHECK(api && api->OnWidgetEnd && api->structSize == offsetof(WXL_ScriptApi, ModelDisplay) && !api->ModelDisplay &&
+              !api->ModelOutfit);
         BuildInterface(1, { "SHOW" }, kGlueToc);
         Frames(2);
         BuildInterface(2, { "SHOW" }, "Interface\\FrameXML\\FrameXML.toc");

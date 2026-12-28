@@ -128,6 +128,7 @@ namespace
     int __cdecl ApiRegisterFunction(const char* name, WXL_LuaFunction fn)
     {
         if (!wxl::host::client::g_interface || !name || !*name || !fn || std::strlen(name) >= sizeof Entry{}.name) return 0;
+        if (owners::RefusedHere("lua: RegisterFunction")) return 0;
         Entry* e = nullptr;
         for (Entry& held : g_entries)
             if (std::strcmp(held.name, name) == 0) e = &held;
@@ -156,6 +157,7 @@ namespace
     /// The set is the calling extension's: its callbacks run as it, and it is taken back with it.
     int __cdecl ApiRegisterSettings(const WXL_SettingsSet* set)
     {
+        if (owners::RefusedHere("lua: RegisterSettings")) return 0;
         return wxl::runtime::luasettings::Add(set, owners::Current()) ? 1 : 0;
     }
 

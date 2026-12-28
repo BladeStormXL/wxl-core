@@ -74,8 +74,12 @@ namespace wxl::runtime::settings
 
         void (*g_declared)(const std::string& ext) = nullptr;
 
+        // While the client refuses its functions (owners::Holding) nothing changes here: a change runs OnSettingChanged of every
+        // extension, whose services would all refuse. The reads answer.
+
         int __cdecl ApiDeclare(const WXL_SettingDecl* decls, uint32_t count)
         {
+            if (owners::RefusedHere("settings: Declare")) return WXL_E_DENIED;
             const std::string ext    = CallerName();
             const int         status = Shared().Declare(ext, decls, count);
             if (status == WXL_OK && g_declared) g_declared(ext);
@@ -96,6 +100,7 @@ namespace wxl::runtime::settings
         int __cdecl ApiSet(const char* key, const char* value)
         {
             if (!key || !value) return WXL_E_INVALID_ARGUMENT;
+            if (owners::RefusedHere("settings: Set")) return WXL_E_DENIED;
             return Shared().Set(CallerName(), key, value);
         }
 
@@ -109,6 +114,7 @@ namespace wxl::runtime::settings
         int __cdecl ApiSetOf(const char* extension, const char* key, const char* value)
         {
             if (!extension || !key || !value) return WXL_E_INVALID_ARGUMENT;
+            if (owners::RefusedHere("settings: SetOf")) return WXL_E_DENIED;
             return Shared().Set(extension, key, value);
         }
 

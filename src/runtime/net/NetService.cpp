@@ -43,6 +43,7 @@ namespace wxl::runtime::net
 
         int __cdecl ApiSetHandler(uint32_t opcode, WXL_NetHandler handler, void* user)
         {
+            if (owners::RefusedHere("net: SetHandler")) return WXL_E_DENIED;
             const owners::Id owner  = owners::Current();
             const int        status = g_handlers.Set(owner, opcode, handler, user);
             if (status == WXL_OK) WLOG_INFO("net: opcode 0x%X handled by %s", opcode, owners::Name(owner));
@@ -57,9 +58,13 @@ namespace wxl::runtime::net
             return status;
         }
 
-        int __cdecl ApiClearHandler(uint32_t opcode) { return g_handlers.Clear(owners::Current(), opcode); }
+        int __cdecl ApiClearHandler(uint32_t opcode)
+        {
+            if (owners::RefusedHere("net: ClearHandler")) return WXL_E_DENIED;
+            return g_handlers.Clear(owners::Current(), opcode);
+        }
 
-        int __cdecl ApiConnected() { return g_host && g_host->connected() ? 1 : 0; }
+        int __cdecl ApiConnected() { return !owners::RefusedHere("net: Connected") && g_host && g_host->connected() ? 1 : 0; }
 
         int __cdecl ApiSend(uint32_t opcode, const void* data, uint32_t size)
         {
@@ -75,6 +80,7 @@ namespace wxl::runtime::net
 
         int __cdecl ApiSetCharacterCreate(WXL_NetCreateHandler handler, void* user)
         {
+            if (owners::RefusedHere("net: SetCharacterCreate")) return WXL_E_DENIED;
             const owners::Id owner  = owners::Current();
             const int        status = g_createHandlers.Set(owner, handler, user);
             if (status == WXL_OK)

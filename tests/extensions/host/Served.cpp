@@ -36,6 +36,12 @@ extern "C"
     WXL_EXPORT int Test_As(void (*fn)(void*), void* context) { return g_api->Run(g_self, fn, context); }
     /// Whose code runs.
     WXL_EXPORT uint32_t Test_Self() { return g_api->Self(); }
+    /// Hears `event` for this extension.
+    WXL_EXPORT int Test_Connect(uint32_t event, WXL_EventFn fn, void* user)
+    {
+        WXL_Connection made{};
+        return g_api->Connect(event, WXL_Handle{}, 0, fn, user, nullptr, &made);
+    }
     /// A service as this extension finds it.
     WXL_EXPORT const void* Test_Find(const char* name, uint32_t version) { return g_api->GetInterface(name, version); }
 

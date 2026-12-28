@@ -211,7 +211,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      login login-older login-mouseless characters characters-short characters-none
                      variables variables-short variables-none spells spells-short spells-none
                      tooltips tooltips-older tooltips-endless models models-older
-                     items items-short items-none
+                     items items-held items-short items-none
                      amounts amounts-itemless amounts-pointless amounts-short amounts-none given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
