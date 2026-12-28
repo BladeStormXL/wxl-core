@@ -626,11 +626,23 @@ extern "C"
         float    forward_x, forward_y, forward_z;
         float    up_x, up_y, up_z;
     };
+    struct ext_stage_weapon
+    {
+        uint32_t display; ///< of ItemDisplayInfo; 0: an empty hand
+        uint32_t inventory_type;
+    };
+    struct ext_stage_clothes
+    {
+        uint32_t         struct_size;
+        uint32_t         items[11];  ///< as in ext_model_outfit
+        ext_stage_weapon weapons[3]; ///< main hand, off hand, ranged
+    };
     struct ext_stages_api
     {
         uint32_t struct_size;
         uint32_t version;
-        /// A stage ends with `close`, its frame, the interface and this DLL.
+        /// A stage ends with `close`, its frame, the interface and this DLL. That of the screen where a character is made: as soon as the
+        /// screen is left.
         int (*open)(uint64_t frame, uint64_t* stage);
         int (*close)(uint64_t stage);
         int (*set_camera)(uint64_t stage, const ext_stage_camera* camera);
@@ -646,6 +658,11 @@ extern "C"
         int (*point)(uint64_t model, uint32_t attachment, ext_stage_point* out);
         int (*sequence)(uint64_t model, uint32_t animation, int32_t variation, uint32_t* ms);
         int (*has_bone)(uint64_t model, uint32_t key_bone);
+        // ---- a client of before ends here ----
+        /// 1: the background, 2: the character of the screen where one is made. The same number each time, told ready again whenever the
+        /// client made it again; not counted.
+        int (*client_model)(uint64_t stage, uint32_t which, uint64_t* model);
+        int (*wear)(uint64_t model, const ext_stage_clothes* clothes); ///< null: its own
     };
     /// Amounts: the shown numbers, multiplied by a factor for each kind, and what a text of an enchantment or of a spell is made of. Each
     /// answers 1, or 0 with nothing changed. While one of the two functions runs every table of the main thread refuses.
@@ -732,7 +749,10 @@ static_assert(sizeof(ext_stage_place) == 56 && offsetof(ext_stage_place, parent)
 static_assert(sizeof(ext_stage_animation) == 28 && offsetof(ext_stage_animation, key_bone) == 12 &&
               offsetof(ext_stage_animation, flags) == 24);
 static_assert(sizeof(ext_stage_point) == 40 && offsetof(ext_stage_point, forward_x) == 16 && offsetof(ext_stage_point, up_x) == 28);
-static_assert(sizeof(ext_stages_api) == 104 && offsetof(ext_stages_api, open) == 8 && offsetof(ext_stages_api, close) == 16 &&
+static_assert(sizeof(ext_stage_weapon) == 8 && sizeof(ext_stage_clothes) == 72 && offsetof(ext_stage_clothes, items) == 4 &&
+              offsetof(ext_stage_clothes, weapons) == 48);
+static_assert(offsetof(ext_stages_api, client_model) == 104 && offsetof(ext_stages_api, wear) == 112);
+static_assert(sizeof(ext_stages_api) == 120 && offsetof(ext_stages_api, open) == 8 && offsetof(ext_stages_api, close) == 16 &&
               offsetof(ext_stages_api, set_camera) == 24 && offsetof(ext_stages_api, add) == 32 && offsetof(ext_stages_api, place) == 40 &&
               offsetof(ext_stages_api, animate) == 48 && offsetof(ext_stages_api, remove) == 56 &&
               offsetof(ext_stages_api, set_told) == 64 && offsetof(ext_stages_api, camera) == 72 && offsetof(ext_stages_api, point) == 80 &&
@@ -918,7 +938,8 @@ namespace wxl::host::client
         g_items     = Get<ext_items_api>("items", kItemsVersion);
         g_sound     = Get<ext_sound_api>("sound", kSoundVersion);
         g_addons    = Get<ext_addons_api>("addons", kAddonsVersion);
-        g_stages    = Get<ext_stages_api>("stages", kStagesVersion);
+        // Taken without its last two functions too: stages::HasClientModels says so.
+        g_stages    = Get<ext_stages_api>("stages", kStagesVersion, offsetof(ext_stages_api, client_model));
         // Taken without its last two functions too: amounts::HasItems and amounts::HasPoints say which.
         g_amounts   = Get<ext_amounts_api>("amounts", kAmountsVersion, offsetof(ext_amounts_api, set_enchantment_text));
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
@@ -2662,7 +2683,8 @@ namespace wxl::host::client
     {
         /// What is told, the flags and the bounds, the same as those of wxl.stages. It has no kGone: a model that left with its particles
         /// is no longer counted, nor what stood on it. An older client does not tell it.
-        constexpr uint32_t kReady = 1, kNever = 2, kEnded = 3, kGone = 4, kHidden = 1, kBlend = 1, kOnce = 2, kLetEnd = 1;
+        constexpr uint32_t kReady = 1, kNever = 2, kEnded = 3, kGone = 4, kHidden = 1, kBlend = 1, kOnce = 2, kLetEnd = 1,
+                           kBackground = 1, kCharacter = 2;
         constexpr float    kFarthest = 100000, kSmallest = 0.0001f, kLargest = 1000;
         /// The most stages and the most models of all of them held at once, the longest time in ms a model without a number is still
         /// counted, and the room for a path with its zero.
@@ -2753,6 +2775,22 @@ namespace wxl::host::client
             if (!g_stages) return 0;
             const Into into;
             return g_stages->has_bone(model, keyBone);
+        }
+
+        /// Whether the client gives its own models, and has a model wear other clothes.
+        inline bool HasClientModels()
+        { return g_stages && g_stages->struct_size >= offsetof(ext_stages_api, wear) + sizeof g_stages->wear; }
+        inline int  ClientModel(uint64_t stage, uint32_t which, uint64_t* model)
+        {
+            if (!HasClientModels()) return 0;
+            const Into into;
+            return g_stages->client_model(stage, which, model);
+        }
+        inline int Wear(uint64_t model, const ext_stage_clothes* clothes)
+        {
+            if (!HasClientModels()) return 0;
+            const Into into;
+            return g_stages->wear(model, clothes);
         }
     }
 

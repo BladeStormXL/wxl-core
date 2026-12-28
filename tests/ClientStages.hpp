@@ -22,7 +22,10 @@ namespace
         std::optional<ext_model_outfit> worn;
         ext_stage_place                 place{};
         ext_stage_animation             plays{};
-        bool                            ready = false;
+        bool                            ready    = false;
+        uint32_t                        ofClient = 0; ///< 1: the background, 2: the character of the creation screen
+        bool                            asked    = false;
+        std::optional<ext_stage_clothes> clothes{};
     };
     std::map<uint64_t, ShownStage>                        g_shownStages;
     std::map<uint64_t, ShownModel>                        g_shownModels;
@@ -31,13 +34,16 @@ namespace
     uint64_t                                              g_lastStage = 1000;
     int                                                   g_stageCalls = 0, g_stageToldSets = 0;
     bool                                                  g_noStageTold = false;
+    uint64_t                                              g_creation = 0; ///< the frame of the screen where a character is made
     void (*g_stageTold)(uint64_t, uint32_t, int32_t)      = nullptr;
 
-    /// The client drops a stage whose frame is gone before it does anything else.
+    /// The client drops a stage whose frame is gone before it does anything else, and that of the creation screen once it is hidden.
     void SweepShown()
     {
         ++g_stageCalls;
-        std::erase_if(g_shownStages, [](const auto& one) { return !WidgetOf(one.second.frame); });
+        std::erase_if(g_shownStages, [](const auto& one) {
+            return !WidgetOf(one.second.frame) || (one.second.frame == g_creation && !WidgetVisible(g_creation));
+        });
         std::erase_if(g_shownModels, [](const auto& one) { return !g_shownStages.contains(one.second.stage); });
         std::erase_if(g_shownLeaving, [](uint64_t stage) { return !g_shownStages.contains(stage); });
     }
@@ -59,10 +65,15 @@ namespace
         [](uint64_t frame, uint64_t* stage) {
             SweepShown();
             const WidgetObject* const widget = WidgetOf(frame);
-            if (!widget || widget->type != "Model" || g_shownStages.size() == 256) return 0;
+            const bool creation = frame && frame == g_creation && WidgetVisible(frame);
+            if (!widget || (widget->type != "Model" && !creation) || g_shownStages.size() == 256) return 0;
             for (const auto& [number, shown] : g_shownStages)
                 if (shown.frame == frame) return 0;
             g_shownStages[*stage = ++g_lastStage] = { frame };
+            if (!creation) return 1;
+            g_shownModels[++g_lastStage] = { *stage, "background" }, g_shownModels[g_lastStage].ofClient = 1;
+            g_shownModels[++g_lastStage] = { *stage, "character" }, g_shownModels[g_lastStage].ofClient = 2;
+            g_shownModels[g_lastStage].place.parent = g_lastStage - 1;
             return 1;
         },
         [](uint64_t stage) { return SweepShown(), g_shownStages.erase(stage) ? (SweepShown(), 1) : 0; },
@@ -78,7 +89,8 @@ namespace
                                      : what->file_id ? "#" + std::to_string(what->file_id)
                                                      : "";
             if (!g_shownStages.contains(stage) || what->struct_size != sizeof *what || what->reserved || text.empty() ||
-                g_shownModels.size() + g_shownLeaving.size() >= 64 || (what->outfit && what->outfit->display != what->display))
+                std::ranges::count_if(g_shownModels, [](const auto& one) { return !one.second.ofClient; }) + g_shownLeaving.size() >= 64 ||
+                (what->outfit && what->outfit->display != what->display))
                 return 0;
             ShownModel& shown = g_shownModels[*model = ++g_lastStage] = { stage, text };
             if (what->outfit) shown.worn = *what->outfit;
@@ -99,7 +111,9 @@ namespace
         },
         [](uint64_t model, uint32_t flags) {
             const ShownModel* const shown = ShownAt(model);
-            if (!shown || flags > 1) return 0;
+            if (!shown || flags > 1 || shown->ofClient) return 0;
+            for (auto& [number, other] : g_shownModels)
+                if (other.ofClient == 2 && StandsOn(number, model)) other.place.parent = number - 1;
             const bool            stays = flags && shown->ready;
             std::vector<uint64_t> gone;
             for (const auto& [number, other] : g_shownModels)
@@ -130,13 +144,26 @@ namespace
             const ShownModel* const shown = ShownAt(model);
             return shown && shown->ready && keyBone == 26 ? 1 : 0;
         },
+        [](uint64_t stage, uint32_t which, uint64_t* model) {
+            SweepShown();
+            for (auto& [number, shown] : g_shownModels)
+                if (shown.stage == stage && shown.ofClient && shown.ofClient == which) return shown.asked = true, *model = number, 1;
+            return 0;
+        },
+        [](uint64_t model, const ext_stage_clothes* clothes) {
+            ShownModel* const shown = ShownAt(model);
+            if (!shown || (shown->ofClient != 2 && !shown->what.starts_with("display"))) return 0;
+            if (clothes && (clothes->struct_size != sizeof *clothes || clothes->weapons[0].inventory_type == 14)) return 0;
+            return shown->clothes = clothes ? std::optional(*clothes) : std::nullopt, 1;
+        },
     };
 
     /// The files of all that wait are read.
     void ReadShown()
     {
         for (auto& [number, shown] : g_shownModels)
-            if (!shown.ready && shown.what != "absent.m2") shown.ready = true, g_stageNotices.push_back({ number, 1, -1 });
+            if (!shown.ready && shown.what != "absent.m2" && (!shown.ofClient || shown.asked))
+                shown.ready = true, g_stageNotices.push_back({ number, 1, -1 });
     }
     /// The start of a frame, then the DLL's own work.
     void StageFrame()
@@ -529,6 +556,182 @@ namespace
         WXL_Stage stage = 77;
         CHECK(api.Open(frame, &stage) == WXL_E_DENIED && !stage && api.Close(late) == WXL_E_DENIED && !api.HasBone(model, 26) &&
               api.OnTold(&OnStageTold, &b) == WXL_E_DENIED);
+        g_stop();
+        CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
+    }
+
+    /// The screen where a character is made: its two models, who holds it, and what is left of it. `older`: a client that has the stages
+    /// without that.
+    void StagesCreation(bool older)
+    {
+        Serve("stages", g_stagesApi);
+        if (older) g_stagesApi.struct_size = offsetof(ext_stages_api, client_model);
+        for (const char* name : { "served-a", "served-b", "served-c" }) StageServed(name);
+        CHECK(g_start(&g_api) == 1);
+        const auto* const found = Found<WXL_StagesApi>(WXL_STAGES_API_NAME);
+        CHECK(found);
+        if (!found) return;
+        const WXL_StagesApi& api = *found;
+        g_stage(1);
+        g_stage(2);
+        BuildInterface(1, { "SHOW" }, kGlueToc);
+        const uint64_t screen = MakeWidget("CharacterCreate", "ModelFFX");
+        const auto     ask    = [&](const char* who, auto&& call) {
+            int said = -1;
+            CHECK(As(who, [&] { said = call(); }));
+            return said;
+        };
+        const auto open = [&](const char* who, uint64_t frame) {
+            WXL_Stage stage = 77;
+            const int said  = ask(who, [&] { return api.Open(frame, &stage); });
+            CHECK(said == (stage ? WXL_OK : WXL_E_DENIED) && stage != 77);
+            return stage;
+        };
+        const auto put = [&](const char* who, uint64_t stage, uint32_t display = 0) {
+            const WXL_StageAdd what  = { sizeof what, 0, "a.m2", nullptr, display, 0 };
+            WXL_StageModel     model = 77;
+            CHECK(ask(who, [&] { return api.Add(stage, &what, &model); }) == (model ? WXL_OK : WXL_E_DENIED) && model != 77);
+            return model;
+        };
+        const auto on = [&](const char* who, uint64_t model, uint64_t parent) {
+            const WXL_StagePlace place = { sizeof place, 0, parent, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0 };
+            return ask(who, [&] { return api.Place(model, &place); });
+        };
+        const auto own = [&](const char* who, uint64_t stage, uint32_t which, int as = WXL_OK) {
+            WXL_StageModel model = 77;
+            CHECK(ask(who, [&] { return api.ClientModel(stage, which, &model); }) == as && (as == WXL_OK) == (model != 0));
+            return model;
+        };
+        const auto wear   = [&](const char* who, uint64_t model, const WXL_StageClothes* clothes)
+        { return ask(who, [&] { return api.Wear(model, clothes); }); };
+        const auto remove = [&](const char* who, uint64_t model, uint32_t flags)
+        { return ask(who, [&] { return api.Remove(model, flags); }); };
+        const auto text = [](const char* who, uint64_t model, int notice)
+        { return who + std::to_string(model) + "/" + std::to_string(notice) + "/-1"; };
+        StageHeard a{ "a", nullptr }, b{ "b", nullptr };
+        CHECK(ask("served-a", [&] { return api.OnTold(&OnStageTold, &a); }) == WXL_OK &&
+              ask("served-b", [&] { return api.OnTold(&OnStageTold, &b); }) == WXL_OK);
+        WXL_StageClothes clothes = { sizeof clothes, {}, {} };
+        for (uint32_t i = 0; i < WXL_OUTFIT_ITEMS; ++i) clothes.items[i] = 100 + i;
+        for (uint32_t i = 0; i < WXL_STAGE_WEAPONS; ++i) clothes.weapons[i] = { 200 + i, 300 + i };
+
+        if (older)
+        {
+            // It refuses the screen by itself, and has nobody wear other clothes.
+            CHECK(!open("served-a", screen));
+            const uint64_t shop = open("served-a", MakeWidget("", "Model")), body = put("served-a", shop, 49);
+            CHECK(shop && body && !own("served-a", shop, WXL_STAGE_CHARACTER, WXL_E_UNSUPPORTED) &&
+                  wear("served-a", body, &clothes) == WXL_E_UNSUPPORTED && wear("served-a", body, nullptr) == WXL_E_UNSUPPORTED &&
+                  !g_shownModels[body].clothes);
+            g_stage(3);
+            PoisonTables();
+            g_stop();
+            CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
+            return;
+        }
+        g_creation = screen;
+
+        // ---- one stage for all: the first that opens it holds it ----
+        WidgetOf(screen)->shown = false;
+        CHECK(!open("served-a", screen) && !Logged("asks for a frame"));
+        WidgetOf(screen)->shown = true;
+        const uint64_t stage = open("served-a", screen);
+        CHECK(stage && !open("served-b", screen) && !open("served-b", screen) && !open("served-a", screen));
+        CHECK(Count("stages: 'served-b' asks for a frame that shows a stage of 'served-a': refused until that one is closed") == 1 &&
+              Count("asks for a frame") == 1);
+
+        // ---- its two models: told of once asked for, to the one that holds them, and again for each new body ----
+        ReadShown();
+        StageFrame();
+        CHECK(Told().empty());
+        const uint64_t background = own("served-a", stage, WXL_STAGE_BACKGROUND), character = own("served-a", stage, WXL_STAGE_CHARACTER);
+        CHECK(background != character && own("served-a", stage, WXL_STAGE_CHARACTER) == character &&
+              g_shownModels[character].ofClient == 2 && g_shownModels[background].ofClient == 1);
+        CHECK(!own("served-a", stage, 0, WXL_E_DENIED) && !own("served-a", stage, 3, WXL_E_DENIED) &&
+              !own("served-b", stage, WXL_STAGE_CHARACTER, WXL_E_DENIED) &&
+              ask("served-a", [&] { return api.ClientModel(stage, 1, nullptr); }) == WXL_E_INVALID_ARGUMENT);
+        const uint64_t shop = open("served-a", MakeWidget("", "Model"));
+        CHECK(!own("served-a", shop, WXL_STAGE_CHARACTER, WXL_E_DENIED) && ask("served-a", [&] { return api.Close(shop); }) == WXL_OK);
+        ReadShown();
+        StageFrame();
+        CHECK(Told() == All(text("a", background, 1), text("a", character, 1)));
+        for (int body = 0; body < 2; ++body)
+        {
+            g_shownModels[character].ready = false;
+            CHECK(ask("served-a", [&] { return api.HasBone(character, 26); }) == 0);
+            ReadShown();
+            StageFrame();
+            CHECK(Told() == All(text("a", character, 1)) && ask("served-a", [&] { return api.HasBone(character, 26); }) == 1);
+        }
+
+        // ---- they take no place, and are not removed: the client is not asked ----
+        const int calls = g_stageCalls;
+        CHECK(remove("served-a", character, 0) == WXL_E_DENIED && remove("served-a", background, WXL_STAGE_LET_END) == WXL_E_DENIED &&
+              g_stageCalls == calls);
+        std::vector<uint64_t> added;
+        while (const uint64_t model = put("served-a", stage)) added.push_back(model);
+        CHECK(added.size() == 32 && Logged("'served-a' holds 32 models of 32 held by all"));
+
+        // ---- the character goes back to its background when what it stands on is taken off, with what it holds ----
+        const uint64_t base = added[0], seat = added[1], held = added[2];
+        CHECK(on("served-a", seat, base) == WXL_OK && on("served-a", character, seat) == WXL_OK &&
+              on("served-a", held, character) == WXL_OK && own("served-a", stage, WXL_STAGE_CHARACTER) == character &&
+              remove("served-a", base, 0) == WXL_OK);
+        CHECK(on("served-a", seat, 0) == WXL_E_DENIED && on("served-a", held, character) == WXL_OK &&
+              g_shownModels[character].place.parent == background && g_shownModels.size() == 32);
+        CHECK(put("served-a", stage) && put("served-a", stage) && !put("served-a", stage));
+
+        // ---- clothes: every number at its place, and none ----
+        CHECK(wear("served-a", character, &clothes) == WXL_OK && g_shownModels[character].clothes &&
+              !std::memcmp(&*g_shownModels[character].clothes, &clothes, sizeof clothes));
+        WXL_StageClothes wrong = clothes;
+        --wrong.structSize;
+        CHECK(wear("served-a", character, &wrong) == WXL_E_INVALID_ARGUMENT);
+        wrong = clothes, wrong.weapons[0].inventoryType = 14;
+        CHECK(wear("served-a", character, &wrong) == WXL_E_DENIED && wear("served-b", character, &clothes) == WXL_E_DENIED &&
+              wear("served-a", held, &clothes) == WXL_E_DENIED && g_shownModels[character].clothes);
+        CHECK(wear("served-a", character, nullptr) == WXL_OK && !g_shownModels[character].clothes);
+        CHECK(OnThread([&] {
+            WXL_StageModel model = 77;
+            CHECK(api.ClientModel(stage, 1, &model) == WXL_E_DENIED && !model && api.Wear(character, nullptr) == WXL_E_DENIED);
+        }));
+
+        // ---- the screen is left: all of it is over, the places are given back, and the frame is free for another ----
+        WidgetOf(screen)->shown = false;
+        StageFrame();
+        WidgetOf(screen)->shown = true;
+        const int after = g_stageCalls;
+        CHECK(on("served-a", character, 0) == WXL_E_DENIED && wear("served-a", character, nullptr) == WXL_E_DENIED &&
+              !own("served-a", stage, WXL_STAGE_CHARACTER, WXL_E_DENIED) && g_stageCalls == after);
+        const uint64_t second = open("served-b", screen);
+        CHECK(second && own("served-b", second, WXL_STAGE_CHARACTER) != character && !open("served-a", screen) &&
+              Logged("stages: 'served-a' asks for a frame that shows a stage of 'served-b'"));
+        const uint64_t window = open("served-a", MakeWidget("", "Model"));
+        int            free   = 0;
+        while (put("served-a", window)) ++free;
+        CHECK(free == 32 && ask("served-a", [&] { return api.Close(window); }) == WXL_OK);
+        // Left and entered again between two frames: the stage of before is over for the host too, once another is open.
+        std::erase_if(g_shownStages, [&](const auto& one) { return one.first == second; });
+        const uint64_t third = open("served-a", screen);
+        const int then = g_stageCalls;
+        CHECK(third && ask("served-b", [&] { return api.Close(second); }) == WXL_E_DENIED && g_stageCalls == then);
+
+        // ---- the extension that holds it ends inside its own notice: free at the next frame ----
+        const uint64_t last = own("served-a", third, WXL_STAGE_CHARACTER);
+        Told();
+        a.with = [](uint64_t, uint32_t, int) { *g_absent = 1; };
+        ReadShown();
+        CHECK(wear("served-a", last, &clothes) == WXL_OK);
+        for (const auto& [model, what, keyBone] : std::exchange(g_stageNotices, {})) ByClient([&] { g_stageTold(model, what, keyBone); });
+        CHECK(Told() == All(text("a", last, 1)) && Has(LineWith("extensions: 'served-a' is disabled"), "1 stages") &&
+              !open("served-b", screen) && g_shownStages.contains(third));
+        StageFrame();
+        CHECK(!g_shownStages.contains(third) && open("served-b", screen) && g_shownStages.size() == 1);
+
+        g_stage(3);
+        PoisonTables();
+        WXL_StageModel model = 77;
+        CHECK(api.ClientModel(third, 1, &model) == WXL_E_DENIED && !model && api.Wear(last, nullptr) == WXL_E_DENIED);
         g_stop();
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }

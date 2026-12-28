@@ -89,6 +89,8 @@
 //   addons-none  a client without the "addons" table: no service
 //   stages   wxl.stages: stages and models of several extensions, what each is told, the places they share, those that leave slowly, a
 //            reload, the end of one
+//   stages-creation  the screen where a character is made: the two models of the client, clothes, who holds it, and the end of it
+//   stages-older  a client that has the stages without that screen
 //   stages-short, stages-none  a client whose "stages" table ends before has_bone, one without it: no service
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
 //            faults, the other services from inside, a text of a spell asked through another service
@@ -7686,7 +7688,8 @@ int main(int argc, char** argv)
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|stages|stages-short|stages-none|amounts|amounts-itemless|"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-none|stages|stages-creation|stages-older|stages-short|stages-none|"
+            "amounts|amounts-itemless|"
             "amounts-pointless|amounts-short|"
             "amounts-none|given> "
             "<WarcraftXL64.dll> <built> <current> <scratch> "
@@ -7843,6 +7846,8 @@ int main(int argc, char** argv)
     else if (mode == "addons") AddonsServed();
     else if (mode == "addons-none") AddonsNone();
     else if (mode == "stages") StagesServed();
+    else if (mode == "stages-creation") StagesCreation(false);
+    else if (mode == "stages-older") StagesCreation(true);
     else if (mode == "stages-short") StagesNone(true);
     else if (mode == "stages-none") StagesNone(false);
     else if (mode == "amounts") ShownAmounts();

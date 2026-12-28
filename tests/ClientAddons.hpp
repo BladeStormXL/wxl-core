@@ -285,6 +285,22 @@ namespace
         inLoad.clear();
         CHECK(LoadAddOn("Mine") && inLoad == std::vector<int>({ WXL_OK }) && load() == WXL_OK);
 
+        // ---- a client that asks for the state meanwhile hears what the extension says, once ----
+        {
+            const auto     asked = a.asked;
+            const auto     loads = a.load;
+            const uint32_t state = std::exchange(a.state, WXL_ADDON_NOT_LOADED);
+            const auto     now   = [] { return AskSource(false, [] { return g_source.state("mine"); }); };
+            int            inside = -1, again = -1;
+            a.asked = [&] { return again = now(), a.state; };
+            a.load  = [&](const char*) {
+                a.state = WXL_ADDON_LOADING, a.told.clear(), inside = now(), a.state = WXL_ADDON_LOADED;
+                return 1;
+            };
+            CHECK(LoadAddOn("Mine") && inside == WXL_ADDON_LOADING && again == WXL_ADDON_UNKNOWN && a.told == All("state Mine"));
+            a.asked = asked, a.load = loads, a.state = state;
+        }
+
         // ---- one that needs another, of another extension, and one that asks for itself ----
         c.load = [&](const char*) {
             CHECK(AddonState("other") == 2 && LoadAddOn("other") && LoadAddOn("mine"));

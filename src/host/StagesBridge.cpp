@@ -10,6 +10,10 @@
 //
 // The ends. A stage ends with its frame, which the host asks of the client when it counts, and with the interface. Those of an extension
 // that ended are closed from the frame, since it can end inside a call the client is in.
+//
+// The screen where a character is made has one stage for all, as any frame: the extension that opened it holds it until it closes it or
+// ends, or the screen is left, and another is refused. The client ends that stage by itself when the screen is hidden, while the frame
+// lives on: it is over here then too. Its two models are the client's: none of the places counts them, and Remove refuses them.
 
 #include "host/Bridges.hpp"
 
@@ -39,7 +43,8 @@ namespace
 
     static_assert(ct::kReady == WXL_STAGE_READY && ct::kNever == WXL_STAGE_NEVER && ct::kEnded == WXL_STAGE_ENDED &&
                   ct::kLetEnd == WXL_STAGE_LET_END && ct::kHidden == WXL_STAGE_HIDDEN && ct::kBlend == WXL_STAGE_BLEND &&
-                  ct::kOnce == WXL_STAGE_ONCE);
+                  ct::kOnce == WXL_STAGE_ONCE && ct::kBackground == WXL_STAGE_BACKGROUND && ct::kCharacter == WXL_STAGE_CHARACTER);
+    static_assert(sizeof(WXL_StageClothes::items) == sizeof(ext_stage_clothes::items) && WXL_STAGE_WEAPONS == 3);
     static_assert(ct::kFarthest == WXL_STAGE_FARTHEST && ct::kSmallest == WXL_STAGE_SMALLEST && ct::kLargest == WXL_STAGE_LARGEST);
 
     /// The part of the places only one that holds none takes.
@@ -51,13 +56,15 @@ namespace
     {
         owners::Id owner;
         uint64_t   frame;
-        bool       ended; ///< its extension did
+        bool       creation; ///< of the screen where a character is made: over once that is hidden
+        bool       ended;    ///< its extension did
     };
     struct Model
     {
         owners::Id owner;
         uint64_t   stage;
-        uint64_t   parent; ///< the model it stands on, 0 for none
+        uint64_t   parent;   ///< the model it stands on, 0 for none
+        bool       ofClient; ///< one the client has by itself: not counted, not to be removed
     };
     /// One the client may still show, whose number is dead for its extension.
     struct Leaving
@@ -65,7 +72,7 @@ namespace
         owners::Id owner;
         uint64_t   stage;
         uint64_t   removed; ///< the number given to Remove: its own, or that of the one it stood on
-        uint64_t   until; ///< in ms of GetTickCount64
+        uint64_t   until;   ///< in ms of GetTickCount64
     };
 
     bool                         g_serving = false, g_toldSet = false, g_close = false;
@@ -74,6 +81,7 @@ namespace
     std::vector<Leaving>         g_leaving;
     wxl::host::Listeners<ToldFn> g_listeners;
     std::set<owners::Id>         g_noPlace; ///< those the log has said hold their most
+    std::set<owners::Id>         g_taken;   ///< those the log has said asked for the frame of another's stage
 
     bool May(const char* what)
     {
@@ -103,13 +111,21 @@ namespace
         g_stages.erase(stage);
     }
 
-    /// The client ended those whose frame is gone, and what left long enough ago.
-    void Sweep()
+    /// The client ended them.
+    template <class Over>
+    void ForgetThose(Over&& over)
     {
         std::vector<uint64_t> gone;
         for (const auto& [number, stage] : g_stages)
-            if (!client::widgets::Alive(stage.frame)) gone.push_back(number);
+            if (over(stage)) gone.push_back(number);
         for (const uint64_t number : gone) Forget(number);
+    }
+    bool IsLeft(const Stage& stage) { return stage.creation && !client::widgets::Visible(stage.frame); }
+
+    /// The client ended those whose frame is gone, and what left long enough ago.
+    void Sweep()
+    {
+        ForgetThose([](const Stage& stage) { return !client::widgets::Alive(stage.frame) || IsLeft(stage); });
         std::erase_if(g_leaving, [now = GetTickCount64()](const Leaving& one) { return one.until <= now; });
     }
 
@@ -139,6 +155,15 @@ namespace
                            [=](ToldFn fn, void* user) { fn(user, model, what, keyBone); });
     }
 
+    /// The log says once who has the stage of the frame that the caller asks for.
+    void TellTaken(uint64_t frame)
+    {
+        const auto held = std::ranges::find_if(g_stages, [frame](const auto& one) { return one.second.frame == frame; });
+        if (held == g_stages.end() || held->second.owner == owners::Current() || !g_taken.insert(owners::Current()).second) return;
+        WLOG_WARN("stages: '%s' asks for a frame that shows a stage of '%s': refused until that one is closed",
+                  owners::Name(owners::Current()), owners::Name(held->second.owner));
+    }
+
     // ---- the service -------------------------------------------------------------------------------------------------
     // What the caller points at is read here, before the client is entered: a bad pointer is the extension's own fault.
 
@@ -152,8 +177,12 @@ namespace
         if (!HasPlace("stages", OwnOf(g_stages, ownerOf), static_cast<uint32_t>(g_stages.size()), ct::kMost)) return WXL_E_DENIED;
         if (!g_toldSet && !(g_toldSet = ct::SetTold(&OnClientTold) != 0)) return WXL_E_DENIED;
         uint64_t number = 0;
-        if (!ct::Open(frame, &number)) return WXL_E_DENIED;
-        g_stages[number] = Stage{ owners::Current(), frame, false };
+        if (!ct::Open(frame, &number)) return TellTaken(frame), WXL_E_DENIED;
+        // A screen that was hidden and shown again since the last look: the client ended the one of before.
+        ForgetThose([frame](const Stage& stage) { return stage.frame == frame; });
+        // Of the kinds of frames the client takes the type Model alone, but for that screen, which has one of its own.
+        const char* const type = client::widgets::Type(frame);
+        g_stages[number]       = Stage{ owners::Current(), frame, type && std::strcmp(type, "Model") != 0, false };
         *stage           = number;
         return WXL_OK;
     }
@@ -193,14 +222,15 @@ namespace
         if (!May("Add") || !OwnStage(stage)) return WXL_E_DENIED;
         Sweep();
         if (!OwnStage(stage)) return WXL_E_DENIED; // its frame is gone
-        const uint32_t own = OwnOf(g_models, [](const auto& one) { return one.second.owner; }) +
-                             OwnOf(g_leaving, [](const Leaving& one) { return one.owner; });
-        if (!HasPlace("models", own, static_cast<uint32_t>(g_models.size() + g_leaving.size()), ct::kModelsMost)) return WXL_E_DENIED;
+        uint32_t all = static_cast<uint32_t>(g_leaving.size()), own = OwnOf(g_leaving, [](const Leaving& one) { return one.owner; });
+        for (const auto& [number, one] : g_models)
+            if (!one.ofClient) ++all, own += one.owner == owners::Current();
+        if (!HasPlace("models", own, all, ct::kModelsMost)) return WXL_E_DENIED;
         const ext_stage_model given{ sizeof given,  asked.fileId, asked.file ? file : nullptr, asked.outfit ? &outfit : nullptr,
                                      asked.display, asked.reserved };
         uint64_t              number = 0;
         if (!ct::Add(stage, &given, &number)) return WXL_E_DENIED;
-        g_models[number] = Model{ owners::Current(), stage, 0 };
+        g_models[number] = Model{ owners::Current(), stage, 0, false };
         *model           = number;
         return WXL_OK;
     }
@@ -227,21 +257,57 @@ namespace
 
     int __cdecl Remove(WXL_StageModel model, uint32_t flags)
     {
-        if (!May("Remove") || !OwnModel(model)) return WXL_E_DENIED;
+        const Model* const own = May("Remove") ? OwnModel(model) : nullptr;
+        if (!own || own->ofClient) return WXL_E_DENIED;
         if (!ct::Remove(model, flags)) return WXL_E_DENIED;
-        // With what stands on it, one on the other. The client lets go at once of those it cannot draw yet, but tells which can be drawn
-        // later than it knows it: they are noted as the others.
+        // With what stands on it, one on the other, but for the character of the client: it goes back to its background, with all it
+        // holds. The client lets go at once of those it cannot draw yet, but tells which can be drawn later than it knows it: they are
+        // noted as the others.
         const uint64_t        until = GetTickCount64() + ct::kLeaveMost;
         std::vector<uint64_t> gone{ model };
         for (size_t i = 0; i < gone.size(); ++i)
         {
-            for (const auto& [number, other] : g_models)
-                if (other.parent == gone[i]) gone.push_back(number);
+            for (auto& [number, other] : g_models)
+            {
+                if (other.parent != gone[i]) continue;
+                if (other.ofClient)
+                    other.parent = 0;
+                else
+                    gone.push_back(number);
+            }
             const Model& one = g_models.at(gone[i]);
             if (flags & ct::kLetEnd) g_leaving.push_back(Leaving{ one.owner, one.stage, model, until });
         }
         for (const uint64_t number : gone) g_models.erase(number);
         return WXL_OK;
+    }
+
+    int __cdecl ClientModel(WXL_Stage stage, uint32_t which, WXL_StageModel* model)
+    {
+        if (!model) return WXL_E_INVALID_ARGUMENT;
+        *model = 0;
+        if (!May("ClientModel") || !OwnStage(stage)) return WXL_E_DENIED;
+        if (!ct::HasClientModels()) return WXL_E_UNSUPPORTED;
+        uint64_t number = 0;
+        if (!ct::ClientModel(stage, which, &number)) return WXL_E_DENIED;
+        g_models.try_emplace(number, Model{ owners::Current(), stage, 0, true }); // the same each time: what it stands on is known
+        *model = number;
+        return WXL_OK;
+    }
+
+    int __cdecl Wear(WXL_StageModel model, const WXL_StageClothes* clothes)
+    {
+        ext_stage_clothes given{ sizeof given, {}, {} };
+        if (clothes)
+        {
+            if (clothes->structSize < offsetof(WXL_StageClothes, weapons) + sizeof clothes->weapons) return WXL_E_INVALID_ARGUMENT;
+            std::ranges::copy(clothes->items, given.items);
+            for (size_t i = 0; i < WXL_STAGE_WEAPONS; ++i)
+                given.weapons[i] = { clothes->weapons[i].display, clothes->weapons[i].inventoryType };
+        }
+        if (!May("Wear") || !OwnModel(model)) return WXL_E_DENIED;
+        if (!ct::HasClientModels()) return WXL_E_UNSUPPORTED;
+        return ct::Wear(model, clothes ? &given : nullptr) ? WXL_OK : WXL_E_DENIED;
     }
 
     int __cdecl OnTold(ToldFn fn, void* user)
@@ -303,7 +369,7 @@ namespace
 
     const WXL_StagesApi g_api = {
         sizeof(WXL_StagesApi), WXL_STAGES_API_VERSION, &Open, &Close, &SetCamera, &Add, &Place, &Animate, &Remove, &OnTold, &Camera, &Point,
-        &Sequence, &HasBone,
+        &Sequence, &HasBone, &ClientModel, &Wear,
     };
 }
 
@@ -329,6 +395,7 @@ namespace wxl::host
 
     void StagesFrame()
     {
+        ForgetThose(IsLeft);
         std::erase_if(g_leaving, [](const Leaving& one) { return !client::widgets::Visible(g_stages.at(one.stage).frame); });
         if (!g_close) return;
         g_close = false;
@@ -348,5 +415,6 @@ namespace wxl::host
         g_listeners.Clear();
         StagesInterfaceBegins();
         g_noPlace.clear();
+        g_taken.clear();
     }
 }
