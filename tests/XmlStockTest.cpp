@@ -1447,7 +1447,7 @@ namespace
             Native<int(__cdecl*)(void*)>(off::lua_error)(g_state);
         };
         bench.taint   = [] { return std::string(taint::Now().tainted ? taint::Now().tainted : ""); };
-        bench.logged  = [](const std::string& text) { return Times(text.c_str()); };
+        bench.logged  = [](const std::string& text) { return logtext::Times{ static_cast<size_t>(Times(text.c_str())) }; };
         bench.running = [](int i) { return owners::Running(g_hearers[i]); };
         bench.check   = [](bool passed, const char* what) { stock::Check(passed, what); };
         xmlrules::g_bench = &bench;

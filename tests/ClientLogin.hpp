@@ -232,13 +232,13 @@ namespace
             return left;
         };
         const std::string other  = "interface:   1 stopped on a script error, which names its file";
-        const size_t      before = Count(unread), others = Count(other);
+        const Times       before = Count(unread), others = Count(other);
         CHECK(loads(many, 6) == 4 && Count(unread) == before + 4 && Logged("interface: 4 of the 6 file(s) 'served-b' loads did not load"));
         for (const char* const name : { many[1], many[2], many[5], "Interface\\Try\\Inside.lua" }) CHECK(Count(unread + name) == 1);
         CHECK(!Logged(unread + stops) && !Logged(stopped + stops) && Count(other) == others + 1);
         CHECK(Logged("interface: 1 of the 1 file(s) 'served-a' loads did not load"));
         CHECK(loads(&stops, 1) == 1 && Count(stopped + stops) == 1);
-        const size_t lines = Count("did not load");
+        const Times  lines = Count("did not load");
         CHECK(loads(many, 1) == 0 && Count("did not load") == lines);
         // An extension that hears the files hears those of a load, and still does after it.
         const auto* const words = Found<WXL_XmlApi>(WXL_XML_API_NAME);

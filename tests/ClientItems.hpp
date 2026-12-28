@@ -392,7 +392,7 @@ namespace
                "looks: Set called by 'served-a' while the", "drawing: Clip called by 'served-a' while the",
                "characters: SetLimit called by 'served-a' while the", "variables: Set called by 'served-a' while the",
                "spells: SetHeldTools called by 'served-a' while the", "items: SetVolatile called by 'served-a' while the" })
-            if (!Logged(std::string(line) + " tooltip of an item is written")) std::printf("FAIL no line \"%s\"\n", line), ++g_failures;
+            if (!static_cast<bool>(Logged(std::string(line) + " tooltip of an item is written"))) std::printf("FAIL no line \"%s\"\n", line), ++g_failures;
         CHECK(!Logged("off the main thread") && !Logged("is disabled: an access violation in WXL_ItemsApi::OnNameLine"));
         first.does = nullptr;
         // Once it is written they serve again.

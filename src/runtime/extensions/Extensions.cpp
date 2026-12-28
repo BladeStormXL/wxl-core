@@ -58,7 +58,7 @@ namespace wxl::runtime::extensions
             }
             // Disabled meanwhile by a fault on a thread of its own: the log said so, and it is not loaded.
             if (!owners::Running(id)) return false;
-            WLOG_INFO("extensions: loaded '%s' %s", ext.name, ext.version.empty() ? "(no version)" : ext.version.c_str());
+            WLOG_KEPT("extensions: loaded '%s' %s", ext.name, ext.version.empty() ? "(no version)" : ext.version.c_str());
             // What it cost: the DLL (mapping and static initialisers), then WXL_Load (OnStart, what it attached).
             const loader::Mark end = loader::Mark::Now();
             WLOG_INFO("extensions: '%s' cost %.0f ms: LoadLibrary %.0f ms, %+.1f MiB; WXL_Load %.0f ms, %+.1f MiB; "

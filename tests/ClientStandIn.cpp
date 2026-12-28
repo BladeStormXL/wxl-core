@@ -5,6 +5,7 @@
 // whose errors are real jumps (setjmp, longjmp), over the frames of the DLL and of the extension. It looks for a
 // file as a client does: the resolver then the provider it was given, on whatever thread opens the file.
 //   full     every service, 1000 script errors, a fault, the closing stage then the stop
+//   lines, lines-logless, lines-tableless  where the lines go: a client that logs, one whose tables have no log, one that opens none
 //   world    OnWorldEnter and OnWorldLeave: a login, a map change, a logout, the world told before the player, the
 //            player gone and back, a world left before the player came, a handler that faults in each event
 //   world-closing, world-stop, world-left  the client closes from inside the world, with the closing stage or
@@ -106,6 +107,7 @@
 #include "host/ClientTables.hpp"
 #include "tests/DbcFiles.hpp"
 #include "tests/FakeLua.hpp"
+#include "tests/LogText.hpp"
 #include "tests/XmlFileRules.hpp"
 #include "wxl/abi/CharacterLook.h"
 #include "wxl/abi/Drawing.h"
@@ -146,7 +148,7 @@ struct ext_xml_node
 namespace
 {
     int g_failures = 0;
-#define CHECK(cond) do { if (!(cond)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); ++g_failures; } } while (0)
+#define CHECK(cond) do { if (cond) {} else { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); ++g_failures; } } while (0)
 
     using fakelua::g;
     using fakelua::Value;
@@ -160,22 +162,18 @@ namespace
         s << f.rdbuf();
         return s.str();
     }
-    std::string Log() { return ReadFile(g_root + "\\Logs\\wxl-core64.log"); }
-    bool        Logged(const std::string& text) { return Log().find(text) != std::string::npos; }
+    /// The two logs of a client's folder: the core's own file, and the client's, where a core with the errors alone logs.
+    std::string OwnLog() { return ReadFile(g_root + "\\Logs\\wxl-core64.log"); }
+    std::string ClientLog() { return ReadFile(g_root + "\\Logs\\Extensions.log"); }
+    std::string Log() { return OwnLog() + ClientLog(); }
+
+    using wxl::log::kVerbose;
+    using logtext::Found;
+    using logtext::Times;
+    Found Logged(const std::string& text) { return logtext::Find(Log(), text); }
     /// Whether `first` comes before `second` in the log, both present.
-    bool LoggedInOrder(const std::string& first, const std::string& second)
-    {
-        const std::string log = Log();
-        const size_t      a = log.find(first), b = log.find(second);
-        return a != std::string::npos && b != std::string::npos && a < b;
-    }
-    size_t Count(const std::string& text)
-    {
-        const std::string log = Log();
-        size_t            n   = 0;
-        for (size_t at = log.find(text); at != std::string::npos; at = log.find(text, at + 1)) ++n;
-        return n;
-    }
+    Found LoggedInOrder(const std::string& first, const std::string& second) { return logtext::FindInOrder(Log(), first, second); }
+    Times Count(const std::string& text) { return logtext::CountIn(Log(), text); }
 
     void Stage(const std::string& name, const std::string& dll, const std::string& manifest)
     {
@@ -2577,6 +2575,18 @@ namespace
         if (c) c->values.erase(entity);
         return status;
     }
+    /// A line of a table nobody else takes: the client's own log. It cuts a line at 511 characters.
+    std::mutex       g_clientLog;
+    std::atomic<int> g_cutLines{ 0 }, g_clientLines{ 0 };
+    bool             g_noLog = false; ///< the tables of this client have no log
+    void ClientWrites(const std::string& name, int32_t level, const std::string& text)
+    {
+        std::lock_guard<std::mutex> lock(g_clientLog);
+        std::ofstream               file(g_root + "\\Logs\\Extensions.log", std::ios::binary | std::ios::app);
+        file << name << ": " << (level >= 2 ? "error: " : level == 1 ? "warning: " : "") << text.substr(0, 511) << '\n';
+        if (text.size() > 511) ++g_cutLines;
+        ++g_clientLines;
+    }
     /// Any thread: the slots never move, and a line for a table that is closed is dropped.
     void TableLog(const WXL_EcsTable* api, int32_t level, const char* text)
     {
@@ -2586,6 +2596,7 @@ namespace
             {
                 if (!t.open) ++g_droppedLines;
                 else if (g_log) g_log(t.api, t.name.c_str(), level, text);
+                else ClientWrites(t.name, level, text);
                 return;
             }
     }
@@ -2853,7 +2864,7 @@ namespace
                                 &TableSet,
                                 &TableEdit,
                                 &TableUnset,
-                                &TableLog,
+                                g_noLog ? nullptr : &TableLog,
                                 &TableLastError,
                                 &TableFindTable };
         return t.api;
@@ -3085,7 +3096,7 @@ namespace
 
         // The start: the startup stage loads inside it; the DLL asks for the stages, the frames and the log lines.
         CHECK(g_start(&g_api) == 1);
-        CHECK(g_stage && g_frame && g_log);
+        CHECK(g_stage && g_frame && (g_log != nullptr) == kVerbose); // a core with the errors alone leaves the lines to the client
         // One table of the world of entities, its own, with one watch on the players; no call guard is given.
         CHECK(g_opened == 1 && g_table.open && g_table.name == "wxl-core" && g_table.watches.size() == 1 && g_table.watches[0].kinds == kPlayer &&
               g_callGuards == 1 && g_call);
@@ -3276,6 +3287,7 @@ namespace
         CHECK(Receive(0x700, "ping") == 0);
 
         // The log lines of the client's extension tables: two threads at once, a table that is only an address.
+        if (g_log)
         {
             const auto* table = reinterpret_cast<const ext_api*>(static_cast<uintptr_t>(0x10));
             std::thread one([&] { for (int i = 0; i < 500; ++i) g_log(table, "one", 0, "a line of the first thread"); });
@@ -3300,7 +3312,7 @@ namespace
         const Outcome late = Call("TA_Add", { fakelua::Number(1), fakelua::Number(1) });
         CHECK(!late.raised && late.results.empty());
         g_frame();
-        g_log(nullptr, "late", 0, "a line after the tables were closed");
+        if (g_log) g_log(nullptr, "late", 0, "a line after the tables were closed");
         CHECK(Logged("late: a line after the tables were closed"));
         CHECK(g_trapped == 0 && g_wrongUses == 0 && g_refusedTables == 0);
         g_stage(3);
@@ -3316,10 +3328,10 @@ namespace
 
     // ---- the world ----
 
-    size_t Enters(const char* name, uint32_t map) { return Count(std::string(name) + ": world enter, map " + std::to_string(map)); }
-    size_t Enters(const char* name) { return Count(std::string(name) + ": world enter, map "); }
-    size_t Leaves(const char* name, uint32_t map) { return Count(std::string(name) + ": world leave, map " + std::to_string(map) + ", read 0, hello"); }
-    size_t Leaves(const char* name) { return Count(std::string(name) + ": world leave, map "); }
+    Times Enters(const char* name, uint32_t map) { return Count(std::string(name) + ": world enter, map " + std::to_string(map)); }
+    Times Enters(const char* name) { return Count(std::string(name) + ": world enter, map "); }
+    Times Leaves(const char* name, uint32_t map) { return Count(std::string(name) + ": world leave, map " + std::to_string(map) + ", read 0, hello"); }
+    Times Leaves(const char* name) { return Count(std::string(name) + ": world leave, map "); }
     void   FaultInWorld(const char* module, int event)
     {
         const auto arm = reinterpret_cast<void (*)(int)>(GetProcAddress(GetModuleHandleA(module), "Test_FaultInWorld"));
@@ -4816,11 +4828,13 @@ namespace
     {
         const std::string log = Log();
         const size_t      at  = log.find(text);
+        CHECK(at != std::string::npos || !logtext::Kept(text));
         if (at == std::string::npos) return {};
         const size_t from = log.rfind('\n', at), to = log.find('\n', at);
         return log.substr(from == std::string::npos ? 0 : from + 1, to - (from == std::string::npos ? 0 : from + 1));
     }
-    bool Has(const std::string& line, const std::string& text) { return line.find(text) != std::string::npos; }
+    /// Of a line this build does not have, nothing is missing.
+    Found Has(const std::string& line, const std::string& text) { return { line.find(text) != std::string::npos, kVerbose || !line.empty() }; }
 
     struct Opening
     {
@@ -6854,6 +6868,66 @@ namespace
         return code;
     }
 
+    // ---- the lines ----
+
+    /// How the client takes them: through the table it opens for the host, through one without a log, or not, for it opens none.
+    enum class Taking { Log, NullLog, NoTable };
+
+    void LinesTaken(Taking taking)
+    {
+        g_noLog    = taking == Taking::NullLog;
+        g_noTables = taking == Taking::NoTable;
+        for (const char* name : { "served-a", "served-b" })
+            Stage(name, g_built + "\\wxl-test-served\\wxl-test-served.dll", ManifestOf(g_built + "\\wxl-test-served\\wxl.json"));
+        const auto rows = [](const std::string& log) { return std::count(log.begin(), log.end(), '\n'); };
+        const auto file = [] { return GetFileAttributesA("Logs\\wxl-core64.log") != INVALID_FILE_ATTRIBUTES; };
+
+        CHECK(g_start(&g_api) == 1);
+        CHECK(file() == kVerbose);
+        g_stage(1);
+        g_stage(2);
+        g_frame();
+        const auto log = reinterpret_cast<void (*)(int, const char*)>(GetProcAddress(GetModuleHandleA("served-a.dll"), "Test_Log"));
+        CHECK(log);
+        if (!log) return;
+        log(WXL_LOG_INFO, "an info line");
+        log(WXL_LOG_WARN, "a warning");
+        if (kVerbose)
+        {
+            // Every line, in the core's own file; nothing of them in the client's.
+            CHECK(Count("served-a: an info line") == 1 && Count("served-a: a warning") == 1 && Count("wxl-core starting as") == 1 &&
+                  Count("extensions: loaded 'served-a'") == 1 && Count("extensions: loaded 'served-b'") == 1 && Count("running, SDK ") == 0);
+        }
+        else if (taking == Taking::Log)
+        {
+            // All goes well: one line for the core, one for each extension, no file.
+            const std::string said = ClientLog();
+            CHECK(rows(said) == 3 && said.find("wxl-core: running, SDK ") == 0);
+            CHECK(Count("wxl-core: extensions: loaded 'served-a' ") == 1 && Count("wxl-core: extensions: loaded 'served-b' ") == 1 && !file());
+        }
+        else
+            CHECK(ClientLog().empty() && !file()); // the lines the client cannot take are lost, and make no file
+
+        // Errors, one of them longer than the client keeps: whole, each once.
+        const std::string longer = "an error of many characters " + std::string(900, 'x') + " to its end";
+        log(WXL_LOG_ERROR, "an error");
+        CHECK(OnThread([&] { log(WXL_LOG_ERROR, longer.c_str()); }));
+        const std::string own = OwnLog(), said = ClientLog();
+        if (kVerbose) CHECK(own.find("served-a: " + longer) != std::string::npos && said.empty());
+        else if (taking == Taking::Log)
+            CHECK(rows(said) == 6 && said.find("wxl-core: error: served-a: an error\n") != std::string::npos && g_cutLines == 0 &&
+                  said.find(" to its end\n") != std::string::npos && !file());
+        else
+            CHECK(rows(own) == 2 && own.find("ERROR: served-a: an error") != std::string::npos && own.find("served-a: " + longer) != std::string::npos &&
+                  said.empty());
+
+        g_stage(3);
+        g_stop();
+        if (kVerbose) CHECK(Count("wxl-core stopped") == 1 && ClientLog().empty());
+        else CHECK(OwnLog() == own && ClientLog() == said && file() == (taking != Taking::Log));
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll));
+    }
+
     // ---- wxl.xml: the loader, then the rules ----
 
     std::map<std::string, std::function<void(uint64_t)>> g_onLoad; ///< what an OnLoad does; any other is a mark
@@ -7529,7 +7603,7 @@ namespace
         };
         bench.raise   = [](const char* text) { Error(&g_state, text); };
         bench.taint   = [] { return std::string(g_taint ? g_taint : ""); };
-        bench.logged  = [](const std::string& text) { return static_cast<int>(Count(text)); };
+        bench.logged  = [](const std::string& text) { return Count(text); };
         bench.running = [&](int i) { return !Logged("extensions: '" + std::string(names[i]) + "' is disabled"); };
         bench.check   = [](bool passed, const char* what) {
             if (passed) return;
@@ -7733,7 +7807,7 @@ int main(int argc, char** argv)
     {
         std::printf(
             "usage: wxl-client-stand-in "
-            "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
+            "<full|lines|lines-logless|lines-tableless|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
             "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|"
             "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
             "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
@@ -7764,6 +7838,7 @@ int main(int argc, char** argv)
     for (const char* sub : { "", "\\Extensions", "\\Logs" }) CreateDirectoryA((g_root + sub).c_str(), nullptr);
     CHECK(SetCurrentDirectoryA(g_root.c_str()));
     DeleteFileA("Logs\\wxl-core64.log");
+    DeleteFileA("Logs\\Extensions.log");
     WIN32_FIND_DATAA entry{};
     for (HANDLE search = FindFirstFileA("Extensions\\*", &entry); search != INVALID_HANDLE_VALUE;)
     {
@@ -7793,6 +7868,9 @@ int main(int argc, char** argv)
     }
     int skipped = 0;
     if (mode == "full") Full();
+    else if (mode == "lines") LinesTaken(Taking::Log);
+    else if (mode == "lines-logless") LinesTaken(Taking::NullLog);
+    else if (mode == "lines-tableless") LinesTaken(Taking::NoTable);
     else if (mode == "world") World();
     else if (mode == "world-closing") WorldClosing(true);
     else if (mode == "world-stop") WorldClosing(false);
@@ -7814,9 +7892,9 @@ int main(int argc, char** argv)
         // Nothing catches the fault: the child ends on it, and its log holds no extension disabled for it.
         const DWORD code = RunChild("entities-client-fault-child", dll, g_root + "\\child");
         std::printf("the child ended with 0x%08lX\n", code);
-        const std::string log = ReadFile(g_root + "\\child\\Logs\\wxl-core64.log");
+        const std::string log = ReadFile(g_root + "\\child\\Logs\\wxl-core64.log") + ReadFile(g_root + "\\child\\Logs\\Extensions.log");
         CHECK(code == 0xC0000005);
-        CHECK(log.find("entities-a: life 3, 1 entities") != std::string::npos &&
+        CHECK(logtext::Find(log, "entities-a: life 3, 1 entities") &&
               log.find("is disabled") == std::string::npos);
     }
     else if (mode == "entities-client-fault-child") EntitiesClientFaultChild();
@@ -7840,7 +7918,7 @@ int main(int argc, char** argv)
         {
             const DWORD code = RunChild(child, dll, g_root + "\\" + child);
             std::printf("%s ended with 0x%08lX\n", child, code);
-            const std::string log = ReadFile(g_root + "\\" + child + "\\Logs\\wxl-core64.log");
+            const std::string logs = g_root + "\\" + child + "\\Logs\\", log = ReadFile(logs + "wxl-core64.log") + ReadFile(logs + "Extensions.log");
             CHECK(code == 0xC0000005);
             CHECK(log.find("extensions: 'scripted-b' is disabled") != std::string::npos &&
                   log.find("extensions: 'scripted-a' is disabled") == std::string::npos);

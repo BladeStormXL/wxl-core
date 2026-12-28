@@ -12,6 +12,7 @@
 #include "runtime/extensions/Services.hpp"
 #include "runtime/settings/SettingsService.hpp"
 #include "runtime/settings/Store.hpp"
+#include "tests/LogText.hpp"
 
 #include "wxl/abi/Plugin.h"
 #include "wxl/abi/Settings.h"
@@ -27,7 +28,7 @@
 namespace
 {
     int g_failures = 0;
-#define CHECK(cond) do { if (!(cond)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); ++g_failures; } } while (0)
+#define CHECK(cond) do { if (cond) {} else { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); ++g_failures; } } while (0)
 
     namespace ev     = wxl::events;
     namespace ext    = wxl::runtime::extensions;
@@ -47,7 +48,8 @@ namespace
     /// The core's log so far.
     std::string Log() { return ReadFile(g_root + "\\Logs\\wxl-core.log"); }
 
-    bool Logged(const std::string& text) { return Log().find(text) != std::string::npos; }
+    /// The lines of the extensions are theirs: they are built as the core is.
+    logtext::Found Logged(const std::string& text) { return logtext::Find(Log(), text); }
 
     /// Stages Extensions\<name>\<name>.dll from `dll`, with `manifest` as its wxl.json.
     void Stage(const std::string& name, const std::string& dll, const std::string& manifest)
@@ -137,6 +139,15 @@ int main(int argc, char** argv)
     Stage("unnamed-arch", currentDll, Manifest(""));
 
     wxl::log::Open("Logs\\wxl-core.log");
+
+    // A line this build does not have evaluates nothing of its own.
+    int counted = 0;
+    WLOG_INFO("a line %d", ++counted);
+    WLOG_WARN("a warning %d", ++counted);
+    CHECK(counted == (wxl::log::kVerbose ? 2 : 0));
+    WLOG_KEPT("a kept line %d", ++counted);
+    WLOG_ERROR("an error %d", ++counted);
+    CHECK(counted == (wxl::log::kVerbose ? 4 : 2) && Log().find("an error ") != std::string::npos && Log().find("a kept line ") != std::string::npos);
     ev::Subscribe(ev::Event::OnExtensionsLoaded, &HostLoaded, nullptr);
 
     // What a host does, in order: its seams if it has any, Install, then each stage where its startup reaches it.

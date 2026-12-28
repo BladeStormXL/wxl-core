@@ -5,6 +5,7 @@
 #include "runtime/extensions/Manifest.hpp"
 
 #include "wxl/Events.hpp"
+#include "wxl/Log.hpp"
 #include "wxl/abi/Plugin.h"
 
 #include <windows.h>
@@ -215,7 +216,7 @@ namespace
         CHECK(ext.load && ext.load(&api));
         wxl::events::UpdateArgs update{ 0.5f, 42 };
         FakeEmit(uint32_t(wxl::events::Event::OnUpdate), &update);
-        CHECK(Logged("wxl-test-current: tick 42"));
+        CHECK(Logged("wxl-test-current: tick 42") == wxl::Log::kVerbose); // its line, in a build that has it
 
         // A manifest asking for more than this core serves: refused before LoadLibrary.
         const std::string ahead = Abi(Version(major, minor + 1));

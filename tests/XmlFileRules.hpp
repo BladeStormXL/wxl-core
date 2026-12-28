@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "tests/LogText.hpp"
 #include "wxl/Core.hpp"
 #include "wxl/abi/Xml.h"
 
@@ -101,7 +102,7 @@ namespace xmlrules
         /// The taint in place, "" for none.
         std::string (*taint)() = nullptr;
         /// How many lines of the log hold the text.
-        std::function<int(const std::string& text)> logged;
+        std::function<logtext::Times(const std::string& text)> logged;
         std::function<bool(int extension)>          running;
         void (*check)(bool passed, const char* what) = nullptr;
     };

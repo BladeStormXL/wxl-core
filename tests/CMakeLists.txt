@@ -122,6 +122,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         OUTPUT_DIRECTORY "${host_built}/wxl-test-raises")
 
     add_executable(wxl-host-test HostTest.cpp)
+    target_include_directories(wxl-host-test PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(wxl-host-test PRIVATE wxl_core_common)
     target_compile_definitions(wxl-host-test PRIVATE ${WXL_DEFS})
     add_dependencies(wxl-host-test wxl-events wxl-tally wxl-test-greets wxl-test-crashes wxl-test-raises wxl-test-current)
@@ -201,7 +202,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
         set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
         set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
             "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
-        foreach(mode full world world-closing world-stop world-left entities entities-stop entities-left
+        foreach(mode full lines lines-logless lines-tableless world world-closing world-stop world-left entities entities-stop entities-left
                      entities-client-fault refused missing older settings storage storage-end storage-older
                      storage-none storage-idle script script-older script-short script-globals script-throws progress
                      progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short

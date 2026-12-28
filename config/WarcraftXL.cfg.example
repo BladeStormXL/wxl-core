@@ -10,6 +10,7 @@
 
 # ----------------------------------------------------------------------------- Logging
 # Verbosity (trace|debug|info|warn|error|off). `debug` adds the per-event diagnostics.
+# It chooses among the lines the build has: a 64-bit core or an extension built in Release has the errors alone, whatever is set here.
 #WXL_LOG_LEVEL=info
 # Flush after every line, so a crash loses none (0: Warn and above at once, the rest every 64 lines).
 #WXL_LOG_FLUSH=1

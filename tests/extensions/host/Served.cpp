@@ -42,6 +42,8 @@ extern "C"
         WXL_Connection made{};
         return g_api->Connect(event, WXL_Handle{}, 0, fn, user, nullptr, &made);
     }
+    /// Logs a line as this extension.
+    WXL_EXPORT void Test_Log(int level, const char* text) { g_api->Log(level, g_name, "%s", text); }
     /// A service as this extension finds it.
     WXL_EXPORT const void* Test_Find(const char* name, uint32_t version) { return g_api->GetInterface(name, version); }
 

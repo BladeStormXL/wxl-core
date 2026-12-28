@@ -23,6 +23,8 @@ namespace wxl::runtime::extensions
         {
             const int clamped = level < WXL_LOG_TRACE ? WXL_LOG_TRACE : level > WXL_LOG_ERROR ? WXL_LOG_ERROR : level;
             const log::Level severity = log::Level(clamped);
+            // A build with the errors alone passes theirs alone, also of an extension that has every line.
+            if (!log::kVerbose && severity < log::Level::Error) return;
             if (!fmt || !log::Enabled(severity)) return;
 
             // Formatted here, so a foreign format string never reaches the sink unbounded.

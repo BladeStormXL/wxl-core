@@ -58,6 +58,20 @@ and change the points in the texts of spells.
 The hooks, the patches and
 everything under `src/client` stay the 32-bit client's.
 
+## The log
+
+The type of the build says which lines the 64-bit core has: all of them in Debug; the errors alone in Release and in every type that
+defines `NDEBUG`. `-DWXL_LOG_VERBOSE=ON` or `OFF` says otherwise, for the core as for an extension (see the SDK's README).
+
+- With every line, the core writes `Logs\wxl-core64.log`, the lines of the extensions and those of the client's tables of entities in it.
+- With the errors alone it writes no file: its errors and those of the extensions go to the client's own log, with one line at the
+  start for the core and one for each extension that loads, its name and version. What an extension logs below an error is dropped,
+  also when that extension was built with every line. An error the client cannot take (its table is not open yet or closed already, or
+  has no log) opens `Logs\wxl-core64.log`, which is not made otherwise.
+- `WXL_LOG_LEVEL` chooses among the lines a build has. It does not bring back those that were not compiled.
+
+The core of the 32-bit client keeps its file, `Logs\wxl-core.log`, and every line, in any build.
+
 Documentation: wxl_docs/core
 
 ## Support

@@ -10,7 +10,12 @@
 // (runtime/Owners.hpp), as each call the host itself makes into an extension does, and a call into the host's own
 // table is the host's code, called like the functions of this file. A fault raised while a function of the client
 // runs, of a table of entities or of the tables behind `get`, is the client's and is let through, whichever extension
-// called it (ClientTables.hpp). A line logged through a table goes to the core's log, which is safe from any thread.
+// called it (ClientTables.hpp).
+//
+// Lines. A build with every line keeps a log of its own, Logs\wxl-core64.log, and the lines logged through a table go there too. A
+// build with the errors alone has no file: its errors, one line for itself and one for each extension that loads go to the client's
+// log, through the host's own table. Its file is then for the errors the client cannot take, before that table is open, after it is
+// closed, or where it has no log, and is not made before the first of them.
 //
 // The client asks the host's resolver and provider of file names (StorageBridge.cpp) on any thread. An extension that
 // faults there, off the main thread, is stopped at once, and what it holds is taken back at the next frame or at the
@@ -28,6 +33,7 @@
 #include "runtime/extensions/Extensions.hpp"
 #include "runtime/script/Interface.hpp"
 #include "wxl/abi/Common.h"
+#include "wxl/abi/Version.h"
 
 #include <windows.h>
 
@@ -36,6 +42,8 @@ namespace
     namespace client = wxl::host::client;
     namespace ext    = wxl::runtime::extensions;
     namespace ev     = wxl::events;
+
+    constexpr char kLog[] = "Logs\\wxl-core64.log";
 
     bool     g_ran      = false; ///< ext_host_start was accepted once: it is not accepted again
     bool     g_started  = false; ///< between an accepted start and the stop
@@ -92,6 +100,12 @@ namespace
         if (wxl::log::Enabled(severity)) wxl::log::Write(severity, "%s: %s", name ? name : "extension", text ? text : "");
     }
 
+    /// In a build with the errors alone, its lines are the client's: where they go, once the host's table is open.
+    bool ToClient(wxl::log::Level level, const char* line)
+    {
+        return client::world::Say(level >= wxl::log::Level::Error ? 2 : level == wxl::log::Level::Warn ? 1 : 0, line);
+    }
+
     void OnStage(uint32_t stage)
     {
         switch (stage)
@@ -146,7 +160,8 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     // Refused before anything is opened or started: nothing to stop, nothing to give back.
     if (g_ran || !client::Accepts(api)) return 0;
     g_ran = g_started = true;
-    wxl::log::Open("Logs\\wxl-core64.log");
+    if constexpr (wxl::log::kVerbose) wxl::log::Open(kLog);
+    else wxl::log::OpenAtError(kLog); // for an error the client's log cannot take
     WLOG_INFO("wxl-core starting as the extension host of a 64-bit client (build %s %s)", __DATE__, __TIME__);
 
     client::Bind(api);
@@ -182,12 +197,17 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     if (!wxl::host::PublishStages()) WLOG_INFO("host: no wxl.stages: the client lacks the \"stages\" table");
 
     wxl::host::PublishEcs();
-    client::SetLog(&OnLog);
+    if constexpr (wxl::log::kVerbose) client::SetLog(&OnLog); // else the client keeps them, with the core's
     client::SetStage(&OnStage);
     client::SetFrame(&OnFrame);
     // The host's own table of the world of entities: opened outside any callback, its first event comes with a frame.
     if (!wxl::host::WatchWorld())
         WLOG_WARN("host: OnWorldEnter and OnWorldLeave are not raised: the client gave no table of its world of entities");
+    if constexpr (!wxl::log::kVerbose)
+    {
+        wxl::log::SetTaker(&ToClient);
+        WLOG_KEPT("running, SDK %u.%u, built %s %s", unsigned(WXL_SDK_VERSION_MAJOR), unsigned(WXL_SDK_VERSION_MINOR), __DATE__, __TIME__);
+    }
     ext::LoadStartup();
     return 1;
 }
@@ -200,8 +220,10 @@ extern "C" WXL_EXPORT void ext_host_stop(void)
     wxl::host::ReleaseEcs();
     client::SetFrame(nullptr);
     client::SetStage(nullptr);
-    client::SetLog(nullptr);
+    if constexpr (wxl::log::kVerbose) client::SetLog(nullptr);
+    client::world::Hush();
     client::Unbind();
+    if constexpr (!wxl::log::kVerbose) wxl::log::SetTaker(nullptr);
     // A line that arrives once the log is closed is dropped. Closing does not wait for a thread that is writing a
     // line at this very moment: the file then stays open, and its lines are still written.
     wxl::log::Close("wxl-core stopped");

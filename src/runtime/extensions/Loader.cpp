@@ -14,6 +14,7 @@ namespace wxl::runtime::loader
     Mark Mark::Now()
     {
         Mark mark;
+        if constexpr (!log::kVerbose) return mark; // only the line on what an extension cost reads it
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         mark.ticks = now.QuadPart;

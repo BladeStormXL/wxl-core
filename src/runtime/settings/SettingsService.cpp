@@ -61,6 +61,7 @@ namespace wxl::runtime::settings
 
         void LogLine(std::string_view ext, int level, const std::string& line)
         {
+            if (!log::kVerbose && log::Level(level) < log::Level::Error) return;
             log::Write(log::Level(level), "%.*s: %s", int(ext.size()), ext.data(), line.c_str());
         }
 

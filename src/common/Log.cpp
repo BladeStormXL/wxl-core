@@ -28,6 +28,10 @@ namespace
     bool               g_minLevelResolved = false;
     bool               g_console          = false;
     char               g_consolePrefix[32] = {};
+#if !defined(WXL_ARCH_X86)
+    std::atomic<bool (*)(Level, const char*)> g_taker{ nullptr };
+    char               g_later[MAX_PATH] = {}; ///< the file the first Error opens; empty: none, or opened already
+#endif
 
     bool FlushEveryLine()
     {
@@ -82,6 +86,8 @@ namespace
         }
     }
 
+    void OpenLocked(const char* path);
+
     void Emit(Level level, const char* line)
     {
         static unsigned pending = 0;
@@ -93,6 +99,13 @@ namespace
             if (g_consolePrefix[0]) fputs(g_consolePrefix, out);
             fputs(line, out);
         }
+#if !defined(WXL_ARCH_X86)
+        if (!g_file && level >= Level::Error && g_later[0])
+        {
+            OpenLocked(g_later);
+            g_later[0] = '\0';
+        }
+#endif
         if (!g_file) return;
         fputs(line, g_file);
         if (++pending < kFlushEvery && level < Level::Warn && !FlushEveryLine()) return;
@@ -132,6 +145,16 @@ namespace
         if (_snprintf_s(previous, sizeof previous, _TRUNCATE, "%.*s.previous%s", int(stem), path, dot) < 0) return;
         MoveFileExA(path, previous, MOVEFILE_REPLACE_EXISTING);
     }
+
+    /// The file sink, opened; under the lock.
+    void OpenLocked(const char* path)
+    {
+        MakeParent(path);
+        KeepPrevious(path);
+        // Read and write sharing lets an external tool read the log while the process runs.
+        g_file = _fsopen(path, "w", _SH_DENYNO);
+        if (g_file) setvbuf(g_file, nullptr, _IOFBF, kFileBuffer);
+    }
 }
 
 namespace wxl::log
@@ -139,12 +162,7 @@ namespace wxl::log
     void Open(const char* path)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_file || !path) return;
-        MakeParent(path);
-        KeepPrevious(path);
-        // Read and write sharing lets an external tool read the log while the process runs.
-        g_file = _fsopen(path, "w", _SH_DENYNO);
-        if (g_file) setvbuf(g_file, nullptr, _IOFBF, kFileBuffer);
+        if (!g_file && path) OpenLocked(path);
     }
 
     void OpenBesideExe(const char* relative)
@@ -177,12 +195,25 @@ namespace wxl::log
 
     bool Enabled(Level level) { return level >= MinLevel(); }
 
+#if !defined(WXL_ARCH_X86)
+    void SetTaker(bool (*fn)(Level level, const char* line)) { g_taker.store(fn, std::memory_order_release); }
+
+    void OpenAtError(const char* path)
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_file && path) strncpy_s(g_later, path, _TRUNCATE);
+    }
+#endif
+
     void Close(const char* last)
     {
         if (!g_mutex.try_lock()) return;
+#if !defined(WXL_ARCH_X86)
+        g_later[0] = '\0';
+#endif
         if (g_file)
         {
-            if (last && Enabled(Level::Info))
+            if (kVerbose && last && Enabled(Level::Info))
             {
                 SYSTEMTIME time;
                 GetLocalTime(&time);
@@ -201,6 +232,10 @@ namespace wxl::log
         va_start(args, fmt);
         vsnprintf(body, sizeof body, fmt, args);
         va_end(args);
+#if !defined(WXL_ARCH_X86)
+        // Without the lock: what takes it is the client's, which has its own.
+        if (const auto taker = g_taker.load(std::memory_order_acquire); taker && taker(level, body)) return;
+#endif
 
         SYSTEMTIME time;
         GetLocalTime(&time);

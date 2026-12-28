@@ -265,9 +265,9 @@ namespace
         bool              taken = false;
         const owners::Id  owner = owners::Current();
         g_reading.Around(Files(), [&](const Files& read) {
-            Watch(true);
+            if constexpr (wxl::log::kVerbose) Watch(true); // for the lines of NameLeft alone
             taken = ui::LoadFiles(list.data(), count, addon ? owned.c_str() : nullptr, &left);
-            if (taken && left) NameLeft(read, names, left, owner);
+            if (wxl::log::kVerbose && taken && left) NameLeft(read, names, left, owner);
         });
         if (g_reading.Standing().empty()) Watch(false);
         if (!taken) return WXL_E_DENIED;

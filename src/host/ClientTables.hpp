@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "common/Standing.hpp"
@@ -25,7 +26,7 @@ extern "C"
 {
     /// The table of one extension in the client's world of entities. The host opens one, its own, for the events of
     /// the world, and one for each extension that asks for its own (wxl.ecs), which calls it directly; of its
-    /// functions the host calls on_life and self alone, and the others are slots here.
+    /// functions the host calls on_life, self and log alone, and the others are slots here.
     struct ext_api;
 
     /// What the client tells a function given to on_life: a world entered or left (no entity), or entities that
@@ -50,7 +51,9 @@ extern "C"
         int32_t (*on_life)(const ext_api* api, uint32_t kinds, void (*fn)(const ext_life* life), void* user);
         void*    on_field;
         uint64_t (*self)(const ext_api* api);
-        void*    rest[14]; ///< entity_of to find_table
+        void*    middle[11]; ///< entity_of to unset
+        void (*log)(const ext_api* api, int32_t level, const char* text); ///< any thread; 0 info, 1 warning, 2 error
+        void*    rest[2]; ///< last_error, find_table
     };
 
     struct ext_host_api
@@ -723,7 +726,8 @@ static_assert(sizeof(ext_variables_api) == 48 && offsetof(ext_variables_api, dec
               offsetof(ext_variables_api, set_any_changed) == 40);
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
-static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
+static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64 &&
+              offsetof(ext_api, log) == 160);
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
@@ -1081,6 +1085,8 @@ namespace wxl::host::client
 
         inline const ext_api* g_table   = nullptr;
         inline Watcher        g_watcher = nullptr;
+        /// The same table while a line can be logged through it. Read on any thread.
+        inline std::atomic<const ext_api*> g_log{ nullptr };
 
         inline void OnLife(const ext_life* life)
         {
@@ -1112,16 +1118,45 @@ namespace wxl::host::client
             {
                 g_table   = table;
                 g_watcher = fn;
+                if (table->struct_size >= offsetof(ext_api, log) + sizeof(table->log) && table->log)
+                    g_log.store(table, std::memory_order_release);
                 return true;
             }
             g_host->close(table);
             return false;
         }
 
+        /// One line in the client's log, under the name of the host's table; in several when it is longer than the client
+        /// keeps (511 characters). False when the table has no log, before Watch and from the close on. Any thread.
+        inline bool Say(int32_t level, const char* text)
+        {
+            constexpr size_t kMost = 500;
+            const ext_api*   table = g_log.load(std::memory_order_acquire);
+            if (!table) return false;
+            const Into into;
+            size_t     left = std::strlen(text);
+            for (; left > kMost;)
+            {
+                size_t length = kMost;
+                while (length > kMost - 4 && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80) --length; // not inside a character
+                char part[kMost + 1];
+                std::memcpy(part, text, length);
+                part[length] = '\0';
+                table->log(table, level, part);
+                text += length, left -= length;
+            }
+            table->log(table, level, text);
+            return true;
+        }
+
+        /// Say answers false from here on: before the table goes, whoever closes it.
+        inline void Hush() { g_log.store(nullptr, std::memory_order_release); }
+
         /// Closes the table: the client calls nothing of it again. Never from inside one of its own callbacks, where
         /// the client only notes the close and goes on with the batch it is in.
         inline void Close()
         {
+            Hush();
             if (g_table)
             {
                 const Into into;
