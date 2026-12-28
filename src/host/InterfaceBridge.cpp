@@ -184,6 +184,7 @@ namespace
             wxl::host::ScriptInterfaceBegins();
             wxl::host::XmlInterfaceBegins();
             wxl::host::DrawingInterfaceBegins();
+            wxl::host::SoundsInterfaceBegins();
         }
         iface::Load(where, after ? WXL_INTERFACE_AFTER_LOAD : WXL_INTERFACE_BEFORE_LOAD, toc, addon);
     }

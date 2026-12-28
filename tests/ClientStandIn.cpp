@@ -82,6 +82,8 @@
 //            the client refuses its functions, a fault there
 //   items-held  from inside a line: the settings, the messages, a table of entities, what a script gave, ranges of the disabled
 //   items-short, items-none  a client whose "items" table ends before set_name_line, one without it: no service
+//   sounds   wxl.held-sounds: sounds of several extensions, the places and the music they share, their ends, a reload, the end of one
+//   sounds-short, sounds-none  a client whose "sound" table ends before set_ended, one without it: no service
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
 //            faults, the other services from inside, a text of a spell asked through another service
 //   amounts-itemless, amounts-pointless  a client whose "amounts" table ends before set_enchantment_text, before set_effect_points
@@ -7622,6 +7624,8 @@ namespace
 
 #include "tests/ClientItems.hpp"
 
+#include "tests/ClientSounds.hpp"
+
 #include "tests/ClientAmounts.hpp"
 
 int main(int argc, char** argv)
@@ -7630,17 +7634,18 @@ int main(int argc, char** argv)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc < 6)
     {
-        std::printf("usage: wxl-client-stand-in "
-                    "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|"
-                    "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
-                    "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
-                    "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
-                    "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
-                    "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|items|items-held|items-short|"
-                    "items-none|amounts|amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
-                    "<WarcraftXL64.dll> <built> <current> <scratch> "
-                    "[extension.dll]\n");
+        std::printf(
+            "usage: wxl-client-stand-in "
+            "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
+            "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|"
+            "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
+            "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
+            "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
+            "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
+            "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|items|items-held|items-short|"
+            "items-none|sounds|sounds-short|sounds-none|amounts|amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
+            "<WarcraftXL64.dll> <built> <current> <scratch> "
+            "[extension.dll]\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -7786,6 +7791,9 @@ int main(int argc, char** argv)
     else if (mode == "items-held") ItemsHeld();
     else if (mode == "items-short") ItemsNone(true);
     else if (mode == "items-none") ItemsNone(false);
+    else if (mode == "sounds") HeldSoundsServed();
+    else if (mode == "sounds-short") HeldSoundsNone(true);
+    else if (mode == "sounds-none") HeldSoundsNone(false);
     else if (mode == "amounts") ShownAmounts();
     else if (mode == "amounts-itemless") ShownAmountsFirst(false);
     else if (mode == "amounts-pointless") ShownAmountsFirst(true);

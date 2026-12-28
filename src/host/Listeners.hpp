@@ -85,27 +85,13 @@ namespace wxl::host
         template <class Call>
         void Each(const char* what, Call&& call)
         {
-            ++depth_;
-            const size_t count = list_.size(); // one added meanwhile hears the next notice; nothing is erased meanwhile
-            for (size_t i = 0; i < count; ++i)
-            {
-                const One one = list_[i];
-                if (!one.live || !runtime::owners::Running(one.owner)) continue;
-                struct Context
-                {
-                    const One* one;
-                    Call*      call;
-                } context{ &one, &call };
-                Tell(
-                    one.owner, what,
-                    [](void* p) {
-                        const auto* c = static_cast<const Context*>(p);
-                        (*c->call)(c->one->fn, c->one->user);
-                    },
-                    &context);
-            }
-            --depth_;
-            Sweep();
+            Walk(nullptr, what, call);
+        }
+        /// For those of one extension.
+        template <class Call>
+        void EachOf(runtime::owners::Id owner, const char* what, Call&& call)
+        {
+            Walk(&owner, what, call);
         }
 
         void Clear()
@@ -122,6 +108,32 @@ namespace wxl::host
             void*               user;
             bool                live;
         };
+
+        template <class Call>
+        void Walk(const runtime::owners::Id* only, const char* what, Call& call)
+        {
+            ++depth_;
+            const size_t count = list_.size(); // one added meanwhile hears the next notice; nothing is erased meanwhile
+            for (size_t i = 0; i < count; ++i)
+            {
+                const One one = list_[i];
+                if (!one.live || (only && one.owner != *only) || !runtime::owners::Running(one.owner)) continue;
+                struct Context
+                {
+                    const One* one;
+                    Call*      call;
+                } context{ &one, &call };
+                Tell(
+                    one.owner, what,
+                    [](void* p) {
+                        const auto* c = static_cast<const Context*>(p);
+                        (*c->call)(c->one->fn, c->one->user);
+                    },
+                    &context);
+            }
+            --depth_;
+            Sweep();
+        }
 
         void Sweep()
         {

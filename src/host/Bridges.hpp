@@ -98,6 +98,15 @@ namespace wxl::host
     /// The client shows the real numbers and asks nothing more, and every call is refused from here on.
     void WithdrawAmounts();
 
+    /// wxl.held-sounds: over the "sound" table. After PublishInterface.
+    bool PublishSounds();
+    /// Before the first file of an interface: the client has stopped every sound of the one before.
+    void SoundsInterfaceBegins();
+    /// Once in a frame, outside of any call of the client: the sounds of the extensions that ended are stopped.
+    void SoundsFrame();
+    /// The sounds go with this DLL, and every call is refused from here on.
+    void WithdrawSounds();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();
