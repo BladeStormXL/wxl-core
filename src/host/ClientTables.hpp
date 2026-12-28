@@ -506,6 +506,8 @@ extern "C"
         int (*set_answer)(int (*fn)(const ext_character_answer* answer));
         int (*set_creation_look)(const uint8_t* look, uint32_t mask);
         int (*check_name)(const char* name, uint32_t* code, const char** token);
+        /* This one came after the others: a table of 56 bytes ends before it. Scripts and the two functions above run inside it. */
+        int (*end_connection)(void);
     };
     /// Settings saved with the client's own: declared by a name, a default and a scope, 1 for done. The function is told each change
     /// of a declared one after the value is written, as the client's own code.
@@ -517,6 +519,8 @@ extern "C"
         uint32_t (*get)(const char* name, char* out, uint32_t size);
         int (*set)(const char* name, const char* value);
         int (*set_changed)(void (*fn)(const char* name, const char* value, uint32_t why));
+        /* This one came after the others: a table of 40 bytes ends before it. Told of every setting, at the next frame. */
+        int (*set_any_changed)(void (*fn)(const char* name, const char* value));
     };
     /// Spells: the text of one, the tools the player holds, the spells that replace others, the attack that goes on by itself. Every
     /// function that sets answers 1, or 0 with nothing changed; scripts may run inside those of the tools and the replacements.
@@ -710,11 +714,13 @@ static_assert(sizeof(ext_character) == 56 && offsetof(ext_character, name) == 16
 static_assert(sizeof(ext_character_list) == 48 && offsetof(ext_character_list, characters) == 8 && offsetof(ext_character_list, code) == 24 &&
               offsetof(ext_character_list, account) == 40);
 static_assert(sizeof(ext_character_answer) == 32 && offsetof(ext_character_answer, token) == 16 && offsetof(ext_character_answer, result) == 28);
-static_assert(sizeof(ext_characters_api) == 56 && offsetof(ext_characters_api, set_list) == 8 && offsetof(ext_characters_api, set_order) == 16 &&
+static_assert(sizeof(ext_characters_api) == 64 && offsetof(ext_characters_api, set_list) == 8 && offsetof(ext_characters_api, set_order) == 16 &&
               offsetof(ext_characters_api, set_limit) == 24 && offsetof(ext_characters_api, set_answer) == 32 &&
-              offsetof(ext_characters_api, set_creation_look) == 40 && offsetof(ext_characters_api, check_name) == 48);
-static_assert(sizeof(ext_variables_api) == 40 && offsetof(ext_variables_api, declare) == 8 && offsetof(ext_variables_api, get) == 16 &&
-              offsetof(ext_variables_api, set) == 24 && offsetof(ext_variables_api, set_changed) == 32);
+              offsetof(ext_characters_api, set_creation_look) == 40 && offsetof(ext_characters_api, check_name) == 48 &&
+              offsetof(ext_characters_api, end_connection) == 56);
+static_assert(sizeof(ext_variables_api) == 48 && offsetof(ext_variables_api, declare) == 8 && offsetof(ext_variables_api, get) == 16 &&
+              offsetof(ext_variables_api, set) == 24 && offsetof(ext_variables_api, set_changed) == 32 &&
+              offsetof(ext_variables_api, set_any_changed) == 40);
 static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64);
@@ -938,8 +944,9 @@ namespace wxl::host::client
         g_xml       = Get<ext_xml_api>("xml", kXmlVersion);
         g_net       = Get<ext_net_api>("net", kNetVersion);
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
-        g_characters = Get<ext_characters_api>("characters", kCharactersVersion);
-        g_variables = Get<ext_variables_api>("variables", kVariablesVersion);
+        // Each taken without its last function too: characters::HasEnd and variables::HasAny say so.
+        g_characters = Get<ext_characters_api>("characters", kCharactersVersion, offsetof(ext_characters_api, end_connection));
+        g_variables = Get<ext_variables_api>("variables", kVariablesVersion, offsetof(ext_variables_api, set_any_changed));
         g_spells    = Get<ext_spells_api>("spells", kSpellsVersion);
         g_items     = Get<ext_items_api>("items", kItemsVersion);
         g_sound     = Get<ext_sound_api>("sound", kSoundVersion);
@@ -2406,6 +2413,17 @@ namespace wxl::host::client
             const Into into;
             return g_characters->check_name(name, code, token);
         }
+        /// Whether the client ends a connection that is being made.
+        inline bool HasEnd()
+        { return g_characters && g_characters->struct_size >= offsetof(ext_characters_api, end_connection) + sizeof g_characters->end_connection; }
+        /// 1: the login and what came of it are ended, or will be at the next frame when the client is in the middle of its work. 0: none
+        /// begun, in the world, a patch on its way.
+        inline int EndConnection()
+        {
+            if (!HasEnd()) return 0;
+            const Into into;
+            return g_characters->end_connection();
+        }
     }
 
     namespace variables
@@ -2418,7 +2436,13 @@ namespace wxl::host::client
         namespace detail
         {
             inline void (*g_changed)(const char* name, const char* value, uint32_t why) = nullptr;
+            inline void (*g_any)(const char* name, const char* value)                   = nullptr;
 
+            inline void OnAny(const char* name, const char* value)
+            {
+                const Back back;
+                if (g_any) g_any(name, value);
+            }
             inline void OnChanged(const char* name, const char* value, uint32_t why)
             {
                 const Back back;
@@ -2454,6 +2478,17 @@ namespace wxl::host::client
             if (fn) detail::g_changed = fn;
             const Into into;
             return g_variables->set_changed(fn ? &detail::OnChanged : nullptr);
+        }
+        /// Whether the client tells the changes of every setting.
+        inline bool HasAny()
+        { return g_variables && g_variables->struct_size >= offsetof(ext_variables_api, set_any_changed) + sizeof g_variables->set_any_changed; }
+        /// `fn` is told at the next frame each setting that has another value. Null: none, and what changed since is forgotten.
+        inline int SetAnyChanged(void (*fn)(const char* name, const char* value))
+        {
+            if (!HasAny()) return 0;
+            if (fn) detail::g_any = fn;
+            const Into into;
+            return g_variables->set_any_changed(fn ? &detail::OnAny : nullptr);
         }
     }
 

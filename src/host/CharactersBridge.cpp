@@ -15,6 +15,9 @@
 //
 // An extension can end inside a call the client is in, where nothing is to be asked of it. So its end is a note, and the client is
 // told from its frame: the function no one needs, and the look of a creation.
+//
+// The end of the login is the client's whole: it runs scripts and tells the two functions inside the call, or puts the work off by
+// itself. Nothing is kept here for it.
 
 #include "host/Bridges.hpp"
 
@@ -28,6 +31,7 @@
 #include "wxl/abi/Characters.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -247,6 +251,13 @@ namespace
         return WXL_OK;
     }
 
+    int __cdecl EndConnection()
+    {
+        if (!May("EndConnection")) return WXL_E_DENIED;
+        if (!cc::HasEnd()) return WXL_E_UNSUPPORTED;
+        return cc::EndConnection() ? WXL_OK : WXL_E_DENIED;
+    }
+
     uint32_t DropLook(owners::Id owner)
     {
         if (!g_lookSet || g_lookEnded || g_lookOwner != owner) return 0;
@@ -255,7 +266,7 @@ namespace
     }
 
     const WXL_CharactersApi g_api = { sizeof(WXL_CharactersApi), WXL_CHARACTERS_API_VERSION, &OnList, &SetOrder, &SetLimit, &OnAnswer,
-                                      &SetCreationLook, &CheckName };
+                                      &SetCreationLook, &CheckName, &EndConnection };
 }
 
 namespace wxl::host
@@ -267,7 +278,10 @@ namespace wxl::host
         owners::OnDisable("character list listeners", [](owners::Id owner) { return g_lists.Drop(owner); });
         owners::OnDisable("character answer listeners", [](owners::Id owner) { return g_answers.Drop(owner); });
         owners::OnDisable("looks of a creation", &DropLook);
-        runtime::extensions::PublishInterface(WXL_CHARACTERS_API_NAME, WXL_CHARACTERS_API_VERSION, const_cast<WXL_CharactersApi*>(&g_api));
+        // It ends before EndConnection for a client that has it not: what an extension asks at its start.
+        static WXL_CharactersApi table = g_api;
+        if (!cc::HasEnd()) table.structSize = offsetof(WXL_CharactersApi, EndConnection);
+        runtime::extensions::PublishInterface(WXL_CHARACTERS_API_NAME, WXL_CHARACTERS_API_VERSION, &table);
         return true;
     }
 

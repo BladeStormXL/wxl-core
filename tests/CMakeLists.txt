@@ -208,8 +208,8 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless
                      drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-textless
                      drawing-lookless drawing-scaleless drawing-startless drawing-cornerless drawing-short drawing-none
-                     login login-older login-mouseless characters characters-short characters-none
-                     variables variables-short variables-none spells spells-short spells-none
+                     login login-older login-mouseless characters characters-end characters-endless characters-short characters-none
+                     variables variables-any variables-anyless variables-short variables-none spells spells-short spells-none
                      tooltips tooltips-older tooltips-endless models models-older types types-older types-pastless
                      items items-held items-short items-none
                      sounds sounds-short sounds-none addons addons-older addons-none other-state other-state-older

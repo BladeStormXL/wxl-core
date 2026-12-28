@@ -65,8 +65,10 @@
 //            "widgets" table alone does
 //   characters  wxl.characters: the states of the list, one inside another, the order, the limit, the answers, the look and the name of
 //            a creation, several extensions on each, their ends
+//   characters-end, characters-endless  the end of a login: inside the call, put off, refused, with faults; a client from before it
 //   characters-short, characters-none  a client whose "characters" table ends before check_name, one without it: no service
 //   variables  wxl.variables: declared, read, set, told to several extensions, one inside another, faults and ends
+//   variables-any, variables-anyless  the changes of every setting, told to several extensions; a client from before them
 //   variables-short, variables-none  a client whose "variables" table ends before set_changed, one without it: no service
 //   spells   wxl.spells: a description, the tools, the replacements in and out of a fight, the attack, asked by several extensions
 //   spells-short, spells-none  a client whose "spells" table ends before set_attack_policy, one without it: no service
@@ -7736,7 +7738,8 @@ int main(int argc, char** argv)
             "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
             "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
-            "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
+            "characters-end|characters-endless|characters-short|characters-none|variables|variables-any|variables-anyless|"
+            "variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
             "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|other-state|other-state-older|stages|stages-"
             "creation|stages-"
@@ -7872,9 +7875,13 @@ int main(int argc, char** argv)
     else if (mode == "login-older") LoginOlder(true);
     else if (mode == "login-mouseless") LoginOlder(false);
     else if (mode == "characters") CharacterScreens();
+    else if (mode == "characters-end") CharacterScreensEnd(false);
+    else if (mode == "characters-endless") CharacterScreensEnd(true);
     else if (mode == "characters-short") CharacterScreensNone(true);
     else if (mode == "characters-none") CharacterScreensNone(false);
     else if (mode == "variables") Variables();
+    else if (mode == "variables-any") VariablesAny(false);
+    else if (mode == "variables-anyless") VariablesAny(true);
     else if (mode == "variables-short") VariablesNone(true);
     else if (mode == "variables-none") VariablesNone(false);
     else if (mode == "spells") Spells();

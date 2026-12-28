@@ -21,9 +21,31 @@ namespace
     int  g_varSets = 0, g_varAsked = 0; ///< functions given, and calls that reached the client
     bool g_varsRead = false;            ///< the file of the machine
 
+    // Any setting: those that changed since the last frame, in order, with the value of before.
+    void (*g_anyFn)(const char*, const char*) = nullptr;
+    int                                              g_anySets = 0;
+    std::vector<std::pair<std::string, std::string>> g_noted;
+    int SetAnyChanged(void (*fn)(const char*, const char*)) { return ++g_anySets, g_noted.clear(), g_anyFn = fn, 1; }
+    /// A frame of the client: what changed before it, then the DLL's own.
+    void VariablesFrame()
+    {
+        for (size_t left = g_noted.size(); left && g_anyFn; --left)
+        {
+            const auto [name, before] = g_noted.front();
+            g_noted.erase(g_noted.begin());
+            std::string told[] = { name, g_vars[name].value };
+            if (told[1] == before) continue;
+            ByClient([&] { g_anyFn(told[0].c_str(), told[1].c_str()); });
+            for (std::string& text : told) std::fill(text.begin(), text.end(), '?');
+        }
+        g_frame();
+    }
+
     void Change(const std::string& name, const std::string& value, uint32_t why)
     {
         Variable& variable = g_vars[name];
+        if (g_anyFn && why == WXL_VARIABLE_SET && std::none_of(g_noted.begin(), g_noted.end(), [&](const auto& one) { return one.first == name; }))
+            g_noted.emplace_back(name, variable.value);
         if (std::exchange(variable.value, value) == value || !g_varFn || !variable.scope) return;
         // What is told is wiped once it has been.
         std::string told[] = { name, value };
@@ -54,6 +76,7 @@ namespace
             return Change(name, value, 1), 1;
         },
         [](void (*fn)(const char*, const char*, uint32_t)) { return ++g_varSets, g_varFn = fn, 1; },
+        &SetAnyChanged,
     };
 
     // ---- the extensions' side ----
@@ -63,6 +86,101 @@ namespace
         auto& heard = *static_cast<Heard*>(user);
         g_told.push_back(heard.name + " " + name + "=" + value + " " + std::to_string(why) + (g_taint ? g_taint : ""));
         if (heard.does) heard.does();
+    }
+
+    void __cdecl OnAnyVariable(void* user, const char* name, const char* value)
+    {
+        auto& heard = *static_cast<Heard*>(user);
+        g_told.push_back(heard.name + " " + name + ":" + value + (g_taint ? g_taint : ""));
+        if (heard.does) heard.does();
+    }
+
+    /// The changes of every setting, and a client from before them: the table then ends before that member, the rest is as it was.
+    void VariablesAny(bool older)
+    {
+        Serve("variables", g_variablesApi);
+        if (older) g_variablesApi.struct_size = offsetof(ext_variables_api, set_any_changed);
+        for (const char* name : { "served-a", "served-b", "served-c", "served-d" }) StageServed(name);
+        g_vars["clientOwn"] = Variable{ "1", "" };
+        CHECK(g_start(&g_api) == 1 && !Logged("host: no wxl.variables"));
+        const auto* const found = Found<WXL_VariablesApi>(WXL_VARIABLES_API_NAME);
+        CHECK(found && found->structSize == (older ? offsetof(WXL_VariablesApi, OnAnyChange) : sizeof *found));
+        if (!found) return;
+        const WXL_VariablesApi& api = *found;
+        g_whoRuns  = Export<uint32_t (*)()>("served-a", "Test_Self");
+        g_varsRead = true;
+        CHECK(api.Declare("tryOne", "1", WXL_VARIABLE_MACHINE) == WXL_OK);
+        g_stage(1);
+        g_stage(2);
+        BuildInterface(1, { "SHOW" }, kGlueToc);
+        Heard a{ "a", nullptr }, b{ "b", nullptr }, c{ "c", nullptr }, d{ "d", nullptr };
+        if (older)
+        {
+            CHECK(api.OnAnyChange(&OnAnyVariable, &a) == WXL_E_UNSUPPORTED && api.OnChange(&OnVariable, &a) == WXL_OK);
+            CHECK(api.Set("tryOne", "2") == WXL_OK && Told() == All("a tryOne=2 1"));
+            Change("clientOwn", "2", WXL_VARIABLE_SET);
+            VariablesFrame();
+            CHECK(Told().empty());
+        }
+        else
+        {
+            CHECK(g_anySets == 0 && api.OnAnyChange(nullptr, &a) == WXL_E_INVALID_ARGUMENT);
+            Change("clientOwn", "2", WXL_VARIABLE_SET);
+            for (const auto& [who, heard] : { std::pair("served-a", &a), std::pair("served-c", &c), std::pair("served-b", &b) })
+                CHECK(As(who, [&, heard = heard] { CHECK(api.OnAnyChange(&OnAnyVariable, heard) == WXL_OK); }));
+            CHECK(g_anyFn && g_anySets == 1 && !g_varFn && g_varSets == 0);
+            VariablesFrame();
+            CHECK(Told().empty()); // of before
+            // The client's own setting and a declared one, set by an extension: each once, to all, at the frame.
+            Change("clientOwn", "3", WXL_VARIABLE_SET);
+            CHECK(As("served-c", [&] { CHECK(api.Set("tryOne", "2") == WXL_OK && api.Set("tryOne", "3") == WXL_OK); }) && Told().empty());
+            VariablesFrame();
+            CHECK(Told() == All("a clientOwn:3", "c clientOwn:3", "b clientOwn:3", "a tryOne:3", "c tryOne:3", "b tryOne:3"));
+            Change("clientOwn", "4", WXL_VARIABLE_READ);
+            VariablesFrame();
+            CHECK(Told().empty());
+            // One that sets settings, its own included, and one that comes meanwhile: the frame after.
+            a.does = [&] {
+                a.does = nullptr;
+                Change("clientOwn", "6", WXL_VARIABLE_SET);
+                CHECK(api.Set("tryOne", "4") == WXL_OK && As("served-d", [&] { CHECK(api.OnAnyChange(&OnAnyVariable, &d) == WXL_OK); }));
+            };
+            Change("clientOwn", "5", WXL_VARIABLE_SET);
+            VariablesFrame();
+            CHECK(Told() == All("a clientOwn:5", "c clientOwn:5", "b clientOwn:5"));
+            VariablesFrame();
+            CHECK(Told() == All("a clientOwn:6", "c clientOwn:6", "b clientOwn:6", "d clientOwn:6", "a tryOne:4", "c tryOne:4", "b tryOne:4", "d tryOne:4"));
+            VariablesFrame();
+            CHECK(Told().empty());
+            // A script error of one and a fault of another: the rest is told, clean.
+            a.does = [] {
+                g_taint = "Addon";
+                Error(nullptr, "from any change");
+            };
+            c.does = [] { *g_absent = 1; };
+            Change("clientOwn", "7", WXL_VARIABLE_SET);
+            VariablesFrame();
+            CHECK(Told() == All("a clientOwn:7", "c clientOwn:7", "b clientOwn:7", "d clientOwn:7") && g_whoRuns() == 0 && !g_taint);
+            CHECK(Logged("WXL_AnyVariableFn: 'served-a' let a script error out: Test.lua:7: from any change"));
+            CHECK(Logged("extensions: 'served-c' is disabled: an access violation") && Logged("1 listeners of any setting"));
+            a.does = nullptr;
+            CHECK(OnThread([&] { CHECK(api.OnAnyChange(&OnAnyVariable, &a) == WXL_E_DENIED); }) && Logged("variables: OnAnyChange called by"));
+            // The ends: the last one leaves with a change still to tell, and the function goes from the frame.
+            for (const char* who : { "served-a", "served-b" }) CHECK(!As(who, [] { *g_absent = 1; }));
+            VariablesFrame();
+            CHECK(g_anyFn && g_anySets == 1);
+            Change("clientOwn", "8", WXL_VARIABLE_SET);
+            CHECK(!As("served-d", [] { *g_absent = 1; }) && g_anyFn);
+            VariablesFrame();
+            CHECK(Told().empty() && !g_anyFn && g_anySets == 2);
+            CHECK(api.OnAnyChange(&OnAnyVariable, &a) == WXL_OK && g_anyFn && g_anySets == 3);
+        }
+        g_stage(3);
+        CHECK(!g_anyFn && !g_varFn && Told().empty());
+        PoisonTables();
+        CHECK(api.OnAnyChange(&OnAnyVariable, &a) == WXL_E_DENIED);
+        g_stop();
+        CHECK((!older || g_anySets == 0) && g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }
 
     void Variables()

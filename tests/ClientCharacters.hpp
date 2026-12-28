@@ -18,6 +18,35 @@ namespace
     std::array<uint8_t, 5>   g_lookBytes{};
     bool                     g_realmJoined = false;
 
+    // The login, as far as its end goes: what the client is doing, and an end put off to its next frame.
+    enum class Joined { None, Joining, World };
+    Joined g_login = Joined::None;
+    bool  g_inWork = false, g_endAsked = false;
+    int   g_ends = 0, g_endCalls = 0; ///< done, and asked by the host
+    void  TellList(uint32_t state, const std::vector<std::pair<uint64_t, std::string>>& characters = {}, int32_t code = 0);
+    int   TellAnswer(uint32_t what, uint32_t result, int32_t code = 50, const char* token = nullptr);
+    void  EndJoining()
+    {
+        g_login = Joined::None, ++g_ends;
+        TellAnswer(WXL_CHARACTER_CREATION, WXL_CHARACTER_ENDED, -1);
+        TellList(WXL_CHARACTERS_FAILED, {}, WXL_CHARACTERS_CANCELLED);
+        TellList(WXL_CHARACTERS_EMPTIED);
+        g_login = Joined::None; // begun inside
+    }
+    int EndConnection()
+    {
+        ++g_endCalls;
+        if (g_login != Joined::Joining) return 0;
+        if (g_inWork) g_endAsked = true;
+        else EndJoining();
+        return 1;
+    }
+    void LoginFrame()
+    {
+        if (std::exchange(g_endAsked, false) && g_login == Joined::Joining) EndJoining();
+        g_frame();
+    }
+
     ext_characters_api g_charactersApi = {
         sizeof(ext_characters_api), 1,
         [](void (*fn)(const ext_character_list*)) { return ++g_listSets, g_listFn = fn, 1; },
@@ -35,6 +64,7 @@ namespace
             *code = good ? 87 : 89, *token = good ? "CHAR_NAME_SUCCESS" : "CHAR_NAME_TOO_SHORT";
             return 1;
         },
+        &EndConnection,
     };
 
     /// Calls `fn` as the client calls a function it was given: its own code, and nothing lets a script error out.
@@ -43,13 +73,15 @@ namespace
     {
         using Fn           = std::remove_reference_t<F>;
         const size_t depth = g.stack.size();
+        const bool   work  = std::exchange(g_inWork, true);
         const int    answer = Protect(&g_state, 0, [](void*, void* user) { AsOwn([](void* p) { (*static_cast<Fn*>(p))(); }, user); return 0; }, &fn);
+        g_inWork = work;
         CHECK(answer == 0 && g.stack.size() == depth);
         if (answer < 0) g.stack.pop_back();
     }
 
     /// The client tells a state: the characters a step apart that is not their size, all of it wiped once told.
-    void TellList(uint32_t state, const std::vector<std::pair<uint64_t, std::string>>& characters = {}, int32_t code = 0)
+    void TellList(uint32_t state, const std::vector<std::pair<uint64_t, std::string>>& characters, int32_t code)
     {
         if (!g_listFn) return;
         struct Longer
@@ -72,7 +104,7 @@ namespace
         for (Longer& one : held) std::memset(&one, 0xCD, sizeof one);
         std::memset(&list, 0xCD, sizeof list);
     }
-    int TellAnswer(uint32_t what, uint32_t result, int32_t code = 50, const char* token = nullptr)
+    int TellAnswer(uint32_t what, uint32_t result, int32_t code, const char* token)
     {
         if (!g_answerFn) return 0;
         const ext_character_answer answer = { sizeof answer, what, what == 1 ? 0 : 0x77ull, token, code, result };
@@ -122,6 +154,71 @@ namespace
         const_cast<WXL_CharacterAnswer*>(answer)->what = 99; // told to no one else
         if (heard.does) heard.does();
         return heard.shows;
+    }
+
+    /// The end of a login: done inside the call with all that is told of it, put off, refused, and after a fault.
+    void EndOfLogin(const WXL_CharactersApi& api)
+    {
+        const auto end = [&](const char* who) {
+            int said = -1;
+            CHECK(As(who, [&] { said = api.EndConnection(); }));
+            return said;
+        };
+        ListHeard   a, b, c;
+        AnswerHeard answers;
+        a.name = "a", b.name = "b", c.name = "c", answers.name = "a";
+        for (const auto& [who, heard] : { std::pair("served-h", &a), std::pair("served-j", &c), std::pair("served-i", &b) })
+            CHECK(As(who, [&, heard = heard] { CHECK(api.OnList(&OnListTold, heard) == WXL_OK); }));
+        CHECK(As("served-h", [&] { CHECK(api.OnAnswer(&OnAnswerTold, &answers) == WXL_OK); }));
+
+        CHECK(end("served-i") == WXL_E_DENIED && g_endCalls == 1 && g_ends == 0 && Told().empty()); // no login begun
+        g_login = Joined::World;
+        CHECK(end("served-i") == WXL_E_DENIED && g_login == Joined::World && g_ends == 0 && Told().empty());
+
+        // A realm being joined: over as the call returns, all told inside it. One that asks again there changes nothing.
+        g_login = Joined::Joining;
+        b.does  = [&] { CHECK(api.EndConnection() == WXL_E_DENIED); };
+        CHECK(end("served-i") == WXL_OK && g_login == Joined::None && g_ends == 1 && g_whoRuns() == 0);
+        CHECK(Told() == All("a12", "a3", "c3", "b3", "a5", "c5", "b5") && b.all == "0 11 12 13 ACCOUNT." && !g_endAsked);
+        b.does = nullptr;
+
+        // From a function the client calls: done at its next frame, once however often it was asked.
+        g_login = Joined::Joining;
+        a.does  = [&] { CHECK(api.EndConnection() == WXL_OK && api.EndConnection() == WXL_OK && g_login == Joined::Joining); };
+        TellList(WXL_CHARACTERS_ASKED);
+        CHECK(Told() == All("a1", "c1", "b1") && g_ends == 1);
+        a.does = nullptr;
+        LoginFrame(), LoginFrame();
+        CHECK(Told() == All("a12", "a3", "c3", "b3", "a5", "c5", "b5") && g_ends == 2 && g_login == Joined::None);
+        // The way into the world began before that frame: dropped.
+        g_login = Joined::Joining;
+        a.does  = [&] { CHECK(api.EndConnection() == WXL_OK); };
+        TellList(WXL_CHARACTERS_ASKED);
+        a.does  = nullptr;
+        g_login = Joined::World;
+        LoginFrame();
+        CHECK(Told() == All("a1", "c1", "b1") && g_ends == 2 && g_login == Joined::World);
+
+        // A script error of one and a fault of another inside: the end is whole, the others are told, and who asked goes on.
+        g_login = Joined::Joining;
+        a.does  = [] { Error(nullptr, "from the end"); };
+        c.does  = [] { *g_absent = 1; };
+        CHECK(end("served-i") == WXL_OK && g_login == Joined::None && g_whoRuns() == 0);
+        CHECK(Told() == All("a12", "a3", "c3", "b3", "a5", "b5") && Logged("extensions: 'served-j' is disabled: an access violation"));
+        a.does = nullptr;
+        // The one that asks faults in its own function: its call ends the login all the same.
+        g_login = Joined::Joining;
+        b.does  = [] { *g_absent = 1; };
+        CHECK(end("served-i") == WXL_OK && g_login == Joined::None && Told() == All("a12", "a3", "b3", "a5"));
+        g_login = Joined::Joining;
+        CHECK(!As("served-i", [&] { api.EndConnection(); }) && g_login == Joined::Joining); // it is disabled
+        const int calls = g_endCalls;
+        CHECK(OnThread([&] { CHECK(api.EndConnection() == WXL_E_DENIED); }) && Logged("characters: EndConnection called by") && g_endCalls == calls);
+        CHECK(end("served-h") == WXL_OK && g_login == Joined::None);
+        CHECK(!As("served-h", [] { *g_absent = 1; }));
+        Told();
+        LoginFrame();
+        CHECK(!g_listFn && !g_answerFn);
     }
 
     void CharacterScreens()
@@ -276,9 +373,38 @@ namespace
         g_stage(3);
         CHECK(!g_listFn && !g_answerFn && g_lookMask == 0 && Told().empty());
         PoisonTables();
-        CHECK(api.SetOrder(two, 2) == WXL_E_DENIED && api.CheckName("Good", &code, &token) == WXL_E_DENIED && api.OnList(&OnListTold, &a) == WXL_E_DENIED);
+        CHECK(api.SetOrder(two, 2) == WXL_E_DENIED && api.CheckName("Good", &code, &token) == WXL_E_DENIED && api.OnList(&OnListTold, &a) == WXL_E_DENIED &&
+              api.EndConnection() == WXL_E_DENIED);
         g_stop();
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
+    }
+
+    /// The end of a login, and a client from before it: the service is there, its table ends before that member, the rest is as it was.
+    void CharacterScreensEnd(bool older)
+    {
+        Serve("characters", g_charactersApi);
+        if (older) g_charactersApi.struct_size = offsetof(ext_characters_api, end_connection);
+        for (const char* name : { "served-a", "served-h", "served-i", "served-j" }) StageServed(name);
+        CHECK(g_start(&g_api) == 1 && !Logged("host: no wxl.characters"));
+        const auto* const api = Found<WXL_CharactersApi>(WXL_CHARACTERS_API_NAME);
+        CHECK(api && api->structSize == (older ? offsetof(WXL_CharactersApi, EndConnection) : sizeof *api));
+        if (!api) return;
+        g_whoRuns = Export<uint32_t (*)()>("served-a", "Test_Self");
+        g_stage(1);
+        g_stage(2);
+        BuildInterface(1, { "SHOW" }, kGlueToc);
+        Frames(2);
+        if (older)
+        {
+            g_login = Joined::Joining;
+            CHECK(api->EndConnection() == WXL_E_UNSUPPORTED && api->SetLimit(60) == WXL_OK && g_limit == 60 && g_login == Joined::Joining);
+        }
+        else EndOfLogin(*api);
+        g_stage(3);
+        PoisonTables();
+        CHECK(api->EndConnection() == WXL_E_DENIED);
+        g_stop();
+        CHECK((!older || g_endCalls == 0) && g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }
 
     /// A client without the table, or with a shorter one: no service, one line that is no warning.

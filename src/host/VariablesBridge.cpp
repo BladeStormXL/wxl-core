@@ -6,10 +6,11 @@
 // that is taken.
 //
 // A change is told straight on, to each extension. One made inside such a notice is of another setting, since the client refuses
-// one of the same: so nobody hears two changes of one setting in the wrong order.
+// one of the same: so nobody hears two changes of one setting in the wrong order. A change of any setting comes at a frame of the
+// client, one after the other and never inside another.
 //
-// The client has a function of the host only while an extension listens. An extension can end inside a call the client is in, so the
-// function is taken back from the frame.
+// The client has a function of the host only while an extension listens, one for each of the two. An extension can end inside a call the
+// client is in, so the function is taken back from the frame.
 
 #include "host/Bridges.hpp"
 
@@ -22,6 +23,7 @@
 #include "wxl/abi/Variables.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <string>
 
@@ -35,9 +37,10 @@ namespace
     static_assert(cv::kSet == WXL_VARIABLE_SET && cv::kRead == WXL_VARIABLE_READ && cv::kEnded == WXL_VARIABLE_ENDED);
     static_assert(cv::kMost == WXL_VARIABLES_MAX && cv::kNameMost == WXL_VARIABLE_MAX_NAME && cv::kNameAndValueMost == WXL_VARIABLE_MAX_NAME_AND_VALUE);
 
-    bool                                 g_serving = false;
-    wxl::host::Listeners<WXL_VariableFn> g_listeners;
-    bool                                 g_set = false; ///< whether the client has the function
+    bool                                    g_serving = false;
+    wxl::host::Listeners<WXL_VariableFn>    g_listeners;
+    wxl::host::Listeners<WXL_AnyVariableFn> g_anyListeners;
+    bool                                    g_set = false, g_anySet = false; ///< whether the client has the function
 
     /// Whether the caller may go on: the main thread, an extension that runs.
     bool May(const char* what)
@@ -54,9 +57,16 @@ namespace
         g_listeners.Each("WXL_VariableFn", [=](WXL_VariableFn fn, void* user) { fn(user, name, value, why); });
     }
 
+    void OnClientAny(const char* name, const char* value)
+    {
+        if (!g_serving || !name || !value) return;
+        g_anyListeners.Each("WXL_AnyVariableFn", [=](WXL_AnyVariableFn fn, void* user) { fn(user, name, value); });
+    }
+
     void Sync()
     {
         if (g_listeners.Any() != g_set && cv::SetChanged(g_set ? nullptr : &OnClientChange)) g_set = !g_set;
+        if (g_anyListeners.Any() != g_anySet && cv::SetAnyChanged(g_anySet ? nullptr : &OnClientAny)) g_anySet = !g_anySet;
     }
 
     /// The two texts as the core's own: one that cannot be read is the extension's fault, not the client's.
@@ -116,7 +126,17 @@ namespace
         return WXL_OK;
     }
 
-    const WXL_VariablesApi g_api = { sizeof(WXL_VariablesApi), WXL_VARIABLES_API_VERSION, &Declare, &Get, &Set, &OnChange };
+    int __cdecl OnAnyChange(WXL_AnyVariableFn fn, void* user)
+    {
+        if (!fn) return WXL_E_INVALID_ARGUMENT;
+        if (!May("OnAnyChange")) return WXL_E_DENIED;
+        if (!cv::HasAny()) return WXL_E_UNSUPPORTED;
+        g_anyListeners.Add(owners::Current(), fn, user);
+        Sync();
+        return WXL_OK;
+    }
+
+    const WXL_VariablesApi g_api = { sizeof(WXL_VariablesApi), WXL_VARIABLES_API_VERSION, &Declare, &Get, &Set, &OnChange, &OnAnyChange };
 }
 
 namespace wxl::host
@@ -126,7 +146,11 @@ namespace wxl::host
         if (!client::g_variables) return false;
         g_serving = true;
         owners::OnDisable("setting listeners", [](owners::Id owner) { return g_listeners.Drop(owner); });
-        runtime::extensions::PublishInterface(WXL_VARIABLES_API_NAME, WXL_VARIABLES_API_VERSION, const_cast<WXL_VariablesApi*>(&g_api));
+        owners::OnDisable("listeners of any setting", [](owners::Id owner) { return g_anyListeners.Drop(owner); });
+        // It ends before OnAnyChange for a client that does not tell it: what an extension asks at its start.
+        static WXL_VariablesApi table = g_api;
+        if (!cv::HasAny()) table.structSize = offsetof(WXL_VariablesApi, OnAnyChange);
+        runtime::extensions::PublishInterface(WXL_VARIABLES_API_NAME, WXL_VARIABLES_API_VERSION, &table);
         return true;
     }
 
@@ -139,6 +163,7 @@ namespace wxl::host
     {
         if (!g_serving) return;
         g_listeners.Clear();
+        g_anyListeners.Clear();
         Sync();
         g_serving = false;
     }
