@@ -38,7 +38,8 @@ its corners moved.
 When the client can, `wxl.interface` loads files of the interface and tells the end of the login screens, `wxl.files` lists a
 folder of the archives, and `wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the
 widgets that have ended, and gives the login screens tooltips, and shows a creature in a model frame, with the clothes
-and the face an extension gives it, and
+and the face an extension gives it, holds its animation, keeps it while it is hidden and says when it can be drawn, tells the
+buttons of the mouse, and takes script types of the extensions, and
 `wxl.characters` tells the list of characters and the server's answers, and takes an order, a limit and the look of a new character.
 `wxl.variables` keeps settings among the client's own, for the machine, the account or the character.
 `wxl.spells` gives the text of a spell, lets the player hold tools without an item and auras replace spells, and says what the

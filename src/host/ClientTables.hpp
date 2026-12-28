@@ -142,7 +142,8 @@ extern "C"
         float (*alpha)(uint64_t widget);
         // These came after the others: a table of 104 bytes ends before them.
         uint64_t (*mouse_focus)(void);
-        // These came later still: a table of 112 bytes ends before them, one of 128 before the third, one of 136 before the last two.
+        // These came later still: a table of 112 bytes ends before them, one of 128 before the third, one of 136 before the two after,
+        // one of 152 before the rest.
         uint64_t (*tooltip_line)(uint64_t tooltip, uint32_t line, int right);
         /// fn is told the size of a tooltip before its layout: it changes that tooltip and its lines, nothing else.
         int (*set_tooltip_sized)(void (*fn)(uint64_t tooltip));
@@ -151,6 +152,16 @@ extern "C"
         /// Of a model frame. Both may run the OnUpdateModel of the frame before they return.
         int (*set_model_display)(uint64_t widget, uint32_t display); ///< 0 empties it
         int (*set_model_outfit)(uint64_t widget, const ext_model_outfit* outfit); ///< copied and kept with the frame; null takes it off
+        int (*set_model_animation)(uint64_t widget, int32_t animation, int32_t variation); ///< kept with the frame; -1: it stands
+        /// fn is told each model of a frame that can be drawn, once and before the picture; of set_mouse_button, each button before a
+        /// frame gets it.
+        int (*set_model_ready)(void (*fn)(uint64_t widget));
+        int (*keep_model)(uint64_t widget, int on); ///< may run the OnUpdateModel of the frame
+        int (*set_mouse_button)(void (*fn)(uint64_t widget, uint32_t button, int down));
+        int (*thumb_held)(uint64_t slider);
+        int (*declare_script)(const char* kind, const char* name, const char* arguments);
+        /// The `count` values on top of the stack are the arguments, taken off it in any case. The script may do anything.
+        int (*run_script)(uint64_t widget, const char* name, int count);
     };
 
     /// One method of a type of script objects: the client calls fn(state, user) as a function it registered, with
@@ -576,10 +587,14 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
-static_assert(sizeof(ext_widgets_api) == 152 && offsetof(ext_widgets_api, from_script) == 8 &&
+static_assert(sizeof(ext_widgets_api) == 208 && offsetof(ext_widgets_api, from_script) == 8 &&
               offsetof(ext_widgets_api, mouse_focus) == 104 && offsetof(ext_widgets_api, tooltip_line) == 112 &&
               offsetof(ext_widgets_api, set_tooltip_sized) == 120 && offsetof(ext_widgets_api, set_ended) == 128 &&
-              offsetof(ext_widgets_api, set_model_display) == 136 && offsetof(ext_widgets_api, set_model_outfit) == 144);
+              offsetof(ext_widgets_api, set_model_display) == 136 && offsetof(ext_widgets_api, set_model_outfit) == 144 &&
+              offsetof(ext_widgets_api, set_model_animation) == 152 && offsetof(ext_widgets_api, set_model_ready) == 160 &&
+              offsetof(ext_widgets_api, keep_model) == 168 && offsetof(ext_widgets_api, set_mouse_button) == 176 &&
+              offsetof(ext_widgets_api, thumb_held) == 184 && offsetof(ext_widgets_api, declare_script) == 192 &&
+              offsetof(ext_widgets_api, run_script) == 200);
 static_assert(sizeof(ext_model_outfit) == 84 && offsetof(ext_model_outfit, display) == 4 && offsetof(ext_model_outfit, skin) == 20 &&
               offsetof(ext_model_outfit, items) == 40);
 static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, description) == 8 && offsetof(ext_spells_api, set_held_tools) == 16 &&
@@ -1353,6 +1368,8 @@ namespace wxl::host::client
         {
             inline void (*g_sized)(uint64_t tooltip) = nullptr;
             inline void (*g_ended)(uint64_t widget)  = nullptr;
+            inline void (*g_ready)(uint64_t frame)   = nullptr;
+            inline void (*g_button)(uint64_t frame, uint32_t button, int down) = nullptr;
 
             inline void OnSized(uint64_t tooltip)
             {
@@ -1363,6 +1380,16 @@ namespace wxl::host::client
             {
                 const Back back;
                 if (g_ended) g_ended(widget);
+            }
+            inline void OnReady(uint64_t frame)
+            {
+                const Back back;
+                if (g_ready) g_ready(frame);
+            }
+            inline void OnButton(uint64_t frame, uint32_t button, int down)
+            {
+                const Back back;
+                if (g_button) g_button(frame, button, down);
             }
         }
 
@@ -1414,6 +1441,61 @@ namespace wxl::host::client
             if (!HasModels()) return 0;
             const Into into;
             return g_widgets->set_model_outfit(frame, outfit);
+        }
+
+        /// Whether this client's table has those below.
+        inline bool HasTypes()
+        {
+            return g_widgets && g_widgets->struct_size >= offsetof(ext_widgets_api, run_script) + sizeof g_widgets->run_script;
+        }
+        /// What the models of the frame play; an animation of -1: they stand.
+        inline int SetModelAnimation(uint64_t frame, int32_t animation, int32_t variation)
+        {
+            if (!HasTypes()) return 0;
+            const Into into;
+            return g_widgets->set_model_animation(frame, animation, variation);
+        }
+        /// Whether its model stays while it is hidden. A script of the frame may run inside.
+        inline int KeepModel(uint64_t frame, int on)
+        {
+            if (!HasTypes()) return 0;
+            const Into into;
+            return g_widgets->keep_model(frame, on);
+        }
+        /// `fn` is told each model that can be drawn, before the interface is. Null: none.
+        inline int SetModelReady(void (*fn)(uint64_t frame))
+        {
+            if (!HasTypes()) return 0;
+            if (fn) detail::g_ready = fn;
+            const Into into;
+            return g_widgets->set_model_ready(fn ? &detail::OnReady : nullptr);
+        }
+        /// `fn` is told each button of the mouse, before the frame gets it. Null: none.
+        inline int SetMouseButton(void (*fn)(uint64_t frame, uint32_t button, int down))
+        {
+            if (!HasTypes()) return 0;
+            if (fn) detail::g_button = fn;
+            const Into into;
+            return g_widgets->set_mouse_button(fn ? &detail::OnButton : nullptr);
+        }
+        inline int ThumbHeld(uint64_t slider)
+        {
+            if (!HasTypes()) return 0;
+            const Into into;
+            return g_widgets->thumb_held(slider);
+        }
+        inline int DeclareScript(const char* kind, const char* name, const char* arguments)
+        {
+            if (!HasTypes()) return 0;
+            const Into into;
+            return g_widgets->declare_script(kind, name, arguments);
+        }
+        /// Nonzero when a script ran. The `count` values on top of the stack go in any case.
+        inline int RunScript(uint64_t frame, const char* name, int count)
+        {
+            if (!HasTypes()) return 0;
+            const Into into;
+            return g_widgets->run_script(frame, name, count);
         }
     }
 

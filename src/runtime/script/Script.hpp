@@ -113,6 +113,10 @@ namespace wxl::runtime::script
         /// values `push` pushes, one kept with a security runs with that. What was in place is put back when the function
         /// returned or raised. No collection step is due meanwhile. Null member for a client that cannot.
         int (*CallKeptOwn)(uint64_t kept, int (*push)(void* state, void* user), void* user);
+
+        /// Runs what the frame has for a script type an extension declared, with the values `push` pushes as the client's own and the
+        /// security it was set with. Nonzero when one ran, its script error included. Null member for a client that has none.
+        int (*RunScript)(uint64_t frame, const char* name, int (*push)(void* state, void* user), void* user);
     };
 
     /// Names the host, null for none: the service then answers nothing. Registers what a disabled extension gives

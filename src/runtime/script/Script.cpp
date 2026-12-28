@@ -371,17 +371,11 @@ namespace wxl::runtime::script
             return static_cast<int>(p->count);
         }
 
-        /// Calls a kept function with `values`, then the arguments of `from` from `first` on when there is a `from`. `own`:
-        /// the security in place is set aside, and there is no `from`.
-        int CallKept(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count, const Call* from, int first,
-                     bool own = false)
+        /// A record that holds a copy of the values; the caller sets it free after the call. The extension's memory is read here,
+        /// before the client is entered: a bad pointer faults in the extension's own call, under its guard, and no frame of the client is
+        /// on the stack. The record then stays taken, which is all that fault leaves behind. The records never move.
+        Pushing* Take(const WXL_ScriptValue* values, uint32_t count, const char* name)
         {
-            Kept* kept = FindKept(function);
-            if (!kept || !kept->host || kept->dropped || !owners::Running(kept->owner)) return 0;
-            const uint64_t host = kept->host;
-            // The extension's memory is read here, before the client is entered: a bad pointer faults in the
-            // extension's own call, under its guard, and no frame of the client is on the stack. The record then stays
-            // taken, which is all that fault leaves behind.
             Pushing* pushing = nullptr;
             for (Pushing& p : g_pushings)
                 if (!p.busy) pushing = &p;
@@ -390,11 +384,22 @@ namespace wxl::runtime::script
             pushing->count = 0;
             if (!values) count = 0;
             if (pushing->values.size() < count) pushing->values.resize(count);
-            const char* const name = g_running ? g_running->entry->name.c_str() : owners::Name(kept->owner);
             for (uint32_t i = 0; i < count; ++i) Hold(pushing->values[i], values[i], name);
             pushing->count = count;
+            return pushing;
+        }
+
+        /// Calls a kept function with `values`, then the arguments of `from` from `first` on when there is a `from`. `own`:
+        /// the security in place is set aside, and there is no `from`.
+        int CallKept(WXL_KeptFunction function, const WXL_ScriptValue* values, uint32_t count, const Call* from, int first,
+                     bool own = false)
+        {
+            Kept* kept = FindKept(function);
+            if (!kept || !kept->host || kept->dropped || !owners::Running(kept->owner)) return 0;
+            const uint64_t host = kept->host;
+            Pushing* const pushing = Take(values, count, g_running ? g_running->entry->name.c_str() : owners::Name(kept->owner));
             // Anything may run in the call: a reload, the drop of this function, another keep. No pointer into the
-            // table of kept functions is held over it; the records of arguments never move.
+            // table of kept functions is held over it.
             ++g_kept[function].running;
             const int returned = from  ? g_host->Forward(host, &PushArguments, pushing, from->head.state, first)
                                  : own ? g_host->CallKeptOwn(host, &PushArguments, pushing)
@@ -420,6 +425,22 @@ namespace wxl::runtime::script
             // FindKept answers for a host only.
             if (!FindKept(function) || !g_host->CallKeptOwn) return 0;
             return CallKept(function, values, count, nullptr, 0, true);
+        }
+
+        int __cdecl ApiRunScript(WXL_Widget frame, const char* name, const WXL_ScriptValue* values, uint32_t count)
+        {
+            // The client's longest name of a type, and its most arguments.
+            constexpr size_t   kName = 63;
+            constexpr uint32_t kMost = 99;
+            if (!Serving() || !g_host->RunScript || !owners::Running(owners::Current()) || !frame || !name || count > kMost) return 0;
+            const size_t length = strnlen(name, kName + 1);
+            if (length > kName) return 0;
+            char copy[kName + 1] = {};
+            std::memcpy(copy, name, length);
+            Pushing* const pushing = Take(values, count, copy);
+            const int      ran     = g_host->RunScript(frame, copy, &PushArguments, pushing);
+            pushing->busy          = false;
+            return ran ? 1 : 0;
         }
 
         int __cdecl ApiFunctionIs(WXL_KeptFunction function, WXL_ScriptCall* call, int index)
@@ -616,7 +637,8 @@ namespace wxl::runtime::script
             &ApiObjectSelf,        &ApiObjectAlive,        &ApiObjectHold,    &ApiObjectRelease, &ApiFunctionIs,
             &ApiFunctionForward,  &ApiGlobalText,          &ApiFunctionCallOwn,
             nullptr,               nullptr,                nullptr,           nullptr,         nullptr,
-            nullptr,               nullptr,
+            nullptr,               nullptr,                nullptr,           nullptr,         nullptr,
+            nullptr,               nullptr,                nullptr,           nullptr,         &ApiRunScript,
         };
 
         /// A disabled extension's kept functions are let go; its added functions stay, and answer a script error.

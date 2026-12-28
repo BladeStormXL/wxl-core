@@ -75,6 +75,9 @@
 //   models   wxl.script: the display and the outfit of a model frame, of several extensions, with a script that runs inside the call, their
 //            ends, a reload, many frames made and lost
 //   models-older  a client whose "widgets" table ends before set_model_display
+//   types    wxl.script: the animation and the keeping of a model, the models that can be drawn, the buttons of the mouse, the thumb of
+//            a slider, script types declared and run, of several extensions, their ends, a reload inside a script
+//   types-older  a client whose "widgets" table ends before set_model_animation
 //   items    wxl.items: the answers, the range and the lines of several extensions, every other service from inside a line, while
 //            the client refuses its functions, a fault there
 //   items-held  from inside a line: the settings, the messages, a table of entities, what a script gave, ranges of the disabled
@@ -506,6 +509,9 @@ namespace
         float                                playedFrom = -1;
         uint32_t                             display = 0; ///< of a model frame
         std::optional<ext_model_outfit>      outfit;
+        int32_t                              animation = -1, variation = -1; ///< held; -1: it stands
+        bool                                 kept = false, held = false; ///< its model while hidden; the thumb of a slider
+        std::map<std::string, Value>         handlers; ///< of the script types an extension declared
         std::function<void()>                script; ///< its OnPlay, or its OnUpdateModel: run once
     };
     std::deque<WidgetObject> g_widgetObjects; ///< a handle is a place plus one, never given again
@@ -656,10 +662,93 @@ namespace
         RunScript(*w);
         return lost ? 0 : 1;
     }
+    int WidgetAnimation(uint64_t widget, int32_t animation, int32_t variation)
+    {
+        WidgetObject* const w = ModelOf(widget);
+        if (!w || animation < -1 || variation < -1 || animation > 0xFFFF || variation > 0xFFFF) return 0;
+        w->animation = animation, w->variation = variation;
+        return 1;
+    }
+    /// A frame named "Full": the memory runs out inside, after the script of the frame has run.
+    int WidgetKeep(uint64_t widget, int on)
+    {
+        WidgetObject* const w = ModelOf(widget);
+        if (!w) return 0;
+        const bool lost = on && w->name == "Full";
+        if (!lost) w->kept = on != 0;
+        RunScript(*w);
+        return lost ? 0 : 1;
+    }
+    void (*g_modelReady)(uint64_t)                    = nullptr;
+    void (*g_mouseButton)(uint64_t, uint32_t, int)    = nullptr;
+    int g_readySets = 0, g_buttonSets = 0;
+    int WidgetReady(void (*fn)(uint64_t)) { return ++g_readySets, g_modelReady = fn, 1; }
+    int WidgetButton(void (*fn)(uint64_t, uint32_t, int)) { return ++g_buttonSets, g_mouseButton = fn, 1; }
+    int WidgetThumb(uint64_t slider)
+    {
+        const WidgetObject* const w = WidgetOf(slider);
+        return w && w->type == "Slider" && w->held;
+    }
+
+    std::string Lower(std::string text)
+    {
+        for (char& c : text) c = char(std::tolower(uint8_t(c)));
+        return text;
+    }
+    /// The script types: the arguments of each name, and the kinds that have it. OnShow is the client's.
+    struct DeclaredType
+    {
+        std::string           arguments;
+        std::set<std::string> kinds;
+    };
+    std::map<std::string, DeclaredType> g_scriptTypes;
+    int                                 g_declared = 0;
+    int WidgetDeclare(const char* kind, const char* name, const char* arguments)
+    {
+        ++g_declared;
+        const std::string asked = name;
+        if (!std::set<std::string>{ "Frame", "Button", "PlayerModel" }.contains(kind) || !asked.starts_with("On") || asked == "OnShow" ||
+            !arguments || !std::string(arguments).starts_with("self"))
+            return 0;
+        DeclaredType& type = g_scriptTypes.try_emplace(Lower(asked), DeclaredType{ arguments, {} }).first->second;
+        if (type.arguments != arguments) return 0;
+        type.kinds.insert(kind);
+        return 1;
+    }
+    int WidgetRun(uint64_t widget, const char* name, int count)
+    {
+        // A count the stack has not: a use the core must not make.
+        if (!name || count < 0 || size_t(count) > g.stack.size() - g.base) return ++g_wrongUses, 0;
+        const size_t              rest    = g.stack.size() - size_t(count);
+        const WidgetObject* const w       = WidgetOf(widget);
+        const auto                found   = w ? w->handlers.find(Lower(name)) : std::map<std::string, Value>::const_iterator{};
+        const bool                has     = w && count <= 99 && g_scriptTypes.contains(Lower(name)) && found != w->handlers.end();
+        const char* const         before  = g_taint;
+        const int                 context = g_contexts;
+        if (has)
+        {
+            KeptCall call{ static_cast<ScriptFn*>(found->second.function), nullptr, nullptr, { w->object } };
+            for (size_t at = rest; at < g.stack.size(); ++at)
+            {
+                call.forwarded.push_back(g.stack[at]);
+                if (g.stack[at].taint) g_taint = g.stack[at].taint;
+            }
+            g.stack.resize(rest);
+            if (call.fn->taint) g_taint = call.fn->taint;
+            const int untold = std::exchange(g_untold, 0);
+            if (Protect(&g_state, 0, &KeptBody, &call) < 0) g_handled.push_back(g.stack.back().type == 4 ? *g.stack.back().text : "?");
+            g_untold = untold;
+        }
+        if (context == g_contexts) g.stack.resize(rest);
+        g_taint = before;
+        return has;
+    }
+
     ext_widgets_api g_widgets = { sizeof(ext_widgets_api), 1, &WidgetFromScript, &WidgetPush, &WidgetAlive, &WidgetType,
                                   &WidgetIsType, &WidgetName, &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect,
                                   &WidgetScale, &WidgetAlpha, &WidgetMouse, &WidgetLine, &WidgetSized, &WidgetEnds,
-                                  &WidgetDisplay, &WidgetOutfit };
+                                  &WidgetDisplay, &WidgetOutfit, &WidgetAnimation, &WidgetReady, &WidgetKeep, &WidgetButton,
+                                  &WidgetThumb, &WidgetDeclare, &WidgetRun };
     bool g_noWidgets = false; ///< a client of before the "widgets" table
 
     // ---- the objects: userdata with methods, ended by a collection the test runs, and when the state is made anew ----
@@ -7529,6 +7618,8 @@ namespace
 
 #include "tests/ClientModels.hpp"
 
+#include "tests/ClientTypes.hpp"
+
 #include "tests/ClientItems.hpp"
 
 #include "tests/ClientAmounts.hpp"
@@ -7546,8 +7637,8 @@ int main(int argc, char** argv)
                     "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
                     "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
                     "characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|"
-                    "tooltips|tooltips-older|tooltips-endless|models|models-older|items|items-held|items-short|items-none|amounts|"
-                    "amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
+                    "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|items|items-held|items-short|"
+                    "items-none|amounts|amounts-itemless|amounts-pointless|amounts-short|amounts-none|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7689,6 +7780,8 @@ int main(int argc, char** argv)
     else if (mode == "tooltips-endless") TooltipsOlder(false);
     else if (mode == "models") Models();
     else if (mode == "models-older") ModelsOlder();
+    else if (mode == "types") Types();
+    else if (mode == "types-older") TypesOlder();
     else if (mode == "items") Items();
     else if (mode == "items-held") ItemsHeld();
     else if (mode == "items-short") ItemsNone(true);

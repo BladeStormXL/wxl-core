@@ -43,6 +43,13 @@
 // inside: it may give the frame another outfit, or end the extension. The display of a frame is not noted. The client does not
 // tell whether a script has put a unit in its place since, and emptying the frame would take that unit away.
 //
+// The animation held on a frame and the keeping of its model are noted in the same way, and end with their extension from the frame. The
+// models that can be drawn and the buttons of the mouse are told straight on, inside the client's notice.
+//
+// A script type is the client's and stays there: it knows no owner. The core notes who had the name first, to say it to another that
+// asks for other arguments. Its script runs with the taint of its function; the arguments are pushed with none in place, in a protected
+// call of their own, and the client then takes them from the stack outside of it, as for its own scripts.
+//
 // A client without "widgets", or whose "lua" table ends before forward_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
@@ -58,8 +65,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -182,6 +191,30 @@ namespace
             &call);
         return call.returned;
     }
+    struct OwnScript
+    {
+        uint64_t    frame;
+        const char* name;
+        Passing     passing;
+        int         ran;
+    };
+    int RunScript(uint64_t frame, const char* name, int (*push)(void*, void*), void* user)
+    {
+        OwnScript run{ frame, name, { push, user }, 0 };
+        lua::AsOwn(
+            [](void* context) {
+                auto* const run   = static_cast<OwnScript*>(context);
+                void* const state = lua::State();
+                if (!state) return;
+                const int top   = lua::Top(state);
+                const int count = lua::Protect(state, 0, &Pass, &run->passing);
+                // The script may have closed the state when RunScript returns: the stack is the client's to put back.
+                if (count >= 0) run->ran = widgets::RunScript(run->frame, run->name, count);
+                else lua::SetTop(state, top);
+            },
+            &run);
+        return run.ran;
+    }
     int Forward(uint64_t kept, int (*push)(void*, void*), void* user, void* from, int first)
     {
         const Passing passing{ push, user };
@@ -232,9 +265,11 @@ namespace
     // ---- tooltips, and the end of widgets --------------------------------------------------------------------------
 
     using WidgetFn = void(__cdecl*)(void* user, WXL_Widget widget);
+    using ButtonFn = void(__cdecl*)(void* user, WXL_Widget frame, uint32_t button, int down);
 
-    wxl::host::Listeners<WidgetFn> g_sized, g_ends;
-    bool                           g_sizedSet = false, g_endsSet = false; ///< what the client has
+    wxl::host::Listeners<WidgetFn> g_sized, g_ends, g_ready;
+    wxl::host::Listeners<ButtonFn> g_buttons;
+    bool                           g_sizedSet = false, g_endsSet = false, g_readySet = false, g_buttonsSet = false; ///< what the client has
     std::vector<uint64_t>          g_ended;                               ///< not told yet
     bool                           g_tellingEnds = false;
 
@@ -255,14 +290,26 @@ namespace
         g_tellingEnds = false;
     }
 
+    void OnReady(uint64_t frame)
+    {
+        g_ready.Each("WXL_ScriptApi::OnModelReady", [frame](WidgetFn fn, void* user) { fn(user, frame); });
+    }
+    void OnButton(uint64_t frame, uint32_t button, int down)
+    {
+        g_buttons.Each("WXL_ScriptApi::OnMouseButton", [=](ButtonFn fn, void* user) { fn(user, frame, button, down); });
+    }
+
     void SyncWidgets()
     {
         if (g_sized.Any() != g_sizedSet && widgets::SetTooltipSized(g_sizedSet ? nullptr : &OnTooltip)) g_sizedSet = !g_sizedSet;
         if (g_ends.Any() != g_endsSet && widgets::SetEnded(g_endsSet ? nullptr : &OnWidgetEnded)) g_endsSet = !g_endsSet;
+        if (g_ready.Any() != g_readySet && widgets::SetModelReady(g_readySet ? nullptr : &OnReady)) g_readySet = !g_readySet;
+        if (g_buttons.Any() != g_buttonsSet && widgets::SetMouseButton(g_buttonsSet ? nullptr : &OnButton)) g_buttonsSet = !g_buttonsSet;
     }
 
     /// Adds one of the caller's.
-    int Listen(wxl::host::Listeners<WidgetFn>& list, WidgetFn fn, void* user)
+    template <class Fn>
+    int Listen(wxl::host::Listeners<Fn>& list, Fn fn, void* user)
     {
         if (!fn) return WXL_E_INVALID_ARGUMENT;
         const owners::Id owner = owners::Current();
@@ -281,13 +328,13 @@ namespace
 
     // ---- the models of a window --------------------------------------------------------------------------------------
 
-    /// The outfit of a frame, or the display it shows, that an extension gave.
+    /// What an extension gave a frame: its outfit, the display it shows, the animation it holds, the keeping of its model.
     struct Given
     {
         owners::Id owner;
-        uint32_t   display;
-        uint64_t   serial; ///< of the call that gave it, the two counted together
-        bool       ended;  ///< of an outfit: its extension is gone, to take off
+        uint32_t   display; ///< of the first two
+        uint64_t   serial;  ///< of the call that gave it, all counted together
+        bool       ended;   ///< its extension is gone, to take back; not of a display
     };
     struct GivenOnes : std::map<WXL_Widget, Given>
     {
@@ -314,32 +361,47 @@ namespace
         void Forget() { clear(), sweepAt = kSweep; }
     };
     GivenOnes g_worn, g_shown; ///< what a script of the client put in the place of a display is not known: it stays in g_shown
+    GivenOnes g_posed, g_keeping;
     uint64_t  g_givenSerial = 0;
-    bool      g_wornEnded   = false; ///< one of them is to be taken off
+    bool      g_givenEnded  = false; ///< one of them is to be taken back
 
-    /// Takes the outfit off. One given meanwhile, by a script the client ran, stays noted.
-    bool TakeOff(WXL_Widget frame)
+    /// Has the client take what the current extension gives the frame, noted before since a script may run inside. One such a script gives
+    /// meanwhile stays noted.
+    template <class Ask>
+    bool Give(GivenOnes& ones, WXL_Widget frame, uint32_t display, Ask&& ask)
     {
-        const auto     found  = g_worn.find(frame);
-        const uint64_t serial = found == g_worn.end() ? 0 : found->second.serial;
-        const bool     done   = widgets::SetModelOutfit(frame, nullptr) != 0;
-        if (done && g_worn.Still(frame, serial)) g_worn.erase(frame);
+        ones.Sweep();
+        const uint64_t serial = ++g_givenSerial;
+        auto           before = ones.Of(frame);
+        ones[frame]           = Given{ owners::Current(), display, serial, false };
+        if (ask()) return true;
+        if (!ones.Still(frame, serial)) return false;
+        // The one before stays on the frame, whose extension may have ended inside the call.
+        ones.erase(frame);
+        if (before)
+        {
+            before->ended |= !owners::Running(before->owner);
+            g_givenEnded |= before->ended;
+            ones[frame] = *before;
+        }
+        return false;
+    }
+
+    /// Has the client take it from the frame, whoever gave it. One given meanwhile, by a script the client ran, stays noted.
+    template <class Ask>
+    bool Release(GivenOnes& ones, WXL_Widget frame, Ask&& ask)
+    {
+        const auto     found  = ones.find(frame);
+        const uint64_t serial = found == ones.end() ? 0 : found->second.serial;
+        const bool     done   = ask() != 0;
+        if (done && ones.Still(frame, serial)) ones.erase(frame);
         return done;
     }
 
     /// Shows a display in the frame, for the current extension; 0 empties it.
     bool Show(WXL_Widget frame, uint32_t display)
     {
-        g_shown.Sweep();
-        const uint64_t serial = ++g_givenSerial;
-        const auto     before = g_shown.Of(frame);
-        g_shown[frame]        = Given{ owners::Current(), display, serial, false };
-        const bool done       = widgets::SetModelDisplay(frame, display) != 0;
-        // One given meanwhile, by a script the client ran, stays noted.
-        if (done || !g_shown.Still(frame, serial)) return done;
-        g_shown.erase(frame);
-        if (before) g_shown[frame] = *before;
-        return false;
+        return Give(g_shown, frame, display, [=] { return widgets::SetModelDisplay(frame, display); });
     }
 
     /// Whether the frame would show a bare body without this outfit: the display it dresses is there by an extension, and not by another
@@ -350,81 +412,136 @@ namespace
         return shown && shown->display == worn.display && (shown->owner == worn.owner || shown->serial < worn.serial);
     }
 
-    uint32_t DropWorn(owners::Id owner)
+    uint32_t DropGiven(GivenOnes& ones, owners::Id owner)
     {
         uint32_t count = 0;
-        for (auto& [frame, worn] : g_worn)
-            if (worn.owner == owner && !worn.ended) worn.ended = true, ++count;
-        g_wornEnded |= count != 0;
+        for (auto& [frame, given] : ones)
+            if (given.owner == owner && !given.ended) given.ended = true, ++count;
+        g_givenEnded |= count != 0;
         return count;
     }
 
-    void TakeOffEnded()
+    /// Takes back what ended extensions gave: ask(frame, given) has the client do it.
+    template <class Ask>
+    void TakeBack(GivenOnes& ones, Ask&& ask)
     {
-        g_wornEnded = false;
         std::vector<WXL_Widget> ended;
-        for (const auto& [frame, worn] : g_worn)
-            if (worn.ended) ended.push_back(frame);
+        for (const auto& [frame, given] : ones)
+            if (given.ended) ended.push_back(frame);
         for (const WXL_Widget frame : ended)
         {
-            const auto worn = g_worn.Of(frame);
-            if (!worn || !worn->ended) continue;
-            // Emptied first, so no bare body is made. A script that runs inside may give another outfit, which then stays.
-            if (LeavesBare(frame, *worn)) Show(frame, 0);
-            if (!g_worn.Still(frame, worn->serial)) continue;
-            // Refused: the frame is gone, or the memory ran out; it is not asked for again.
-            if (!TakeOff(frame) && g_worn.Still(frame, worn->serial)) g_worn.erase(frame);
+            const auto given = ones.Of(frame);
+            if (!given || !given->ended) continue;
+            ask(frame, *given);
+            // Refused or not: the frame is gone, or the memory ran out, and it is not asked for again. One a script gave meanwhile stays.
+            if (ones.Still(frame, given->serial)) ones.erase(frame);
         }
     }
 
-    void ForgetWorn()
+    void TakeBackEnded()
     {
-        g_worn.Forget();
-        g_shown.Forget();
-        g_wornEnded = false;
+        g_givenEnded = false;
+        TakeBack(g_worn, [](WXL_Widget frame, const Given& worn) {
+            // Emptied first, so no bare body is made. A script that runs inside may give another outfit, which then stays.
+            if (LeavesBare(frame, worn)) Show(frame, 0);
+            if (g_worn.Still(frame, worn.serial)) widgets::SetModelOutfit(frame, nullptr);
+        });
+        TakeBack(g_posed, [](WXL_Widget frame, const Given&) { widgets::SetModelAnimation(frame, -1, -1); });
+        TakeBack(g_keeping, [](WXL_Widget frame, const Given&) { widgets::KeepModel(frame, 0); });
     }
 
-    bool ModelsAllowed() { return wxl::runtime::iface::IsMainThread() && owners::Running(owners::Current()); }
+    void ForgetGiven()
+    {
+        for (GivenOnes* const ones : { &g_worn, &g_shown, &g_posed, &g_keeping }) ones->Forget();
+        g_givenEnded = false;
+    }
+
+    bool Allowed() { return wxl::runtime::iface::IsMainThread() && owners::Running(owners::Current()); }
 
     int __cdecl ApiModelDisplay(WXL_Widget frame, uint32_t display)
     {
-        return ModelsAllowed() && Show(frame, display) ? WXL_OK : WXL_E_DENIED;
+        return Allowed() && Show(frame, display) ? WXL_OK : WXL_E_DENIED;
     }
 
     int __cdecl ApiModelOutfit(WXL_Widget frame, const WXL_ModelOutfit* outfit)
     {
-        if (!ModelsAllowed()) return WXL_E_DENIED;
-        if (!outfit) return TakeOff(frame) ? WXL_OK : WXL_E_DENIED;
+        if (!Allowed()) return WXL_E_DENIED;
+        if (!outfit) return Release(g_worn, frame, [=] { return widgets::SetModelOutfit(frame, nullptr); }) ? WXL_OK : WXL_E_DENIED;
         if (outfit->structSize < offsetof(WXL_ModelOutfit, items) + sizeof outfit->items) return WXL_E_INVALID_ARGUMENT;
         ext_model_outfit asked = {
             sizeof(ext_model_outfit), outfit->display, outfit->race, outfit->sex, outfit->classId, outfit->skin,
             outfit->face, outfit->hairStyle, outfit->hairColour, outfit->facialHair, {},
         };
         std::copy_n(outfit->items, WXL_OUTFIT_ITEMS, asked.items);
+        return Give(g_worn, frame, asked.display, [&] { return widgets::SetModelOutfit(frame, &asked); }) ? WXL_OK : WXL_E_DENIED;
+    }
 
-        g_worn.Sweep();
-        const uint64_t serial = ++g_givenSerial;
-        auto           before = g_worn.Of(frame);
-        g_worn[frame]         = Given{ owners::Current(), outfit->display, serial, false };
-        if (widgets::SetModelOutfit(frame, &asked)) return WXL_OK;
-        // The one before stays on the frame, whose extension may have ended inside the call.
-        if (g_worn.Still(frame, serial))
+    int __cdecl ApiModelAnimation(WXL_Widget frame, int32_t animation, int32_t variation)
+    {
+        const auto ask = [=] { return widgets::SetModelAnimation(frame, animation, variation); };
+        if (!Allowed()) return WXL_E_DENIED;
+        return (animation == -1 ? Release(g_posed, frame, ask) : Give(g_posed, frame, 0, ask)) ? WXL_OK : WXL_E_DENIED;
+    }
+
+    int __cdecl ApiModelKeep(WXL_Widget frame, int on)
+    {
+        const auto ask = [=] { return widgets::KeepModel(frame, on ? 1 : 0); };
+        if (!Allowed()) return WXL_E_DENIED;
+        return (on ? Give(g_keeping, frame, 0, ask) : Release(g_keeping, frame, ask)) ? WXL_OK : WXL_E_DENIED;
+    }
+
+    int __cdecl ApiOnModelReady(WidgetFn fn, void* user) { return Listen(g_ready, fn, user); }
+    int __cdecl ApiOnMouseButton(ButtonFn fn, void* user) { return Listen(g_buttons, fn, user); }
+    int __cdecl ApiSliderHeld(WXL_Widget slider) { return Allowed() && widgets::ThumbHeld(slider) ? 1 : 0; }
+
+    // ---- script types ------------------------------------------------------------------------------------------------
+
+    struct ScriptType
+    {
+        std::string name, arguments, owner; ///< that of the first that had it, which may be gone
+    };
+    std::vector<ScriptType> g_types;
+
+    /// The text of an extension, read before the client is entered; false when it is too long.
+    template <size_t Size>
+    bool Read(char (&into)[Size], const char* text)
+    {
+        const size_t length = strnlen(text, Size);
+        if (length == Size) return false;
+        std::copy_n(text, length, into);
+        into[length] = '\0';
+        return true;
+    }
+
+    int __cdecl ApiDeclareScript(const char* kind, const char* name, const char* arguments)
+    {
+        const owners::Id owner = owners::Current();
+        if (!Allowed()) return WXL_E_DENIED;
+        char kindRead[64], nameRead[64], argumentsRead[256];
+        if (!kind || !name || !Read(kindRead, kind) || !Read(nameRead, name) || !Read(argumentsRead, arguments ? arguments : "self"))
+            return WXL_E_INVALID_ARGUMENT;
+        const auto known =
+            std::find_if(g_types.begin(), g_types.end(), [&](const ScriptType& type) { return !_stricmp(type.name.c_str(), nameRead); });
+        if (widgets::DeclareScript(kindRead, nameRead, argumentsRead))
         {
-            g_worn.erase(frame);
-            if (before)
-            {
-                before->ended |= !owners::Running(before->owner);
-                g_wornEnded |= before->ended;
-                g_worn[frame] = *before;
-            }
+            if (known == g_types.end()) g_types.push_back({ nameRead, argumentsRead, owners::Name(owner) });
+            return WXL_OK;
         }
+        if (known != g_types.end() && known->arguments != argumentsRead)
+            WLOG_WARN("script: '%s' does not get the script type %s with the arguments %s: '%s' has it with %s", owners::Name(owner),
+                      nameRead, argumentsRead, known->owner.c_str(), known->arguments.c_str());
+        else
+            WLOG_WARN("script: '%s' does not get the script type %s for %s with the arguments %s: the client has it, or takes no such "
+                      "name, kind or "
+                      "arguments",
+                      owners::Name(owner), nameRead, kindRead, argumentsRead);
         return WXL_E_DENIED;
     }
 
     /// From what is noted alone.
     int __cdecl ApiModelGiven(WXL_Widget frame, WXL_ModelGiven* given)
     {
-        if (!ModelsAllowed()) return WXL_E_DENIED;
+        if (!Allowed()) return WXL_E_DENIED;
         if (!given || given->structSize < offsetof(WXL_ModelGiven, outfitOwn) + sizeof given->outfitOwn) return WXL_E_INVALID_ARGUMENT;
         const Given shown = g_shown.Of(frame).value_or(Given{}), worn = g_worn.Of(frame).value_or(Given{});
         given->display    = shown.display;
@@ -441,7 +558,7 @@ namespace
         &widgets::Parent, &widgets::Shown,  &widgets::Visible, &widgets::Rect,     &widgets::Scale,   &widgets::Alpha,
         &CallKept,        &lua::Drop,       &TakesTables,     &TypeAdd,          &objects::Create, &objects::FromScript,
         &objects::Push,   &objects::Alive,  &objects::Hold,   &objects::Release, &lua::IsKept,     &Forward,
-        &Room,            &Global,          &CallKeptOwn,
+        &Room,            &Global,          &CallKeptOwn,      &RunScript,
     };
 }
 
@@ -455,6 +572,7 @@ namespace wxl::host
         if (!client::g_objects) host.TakesTables = nullptr, host.TypeAdd = nullptr;
         // A client from before get_global: a table is a value all the same, and GlobalText answers 0.
         if (!lua::HasGlobals()) host.Global = nullptr;
+        if (!widgets::HasTypes()) host.RunScript = nullptr;
         script::Bind(&host);
         // A client that keeps no script function can neither compare one nor pass arguments on: the table published
         // then ends before FunctionIs, which is what an extension asks at its start. Its other members are the
@@ -468,7 +586,7 @@ namespace wxl::host
             table.MouseFocus   = &ApiMouseFocus;
             table.LoginTooltip = &ApiLoginTooltip;
             owners::OnDisable("requests of login tooltips", &DropTooltip);
-            // Then before TooltipLine, before OnWidgetEnd and before ModelDisplay, for a client that has not those.
+            // Then before TooltipLine, before OnWidgetEnd, before ModelDisplay and before ModelAnimation, for a client that has not those.
             if (!widgets::HasTooltips()) table.structSize = offsetof(WXL_ScriptApi, TooltipLine);
             else
             {
@@ -486,7 +604,21 @@ namespace wxl::host
                         table.ModelDisplay = &ApiModelDisplay;
                         table.ModelOutfit  = &ApiModelOutfit;
                         table.ModelGiven   = &ApiModelGiven;
-                        owners::OnDisable("outfits", &DropWorn);
+                        owners::OnDisable("outfits", [](owners::Id owner) { return DropGiven(g_worn, owner); });
+                        if (!widgets::HasTypes()) table.structSize = offsetof(WXL_ScriptApi, ModelAnimation);
+                        else
+                        {
+                            table.ModelAnimation = &ApiModelAnimation;
+                            table.ModelKeep      = &ApiModelKeep;
+                            table.OnModelReady   = &ApiOnModelReady;
+                            table.OnMouseButton  = &ApiOnMouseButton;
+                            table.SliderHeld     = &ApiSliderHeld;
+                            table.DeclareScript  = &ApiDeclareScript;
+                            owners::OnDisable("held animations", [](owners::Id owner) { return DropGiven(g_posed, owner); });
+                            owners::OnDisable("kept models", [](owners::Id owner) { return DropGiven(g_keeping, owner); });
+                            owners::OnDisable("model listeners", [](owners::Id owner) { return g_ready.Drop(owner); });
+                            owners::OnDisable("mouse listeners", [](owners::Id owner) { return g_buttons.Drop(owner); });
+                        }
                     }
                 }
             }
@@ -501,9 +633,12 @@ namespace wxl::host
         SyncTooltip();
         g_sized.Clear();
         g_ends.Clear();
+        g_ready.Clear();
+        g_buttons.Clear();
         SyncWidgets();
         g_ended.clear();
-        ForgetWorn(); // the client takes them off itself when this DLL goes
+        ForgetGiven(); // the client takes them back itself when this DLL goes, and the script types
+        g_types.clear();
         script::Bind(nullptr);
     }
 
@@ -512,13 +647,13 @@ namespace wxl::host
         SyncTooltip();
         SyncWidgets();
         TellEnds();
-        if (g_wornEnded) TakeOffEnded();
+        if (g_givenEnded) TakeBackEnded();
         script::Frame();
     }
 
     void ScriptInterfaceBegins()
     {
-        ForgetWorn();
+        ForgetGiven();
         TellEnds();
     }
 }
