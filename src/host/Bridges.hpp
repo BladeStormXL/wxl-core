@@ -74,6 +74,13 @@ namespace wxl::host
     /// The client tells nothing more and every call is refused from here on; the settings stay, and are saved.
     void WithdrawVariables();
 
+    /// wxl.spells: over the "spells" table. After PublishInterface.
+    bool PublishSpells();
+    /// Once in a frame, outside of any call of the client: it is brought to what the extensions that are left ask.
+    void SpellsFrame();
+    /// Everything asked is taken back, and every call is refused from here on.
+    void WithdrawSpells();
+
     /// wxl.ecs: a table of the client's world of entities for each extension that asks, and the guard around every
     /// call the client makes into one. Before the first extension loads.
     bool PublishEcs();
@@ -101,8 +108,11 @@ namespace wxl::host
     void WithdrawScript();
     /// Gives the element and the done function back: no word runs from here on.
     void WithdrawXml();
-    /// Once in a frame: the extensions hear the end of the script objects that ended since the last one.
+    /// Once in a frame: the extensions hear the end of the script objects and of the widgets that ended since the last one.
     void ScriptFrame();
+    /// The files of an interface, the game's or that of the login screens, are about to be read: the ends of the widgets of the
+    /// one before are told first.
+    void ScriptInterfaceBegins();
     void WithdrawNet();
     /// wxl.files answers WXL_E_NOT_FOUND from here on.
     void ArchivesClosed();

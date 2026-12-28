@@ -65,6 +65,7 @@ namespace
         wxl::host::WithdrawDrawing();
         wxl::host::WithdrawCharacters();
         wxl::host::WithdrawVariables();
+        wxl::host::WithdrawSpells();
         wxl::host::WithdrawEcs();
         wxl::host::WithdrawWorld();
         wxl::host::WithdrawNet();
@@ -111,6 +112,7 @@ namespace
         wxl::host::DrawingFrame();
         wxl::host::CharactersFrame();
         wxl::host::VariablesFrame();
+        wxl::host::SpellsFrame();
         LARGE_INTEGER now, frequency;
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
@@ -154,6 +156,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
         WLOG_INFO("host: no wxl.drawing: the client lacks a whole \"drawing\" table, or the \"widgets\" or the \"interface\" one");
     if (!wxl::host::PublishCharacters()) WLOG_INFO("host: no wxl.characters: the client lacks the \"characters\" table");
     if (!wxl::host::PublishVariables()) WLOG_INFO("host: no wxl.variables: the client lacks the \"variables\" table");
+    if (!wxl::host::PublishSpells()) WLOG_INFO("host: no wxl.spells: the client lacks the \"spells\" table");
 
     wxl::host::PublishEcs();
     client::SetLog(&OnLog);

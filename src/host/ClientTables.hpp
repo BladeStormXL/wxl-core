@@ -133,6 +133,12 @@ extern "C"
         float (*alpha)(uint64_t widget);
         // These came after the others: a table of 104 bytes ends before them.
         uint64_t (*mouse_focus)(void);
+        // These came later still: a table of 112 bytes ends before them, one of 128 before the last.
+        uint64_t (*tooltip_line)(uint64_t tooltip, uint32_t line, int right);
+        /// fn is told the size of a tooltip before its layout: it changes that tooltip and its lines, nothing else.
+        int (*set_tooltip_sized)(void (*fn)(uint64_t tooltip));
+        /// fn is told each number that died. No function of any table answers on the main thread until it returns.
+        int (*set_ended)(void (*fn)(uint64_t widget));
     };
 
     /// One method of a type of script objects: the client calls fn(state, user) as a function it registered, with
@@ -480,6 +486,19 @@ extern "C"
         int (*set)(const char* name, const char* value);
         int (*set_changed)(void (*fn)(const char* name, const char* value, uint32_t why));
     };
+    /// Spells: the text of one, the tools the player holds, the spells that replace others, the attack that goes on by itself. Every
+    /// function that sets answers 1, or 0 with nothing changed; scripts may run inside those of the tools and the replacements.
+    struct ext_spells_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint32_t (*description)(uint32_t spell, char* out, uint32_t size);
+        int (*set_held_tools)(const uint32_t* categories, uint32_t count);
+        int (*set_replacements)(int on);
+        uint32_t (*replacement)(uint32_t spell);
+        int (*set_replacements_changed)(void (*fn)(void));
+        int (*set_attack_policy)(uint32_t flags);
+    };
 }
 
 static_assert(sizeof(void*) == 8, "the tables are a 64-bit client's");
@@ -499,7 +518,12 @@ static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offs
 static_assert(sizeof(ext_lua_api) == 224 && offsetof(ext_lua_api, as_own) == 168 &&
               offsetof(ext_lua_api, keep_function) == 176 && offsetof(ext_lua_api, is_function) == 200 &&
               offsetof(ext_lua_api, forward_function) == 208 && offsetof(ext_lua_api, get_global) == 216);
-static_assert(sizeof(ext_widgets_api) == 112 && offsetof(ext_widgets_api, from_script) == 8 && offsetof(ext_widgets_api, mouse_focus) == 104);
+static_assert(sizeof(ext_widgets_api) == 136 && offsetof(ext_widgets_api, from_script) == 8 && offsetof(ext_widgets_api, mouse_focus) == 104 &&
+              offsetof(ext_widgets_api, tooltip_line) == 112 && offsetof(ext_widgets_api, set_tooltip_sized) == 120 &&
+              offsetof(ext_widgets_api, set_ended) == 128);
+static_assert(sizeof(ext_spells_api) == 56 && offsetof(ext_spells_api, description) == 8 && offsetof(ext_spells_api, set_held_tools) == 16 &&
+              offsetof(ext_spells_api, set_replacements) == 24 && offsetof(ext_spells_api, replacement) == 32 &&
+              offsetof(ext_spells_api, set_replacements_changed) == 40 && offsetof(ext_spells_api, set_attack_policy) == 48);
 static_assert(sizeof(ext_objects_api) == 64 && offsetof(ext_objects_api, add_type) == 8 && sizeof(ext_method) == 24);
 static_assert(sizeof(ext_interface_api) == 80 && offsetof(ext_interface_api, execute) == 48 && offsetof(ext_interface_api, load_files) == 56 &&
               offsetof(ext_interface_api, set_login_tooltip) == 64 && offsetof(ext_interface_api, set_login_closing) == 72);
@@ -546,7 +570,8 @@ namespace wxl::host::client
     /// The version each table is asked for, and carries.
     constexpr uint32_t kLuaVersion = 1, kInterfaceVersion = 2, kNetVersion = 1, kFilesVersion = 2, kWidgetsVersion = 1,
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
-                       kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1;
+                       kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1,
+                       kSpellsVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -593,6 +618,7 @@ namespace wxl::host::client
     inline const ext_drawing_api*   g_drawing   = nullptr;
     inline const ext_characters_api* g_characters = nullptr;
     inline const ext_variables_api* g_variables = nullptr;
+    inline const ext_spells_api*    g_spells    = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
@@ -648,7 +674,7 @@ namespace wxl::host::client
         g_host      = api;
         // Taken without its last six functions too: lua::HasKept and lua::HasGlobals say which.
         g_lua       = Get<ext_lua_api>("lua", kLuaVersion, offsetof(ext_lua_api, keep_function));
-        // Taken without its last function too: widgets::HasMouse says so.
+        // Taken without its last functions too: widgets::HasMouse, HasTooltips and HasEnds say so.
         g_widgets   = Get<ext_widgets_api>("widgets", kWidgetsVersion, offsetof(ext_widgets_api, mouse_focus));
         g_objects   = Get<ext_objects_api>("objects", kObjectsVersion);
         // Taken without its last three functions too: ui::HasLogin says so.
@@ -658,6 +684,7 @@ namespace wxl::host::client
         g_looks     = Get<ext_looks_api>("looks", kLooksVersion);
         g_characters = Get<ext_characters_api>("characters", kCharactersVersion);
         g_variables = Get<ext_variables_api>("variables", kVariablesVersion);
+        g_spells    = Get<ext_spells_api>("spells", kSpellsVersion);
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
         // Taken without its last two functions too: files::HasProvider and files::HasList say which.
@@ -670,7 +697,7 @@ namespace wxl::host::client
     inline void Release()
     {
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
-        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr;
+        g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -1230,6 +1257,53 @@ namespace wxl::host::client
             if (!HasMouse()) return 0;
             const Into into;
             return g_widgets->mouse_focus();
+        }
+
+        namespace detail
+        {
+            inline void (*g_sized)(uint64_t tooltip) = nullptr;
+            inline void (*g_ended)(uint64_t widget)  = nullptr;
+
+            inline void OnSized(uint64_t tooltip)
+            {
+                const Back back;
+                if (g_sized) g_sized(tooltip);
+            }
+            inline void OnEnded(uint64_t widget)
+            {
+                const Back back;
+                if (g_ended) g_ended(widget);
+            }
+        }
+
+        /// Whether this client's table has TooltipLine and SetTooltipSized, and whether it has SetEnded.
+        inline bool HasTooltips()
+        {
+            return g_widgets && g_widgets->struct_size >= offsetof(ext_widgets_api, set_tooltip_sized) + sizeof g_widgets->set_tooltip_sized;
+        }
+        inline bool HasEnds() { return g_widgets && g_widgets->struct_size >= offsetof(ext_widgets_api, set_ended) + sizeof g_widgets->set_ended; }
+        /// The font string of a line, counted from 1; 0 for none.
+        inline uint64_t TooltipLine(uint64_t tooltip, uint32_t line, int right)
+        {
+            if (!HasTooltips()) return 0;
+            const Into into;
+            return g_widgets->tooltip_line(tooltip, line, right);
+        }
+        /// `fn` is told each tooltip whose size was computed, before its layout. Null: none.
+        inline int SetTooltipSized(void (*fn)(uint64_t tooltip))
+        {
+            if (!HasTooltips()) return 0;
+            if (fn) detail::g_sized = fn;
+            const Into into;
+            return g_widgets->set_tooltip_sized(fn ? &detail::OnSized : nullptr);
+        }
+        /// `fn` is told each handle that ended, and may call nothing of the client: every table refuses until it returns. Null: none.
+        inline int SetEnded(void (*fn)(uint64_t widget))
+        {
+            if (!HasEnds()) return 0;
+            if (fn) detail::g_ended = fn;
+            const Into into;
+            return g_widgets->set_ended(fn ? &detail::OnEnded : nullptr);
         }
     }
 
@@ -2006,6 +2080,68 @@ namespace wxl::host::client
             if (fn) detail::g_changed = fn;
             const Into into;
             return g_variables->set_changed(fn ? &detail::OnChanged : nullptr);
+        }
+    }
+
+    namespace spells
+    {
+        /// The flags of an attack, and the most of each, the same as the wxl.spells service's.
+        constexpr uint32_t kKeepAsked = 1, kShootMoving = 2;
+        constexpr uint32_t kToolsMost = 16, kTextRoom = 1024;
+
+        namespace detail
+        {
+            inline void (*g_changed)() = nullptr;
+
+            inline void OnChanged()
+            {
+                const Back back;
+                if (g_changed) g_changed();
+            }
+        }
+
+        /// The bytes written, whole letters; 0 with nothing written for none.
+        inline uint32_t Description(uint32_t spell, char* out, uint32_t size)
+        {
+            if (!g_spells) return 0;
+            const Into into;
+            return g_spells->description(spell, out, size);
+        }
+        /// In place of those before. 0 also for a category there is not, as all are until the client has read its tables. Scripts may
+        /// run inside.
+        inline int SetHeldTools(const uint32_t* categories, uint32_t count)
+        {
+            if (!g_spells) return 0;
+            const Into into;
+            return g_spells->set_held_tools(categories, count);
+        }
+        /// 0: another value than now, while a fight holds the protected actions. Scripts may run inside.
+        inline int SetReplacements(int on)
+        {
+            if (!g_spells) return 0;
+            const Into into;
+            return g_spells->set_replacements(on);
+        }
+        /// `spell` itself when nothing replaces it.
+        inline uint32_t Replacement(uint32_t spell)
+        {
+            if (!g_spells) return 0;
+            const Into into;
+            return g_spells->replacement(spell);
+        }
+        /// `fn` is told that the replacements may have changed, by anything but SetReplacements. Null: none.
+        inline int SetReplacementsChanged(void (*fn)())
+        {
+            if (!g_spells) return 0;
+            if (fn) detail::g_changed = fn;
+            const Into into;
+            return g_spells->set_replacements_changed(fn ? &detail::OnChanged : nullptr);
+        }
+        inline int SetAttackPolicy(uint32_t flags)
+        {
+            if (!g_spells) return 0;
+            const Into into;
+            return g_spells->set_attack_policy(flags);
         }
     }
 

@@ -209,7 +209,8 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-textless
                      drawing-lookless drawing-scaleless drawing-short drawing-none
                      login login-older login-mouseless characters characters-short characters-none
-                     variables variables-short variables-none given)
+                     variables variables-short variables-none spells spells-short spells-none
+                     tooltips tooltips-older tooltips-endless given)
             set(given_extension "${WXL_TEST_EXTENSION}")
             if(mode STREQUAL "looks-given")
                 set(given_extension "${WXL_TEST_LOOKS_EXTENSION}")

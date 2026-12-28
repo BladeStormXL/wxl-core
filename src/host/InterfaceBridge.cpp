@@ -175,6 +175,7 @@ namespace
         if (!after && where != ui::kAddon)
         {
             wxl::runtime::script::InterfaceEnded();
+            wxl::host::ScriptInterfaceBegins();
             wxl::host::XmlInterfaceBegins();
             wxl::host::DrawingInterfaceBegins();
         }

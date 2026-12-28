@@ -35,9 +35,12 @@ cut what they hold, levels, an order inside a layer, borders of a texture that d
 masks and sweeps where the player has the newer files they need, animations of another piece than the one their group is
 on, texts of so many lines, frames drawn as one piece, a scale of a texture. When the client
 can, `wxl.interface` loads files on the login screens and tells their end, `wxl.files` lists a folder of the archives, and
-`wxl.script` tells the frame under the mouse and gives the login screens tooltips, and `wxl.characters` tells the list of characters
+`wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the widgets that have ended, and gives
+the login screens tooltips, and `wxl.characters` tells the list of characters
 and the server's answers, and takes an order, a limit and the look of a new character.
-`wxl.variables` keeps settings among the client's own, for the machine, the account or the character. The hooks, the patches and
+`wxl.variables` keeps settings among the client's own, for the machine, the account or the character.
+`wxl.spells` gives the text of a spell, lets the player hold tools without an item and auras replace spells, and says what the
+client does by itself in a fight at range. The hooks, the patches and
 everything under `src/client` stay the 32-bit client's.
 
 Documentation: wxl_docs/core

@@ -34,6 +34,10 @@
 // The tooltips of the login screens are the client's own, given or not at their next load. The host keeps who asked for them, and
 // tells the client from its frame when the last of those has ended: an extension can end inside a call the client is in.
 //
+// The size of a tooltip is told straight on: the client lays it out after the call. The end of a widget is not: the client answers
+// nothing until its notice returns, which an extension that is told would not expect. Its number is noted there, and told from the
+// frame, or when a new interface begins, before its first file. The client has each of the two functions while an extension listens.
+//
 // A client without "widgets", or whose "lua" table ends before forward_function, still gets the functions: a widget
 // and a function argument then read as none, with one line in the log.
 
@@ -41,6 +45,7 @@
 
 #include "common/Log.hpp"
 #include "host/ClientTables.hpp"
+#include "host/Listeners.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
@@ -48,6 +53,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace
@@ -216,6 +222,56 @@ namespace
         return WXL_E_DENIED;
     }
 
+    // ---- tooltips, and the end of widgets --------------------------------------------------------------------------
+
+    using WidgetFn = void(__cdecl*)(void* user, WXL_Widget widget);
+
+    wxl::host::Listeners<WidgetFn> g_sized, g_ends;
+    bool                           g_sizedSet = false, g_endsSet = false; ///< what the client has
+    std::vector<uint64_t>          g_ended;                               ///< not told yet
+    bool                           g_tellingEnds = false;
+
+    void OnTooltip(uint64_t tooltip)
+    {
+        g_sized.Each("WXL_ScriptApi::OnTooltipSized", [tooltip](WidgetFn fn, void* user) { fn(user, tooltip); });
+    }
+    /// From inside the client, which answers nothing meanwhile: only the note.
+    void OnWidgetEnded(uint64_t widget) { g_ended.push_back(widget); }
+
+    void TellEnds()
+    {
+        if (g_tellingEnds) return;
+        g_tellingEnds = true;
+        while (!g_ended.empty())
+            for (const uint64_t widget : std::exchange(g_ended, {})) // one may end another
+                g_ends.Each("WXL_ScriptApi::OnWidgetEnd", [widget](WidgetFn fn, void* user) { fn(user, widget); });
+        g_tellingEnds = false;
+    }
+
+    void SyncWidgets()
+    {
+        if (g_sized.Any() != g_sizedSet && widgets::SetTooltipSized(g_sizedSet ? nullptr : &OnTooltip)) g_sizedSet = !g_sizedSet;
+        if (g_ends.Any() != g_endsSet && widgets::SetEnded(g_endsSet ? nullptr : &OnWidgetEnded)) g_endsSet = !g_endsSet;
+    }
+
+    /// Adds one of the caller's.
+    int Listen(wxl::host::Listeners<WidgetFn>& list, WidgetFn fn, void* user)
+    {
+        if (!fn) return WXL_E_INVALID_ARGUMENT;
+        const owners::Id owner = owners::Current();
+        if (!wxl::host::client::g_widgets || !wxl::runtime::iface::IsMainThread() || !owners::Running(owner)) return WXL_E_DENIED;
+        list.Add(owner, fn, user);
+        SyncWidgets();
+        return WXL_OK;
+    }
+
+    WXL_Widget __cdecl ApiTooltipLine(WXL_Widget tooltip, uint32_t line, int right)
+    {
+        return wxl::runtime::iface::IsMainThread() ? widgets::TooltipLine(tooltip, line, right) : 0;
+    }
+    int __cdecl ApiOnTooltipSized(WidgetFn fn, void* user) { return Listen(g_sized, fn, user); }
+    int __cdecl ApiOnWidgetEnd(WidgetFn fn, void* user) { return Listen(g_ends, fn, user); }
+
     const script::Host g_host = {
         &Register,        &lua::Top,        &lua::Type,        &lua::ToNumber,     &lua::ToBoolean,   &Text,
         &WidgetAt,        &Keep,            &lua::IsSecure,    &lua::PushNil,      &lua::PushBoolean, &lua::PushNumber,
@@ -250,6 +306,20 @@ namespace wxl::host
             table.MouseFocus   = &ApiMouseFocus;
             table.LoginTooltip = &ApiLoginTooltip;
             owners::OnDisable("requests of login tooltips", &DropTooltip);
+            // Then before TooltipLine, and before OnWidgetEnd, for a client that has not those.
+            if (!widgets::HasTooltips()) table.structSize = offsetof(WXL_ScriptApi, TooltipLine);
+            else
+            {
+                table.TooltipLine    = &ApiTooltipLine;
+                table.OnTooltipSized = &ApiOnTooltipSized;
+                owners::OnDisable("tooltip listeners", [](owners::Id owner) { return g_sized.Drop(owner); });
+                if (!widgets::HasEnds()) table.structSize = offsetof(WXL_ScriptApi, OnWidgetEnd);
+                else
+                {
+                    table.OnWidgetEnd = &ApiOnWidgetEnd;
+                    owners::OnDisable("widget end listeners", [](owners::Id owner) { return g_ends.Drop(owner); });
+                }
+            }
         }
         runtime::extensions::PublishInterface(WXL_SCRIPT_API_NAME, WXL_SCRIPT_API_VERSION, &table);
         return true;
@@ -259,12 +329,20 @@ namespace wxl::host
     {
         g_tooltipAsked.clear();
         SyncTooltip();
+        g_sized.Clear();
+        g_ends.Clear();
+        SyncWidgets();
+        g_ended.clear();
         script::Bind(nullptr);
     }
 
     void ScriptFrame()
     {
         SyncTooltip();
+        SyncWidgets();
+        TellEnds();
         script::Frame();
     }
+
+    void ScriptInterfaceBegins() { TellEnds(); }
 }

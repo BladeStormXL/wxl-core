@@ -68,6 +68,10 @@
 //   characters-short, characters-none  a client whose "characters" table ends before check_name, one without it: no service
 //   variables  wxl.variables: declared, read, set, told to several extensions, one inside another, faults and ends
 //   variables-short, variables-none  a client whose "variables" table ends before set_changed, one without it: no service
+//   spells   wxl.spells: a description, the tools, the replacements in and out of a fight, the attack, asked by several extensions
+//   spells-short, spells-none  a client whose "spells" table ends before set_attack_policy, one without it: no service
+//   tooltips  a line of a tooltip, its size told before its layout, the widgets that ended told from the frame and before a load
+//   tooltips-older, tooltips-endless  a client whose "widgets" table ends before tooltip_line, one whose ends before set_ended
 //   given    an extension given by path is loaded and answers a handshake; skipped (77) without one
 
 #include "host/ClientTables.hpp"
@@ -583,9 +587,29 @@ namespace
     uint64_t g_mouseOn = 0;
     int      g_mouseAsked = 0;
     uint64_t WidgetMouse() { return ++g_mouseAsked, WidgetOf(g_mouseOn) ? g_mouseOn : 0; }
+    /// The lines of the tooltips, and what the client tells of them and of the widgets that end.
+    std::map<uint64_t, std::vector<std::array<uint64_t, 2>>> g_tooltipLines;
+    void (*g_tooltipSized)(uint64_t) = nullptr;
+    void (*g_widgetEnded)(uint64_t)  = nullptr;
+    int      g_sizedSets = 0, g_endedSets = 0;
+    uint64_t WidgetLine(uint64_t tooltip, uint32_t line, int right)
+    {
+        const auto found = g_tooltipLines.find(tooltip);
+        return found == g_tooltipLines.end() || !WidgetOf(tooltip) || !line || line > found->second.size() ? 0 : found->second[line - 1][right ? 1 : 0];
+    }
+    int WidgetSized(void (*fn)(uint64_t)) { return ++g_sizedSets, g_tooltipSized = fn, 1; }
+    int WidgetEnds(void (*fn)(uint64_t)) { return ++g_endedSets, g_widgetEnded = fn, 1; }
+    /// The number dies, then it is told.
+    void EndWidget(uint64_t widget)
+    {
+        WidgetObject* const object = WidgetOf(widget);
+        if (!object) return;
+        object->alive = false;
+        if (g_widgetEnded) g_widgetEnded(widget);
+    }
     ext_widgets_api g_widgets = { sizeof(ext_widgets_api), 1, &WidgetFromScript, &WidgetPush, &WidgetAlive, &WidgetType,
                                   &WidgetIsType, &WidgetName, &WidgetParent, &WidgetShown, &WidgetVisible, &WidgetRect,
-                                  &WidgetScale, &WidgetAlpha, &WidgetMouse };
+                                  &WidgetScale, &WidgetAlpha, &WidgetMouse, &WidgetLine, &WidgetSized, &WidgetEnds };
     bool g_noWidgets = false; ///< a client of before the "widgets" table
 
     // ---- the objects: userdata with methods, ended by a collection the test runs, and when the state is made anew ----
@@ -1401,7 +1425,7 @@ namespace
         g_keptFns.clear();
         // The objects first: each end is told while the old state closes.
         for (size_t i = 0; i < g_standObjects.size(); ++i) EndObject(i + 1);
-        for (WidgetObject& object : g_widgetObjects) object.alive = false;
+        for (uint64_t widget = 1; widget <= g_widgetObjects.size(); ++widget) EndWidget(widget);
         const char* const* names = own.data();
         uint32_t           count = static_cast<uint32_t>(own.size());
         if (g_eventNames) g_eventNames(where, &names, &count);
@@ -7285,6 +7309,8 @@ namespace
 
 #include "tests/ClientVariables.hpp"
 
+#include "tests/ClientSpells.hpp"
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7293,7 +7319,7 @@ int main(int argc, char** argv)
     {
         std::printf("usage: wxl-client-stand-in "
                     "<full|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|variables|variables-short|variables-none|given> "
+                    "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|characters-short|characters-none|variables|variables-short|variables-none|spells|spells-short|spells-none|tooltips|tooltips-older|tooltips-endless|given> "
                     "<WarcraftXL64.dll> <built> <current> <scratch> "
                     "[extension.dll]\n");
         return 2;
@@ -7425,6 +7451,12 @@ int main(int argc, char** argv)
     else if (mode == "variables") Variables();
     else if (mode == "variables-short") VariablesNone(true);
     else if (mode == "variables-none") VariablesNone(false);
+    else if (mode == "spells") Spells();
+    else if (mode == "spells-short") SpellsNone(true);
+    else if (mode == "spells-none") SpellsNone(false);
+    else if (mode == "tooltips") Tooltips();
+    else if (mode == "tooltips-older") TooltipsOlder(true);
+    else if (mode == "tooltips-endless") TooltipsOlder(false);
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;
