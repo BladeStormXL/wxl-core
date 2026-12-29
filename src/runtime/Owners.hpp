@@ -55,6 +55,12 @@ namespace wxl::runtime::owners
     /// fault goes to whatever is outside, which ends the process when nothing is. `fn` only reads. Null: none.
     void SetHostFault(bool (*fn)());
 
+    /// For such a host: a Call may begin while a function of the client runs, when a function of an extension took the place of one that it
+    /// calls. What faults inside that Call is the extension's. `leave` is called as each Call of an extension begins and makes the answer
+    /// of SetHostFault's function that of a thread outside the client; `back` gets what it answered and puts it back once the Call is over,
+    /// however it ends, a script error that jumps over it included. Both only touch the host's own notes. Null: none.
+    void SetHostMark(uintptr_t (*leave)(), void (*back)(uintptr_t mark));
+
     /// What a host keeps of its client over one Call.
     struct Place
     {

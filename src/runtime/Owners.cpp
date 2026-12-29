@@ -106,6 +106,8 @@ namespace wxl::runtime::owners
 
         std::atomic<bool (*)()> g_hostFault{ nullptr };
         std::atomic<void (*)(Id)> g_stop{ nullptr };
+        std::atomic<uintptr_t (*)()>      g_leaveClient{ nullptr };
+        std::atomic<void (*)(uintptr_t)>  g_backToClient{ nullptr };
 
         void Stopped(Id owner)
         {
@@ -196,6 +198,12 @@ namespace wxl::runtime::owners
 
     void SetHostFault(bool (*fn)()) { g_hostFault.store(fn, std::memory_order_release); }
 
+    void SetHostMark(uintptr_t (*leave)(), void (*back)(uintptr_t mark))
+    {
+        g_backToClient.store(back, std::memory_order_release);
+        g_leaveClient.store(back ? leave : nullptr, std::memory_order_release);
+    }
+
     namespace
     {
         bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last);
@@ -237,18 +245,25 @@ namespace wxl::runtime::owners
         {
             // Disabled and not taken back yet: none of its code runs, whatever still names it.
             if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire)) return false;
-            const Id   previous = Current();
-            seh::Fault fault;
-            Place      place{};
-            bool       returned = true;
+            const Id      previous = Current();
+            const auto    leave = owner == kCore ? nullptr : g_leaveClient.load(std::memory_order_acquire);
+            uintptr_t     mark  = 0;
+            seh::Fault    fault;
+            Place         place{};
+            bool          returned = true;
             g_calls.Around(
                 [&](bool) {
                     g_current = owner;
+                    if (leave) mark = leave();
                     if (owner == kCore) return fn(context);
                     if (g_note) g_note(place);
                     returned = Guarded(fn, context, &fault);
                 },
-                [&](bool) { g_current = previous; });
+                [&](bool) {
+                    g_current = previous;
+                    if (!leave) return;
+                    if (const auto back = g_backToClient.load(std::memory_order_acquire)) back(mark);
+                });
             if (returned) return true;
 
             if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();

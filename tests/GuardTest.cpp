@@ -4,8 +4,10 @@
 #include "common/Log.hpp"
 #include "runtime/Owners.hpp"
 
+#include <csetjmp>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace
 {
@@ -25,6 +27,25 @@ int main(int argc, char** argv)
     }
     const std::string folder = argv[1];
     wxl::log::EnableConsole("core: ");
+
+    // The mark of a host is off in every Call of an extension, and back however it ends; a jump included.
+    {
+        static std::string  order;
+        static jmp_buf      out;
+        static uintptr_t    mark = 0;
+        const owners::Id    one  = owners::Add("marked");
+        owners::SetHostFault([] { return mark != 0; });
+        owners::SetHostMark([] { return std::exchange(mark, 0); }, [](uintptr_t before) { order += "back;", mark = before; });
+        mark = 5;
+        CHECK(owners::Run(one, "a call that returns", [] { order += mark ? "on;" : "off;"; }) && mark == 5 && order == "off;back;");
+        CHECK(owners::Call(owners::kCore, "the core's own", [](void*) { order += mark ? "on;" : "off;"; }, nullptr) && order == "off;back;on;");
+        order.clear();
+        if (!setjmp(out)) owners::Call(one, "a call that is jumped over", [](void*) { longjmp(out, 1); }, nullptr);
+        CHECK(mark == 5 && order == "back;" && owners::Running(one));
+        CHECK(!owners::Run(one, "a call that faults", [] { *static_cast<volatile int*>(nullptr) = 1; }) && mark == 5 && !owners::Running(one));
+        owners::SetHostMark(nullptr, nullptr);
+        owners::SetHostFault(nullptr);
+    }
 
     // What a host puts back after a fault: once the log has the fault, before the owner is disabled. A fault in it is told, the
     // part that needs no state is asked for, and the owner is disabled all the same.

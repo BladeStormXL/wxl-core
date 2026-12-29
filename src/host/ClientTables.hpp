@@ -934,9 +934,16 @@ namespace wxl::host::client
     // without running a destructor: the function that entered the protected call is the one that puts the mark back,
     // when that call returns. A fault the guard catches was raised with the mark off, which is how the guard found it.
     //
+    // The guard takes the mark off itself as it enters the code of an extension (Leave), and puts it back once that is over (Return): the
+    // client's functions may call one of an extension's that took the place of another (wxl.hooks), which is not told by a call back. So
+    // the extension is entered in the middle of the client's code, and what faults in it is its own all the same.
+    //
     // Into puts back whose code runs too (owners::Current). The client may end a script error itself, one that jumped over a
     // Call of the owners' guard: whoever called the client goes on as itself all the same.
     inline thread_local bool t_inClient = false;
+    /// Whether a function of an extension table ran already when the innermost code of an extension was entered: the client says no more
+    /// than that one runs, so nothing is concluded from it then, and a fault in a further one counts as the extension's.
+    inline thread_local bool t_wasInTable = false;
 
     /// Around one call of a function of the client.
     struct Into
@@ -1090,7 +1097,17 @@ namespace wxl::host::client
 
     /// Whether a fault raised now on the calling thread is the client's: inside a function of the tables behind
     /// `get`, called through this file, or inside a function of an extension table. Any thread; it only reads.
-    inline bool Faulting() { return t_inClient || InHostCode(); }
+    inline bool Faulting() { return t_inClient || (!t_wasInTable && InHostCode()); }
+
+    /// owners::SetHostMark: the marks as they were, and none; then put back.
+    inline uintptr_t Leave()
+    {
+        const uintptr_t before = (t_inClient ? 1u : 0u) | (t_wasInTable ? 2u : 0u);
+        t_inClient             = false;
+        t_wasInTable           = InHostCode();
+        return before;
+    }
+    inline void Return(uintptr_t before) { t_inClient = (before & 1) != 0, t_wasInTable = (before & 2) != 0; }
 
     namespace tables
     {
