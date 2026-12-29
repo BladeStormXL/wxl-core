@@ -105,7 +105,7 @@ namespace
                                                      : "";
             if (!g_shownStages.contains(stage) || what->struct_size != sizeof *what || what->reserved || text.empty() ||
                 std::ranges::count_if(g_shownModels, [](const auto& one) { return !one.second.ofClient; }) + g_shownLeaving.size() >= 64 ||
-                (what->outfit && what->outfit->display != what->display))
+                (what->outfit && what->outfit->display != what->display) || text == "#404") // a number no file has
                 return 0;
             ShownModel& shown = g_shownModels[*model = ++g_lastStage] = { stage, text };
             if (what->outfit) shown.worn = *what->outfit;
@@ -187,7 +187,7 @@ namespace
     void ReadShown()
     {
         for (auto& [number, shown] : g_shownModels)
-            if (!shown.ready && shown.what != "absent.m2" && (!shown.ofClient || shown.asked))
+            if (!shown.ready && shown.what != "absent.m2" && shown.what != "404" && (!shown.ofClient || shown.asked))
                 shown.ready = true, g_stageNotices.push_back({ number, 1, -1 });
     }
     /// The start of a frame, then the DLL's own work.
@@ -316,6 +316,12 @@ namespace
         what                    = { sizeof what, 567, nullptr, nullptr, 0, 0 };
         CHECK(ask("served-a", [&] { return api.Add(shop, &what, &numbered); }) == WXL_OK && g_shownModels[numbered].what == "#567" &&
               !g_shownModels[numbered].worn && g_shownModels[sword].what == "sword.m2" && missing);
+        // A `fileId` that no file has is refused at once. The same number in digits is a path: it goes over as it is, is added, and told.
+        WXL_StageModel unknown = 77;
+        what                   = { sizeof what, 404, nullptr, nullptr, 0, 0 };
+        CHECK(ask("served-a", [&] { return api.Add(shop, &what, &unknown); }) == WXL_E_DENIED && !unknown);
+        const uint64_t digits = put("served-a", shop, "404");
+        CHECK(digits && g_shownModels[digits].what == "404");
         const WXL_StagePlace place = { sizeof place, WXL_STAGE_HIDDEN, body, 1, 2, 3, 4, 5, 6, 7, 8, 0.9f, 0 };
         CHECK(ask("served-a", [&] { return api.Place(sword, &place); }) == WXL_OK &&
               !std::memcmp(&g_shownModels[sword].place, &place, sizeof place));
@@ -332,15 +338,16 @@ namespace
               g_stageToldSets == 2);
         CHECK(ask("served-a", [&] { return api.HasBone(body, 26); }) == 0); // not ready
         ReadShown();
-        g_stageNotices.push_back({ missing, WXL_STAGE_NEVER, -1 }), g_stageNotices.push_back({ body, WXL_STAGE_ENDED, 26 });
+        g_stageNotices.push_back({ missing, WXL_STAGE_NEVER, -1 }), g_stageNotices.push_back({ digits, WXL_STAGE_NEVER, -1 });
+        g_stageNotices.push_back({ body, WXL_STAGE_ENDED, 26 });
         a.with = [&](uint64_t model, uint32_t notice, int) {
             if (model == numbered) g_taint = "Addon", Error(nullptr, "from the notice");
             if (notice == WXL_STAGE_ENDED) CHECK(api.Remove(sword, 0) == WXL_OK && api.HasBone(body, 26));
         };
         StageFrame();
         CHECK(Told() == All(text("a", body, 1), text("A", body, 1), text("a", sword, 1), text("A", sword, 1), text("a", numbered, 1),
-                            text("A", numbered, 1), text("a", missing, 2), text("A", missing, 2), text("a", body, 3, 26),
-                            text("A", body, 3, 26)) &&
+                            text("A", numbered, 1), text("a", missing, 2), text("A", missing, 2), text("a", digits, 2),
+                            text("A", digits, 2), text("a", body, 3, 26), text("A", body, 3, 26)) &&
               !g_taint && !g_shownModels.contains(sword));
         CHECK(Logged("WXL_StagesApi::OnTold: 'served-a' let a script error out: Test.lua:7: from the notice"));
         a.with = nullptr;
@@ -443,7 +450,8 @@ namespace
         }
 
         // ---- the places: half for one, the last ones for those that hold none ----
-        CHECK(remove("served-a", missing) == WXL_OK && remove("served-a", numbered) == WXL_OK && g_shownModels.size() == 1);
+        CHECK(remove("served-a", missing) == WXL_OK && remove("served-a", digits) == WXL_OK &&
+              remove("served-a", numbered) == WXL_OK && g_shownModels.size() == 1);
         CHECK(many("served-a", shop, 40) == 31 &&
               Count("stages: 'served-a' holds 32 models of 32 held by all: no place for one more") == 1 && !put("served-a", shop));
         const uint64_t theirs = open("served-b", window()), third = open("served-c", window());

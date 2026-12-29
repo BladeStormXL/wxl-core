@@ -36,7 +36,7 @@ masks and sweeps where the player has the newer files they need, animations of a
 on, a group of animations played from its middle, texts of so many lines, frames drawn as one piece, a scale of a texture,
 its corners moved.
 When the client can, `wxl.interface` loads files of the interface and tells the end of the login screens, `wxl.files` lists a
-folder of the archives, and `wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the
+folder of the archives and tells the number of a file, and `wxl.script` tells the frame under the mouse, the size of a tooltip before its layout and the
 widgets that have ended, and gives the login screens tooltips, and shows a creature in a model frame, with the clothes
 and the face an extension gives it, holds its animation, keeps it while it is hidden and says when it can be drawn, tells the
 buttons of the mouse, and takes script types of the extensions, and

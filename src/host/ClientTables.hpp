@@ -5,7 +5,7 @@
 // the client renames is then renamed here alone; a layout that moves stops the build at the sizes.
 //
 // Every function of every table is called on the main thread, the one that called ext_host_start; from another one
-// the client does nothing and answers 0, null or -1. Three are for any thread: `read`, `exists` and `list` of "files", and so
+// the client does nothing and answers 0, null or -1. Some are for any thread: `read`, `exists`, `list` and `number` of "files", and so
 // is every function of "progress" and of "rows", two threads at once. The functions given to `set_resolver` and `set_provider` of
 // "files" are called by the client on any thread. What `get` answered works until the call of the closing stage has
 // returned (until ext_host_stop when that stage is never told): the tables are then let go (Release), and each
@@ -276,7 +276,8 @@ extern "C"
     using ext_file_provider = int (*)(const char* name, void (*write)(void* user, const void* bytes, uint32_t size),
                                       void* user);
 
-    /// `set_provider` came after the others: a table of 32 bytes ends before it. So did `list`: one of 40 bytes ends before it.
+    /// `set_provider` came after the others: a table of 32 bytes ends before it. So did `list`: one of 40 bytes ends before it; and
+    /// `number`, one of 48. A client whose table has `number` takes digits alone for the file of that number wherever a path is taken.
     struct ext_files_api
     {
         uint32_t struct_size;
@@ -287,6 +288,7 @@ extern "C"
         void (*set_resolver)(ext_file_resolver fn);
         void (*set_provider)(ext_file_provider fn);
         int (*list)(const char* folder, void (*fn)(void* user, const char* name, int is_folder), void* user);
+        uint32_t (*number)(const char* name);
     };
 
     /// What `open` of "progress" shows. The texts are UTF-8, copied during the call, 8192 bytes of each at most;
@@ -825,8 +827,8 @@ static_assert(sizeof(ext_xml_api) == 184 && offsetof(ext_xml_api, set_element) =
               offsetof(ext_xml_api, level_taint) == 152 && offsetof(ext_xml_api, run_with) == 160 &&
               offsetof(ext_xml_api, set_done) == 168 && offsetof(ext_xml_api, moments) == 176);
 static_assert(sizeof(ext_net_api) == 48);
-static_assert(sizeof(ext_files_api) == 48 && offsetof(ext_files_api, set_resolver) == 24 &&
-              offsetof(ext_files_api, set_provider) == 32 && offsetof(ext_files_api, list) == 40);
+static_assert(sizeof(ext_files_api) == 56 && offsetof(ext_files_api, set_resolver) == 24 &&
+              offsetof(ext_files_api, set_provider) == 32 && offsetof(ext_files_api, list) == 40 && offsetof(ext_files_api, number) == 48);
 static_assert(sizeof(ext_progress_desc) == 40 && offsetof(ext_progress_desc, total) == 32);
 static_assert(sizeof(ext_progress_api) == 40 && offsetof(ext_progress_api, close) == 32);
 static_assert(sizeof(ext_look_choice) == 8 && offsetof(ext_look_choice, choice) == 4);
@@ -905,7 +907,6 @@ namespace wxl::host::client
     inline const ext_lua_api*       g_lua       = nullptr;
     inline const ext_interface_api* g_interface = nullptr;
     inline const ext_net_api*       g_net       = nullptr;
-    inline const ext_files_api*     g_files     = nullptr;
     inline const ext_widgets_api*   g_widgets   = nullptr;
     inline const ext_objects_api*   g_objects   = nullptr;
     inline const ext_xml_api*       g_xml       = nullptr;
@@ -923,6 +924,7 @@ namespace wxl::host::client
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
     inline std::atomic<const ext_rows_api*>     g_rows{ nullptr };
+    inline std::atomic<const ext_files_api*>    g_files{ nullptr };
 
     // Whose fault a fault is. A fault raised while a function of the client runs is the client's, whoever called
     // that function: unwinding the client from the middle of it would leave what it was doing half done. So each
@@ -1015,8 +1017,8 @@ namespace wxl::host::client
         g_amounts   = Get<ext_amounts_api>("amounts", kAmountsVersion, offsetof(ext_amounts_api, set_enchantment_text));
         // Taken without its last functions too: drawing::HasPictures and those beside it say which.
         g_drawing   = Get<ext_drawing_api>("drawing", kDrawingVersion, offsetof(ext_drawing_api, set_picture));
-        // Taken without its last two functions too: files::HasProvider and files::HasList say which.
-        g_files     = Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider));
+        // Taken without its last three functions too: files::HasProvider, files::HasList and files::HasNumber say which.
+        g_files.store(Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider)), std::memory_order_release);
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
         g_rows.store(Get<ext_rows_api>("rows", kRowsVersion), std::memory_order_release);
     }
@@ -1024,12 +1026,13 @@ namespace wxl::host::client
     /// Lets go of the tables behind `get`: none is read from here on.
     inline void Release()
     {
-        g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
+        g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
         g_items = nullptr, g_amounts = nullptr, g_sound = nullptr, g_addons = nullptr;
         g_stages = nullptr, g_hooks = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
+        g_files.store(nullptr, std::memory_order_release);
     }
 
     inline void Unbind()
@@ -2168,6 +2171,8 @@ namespace wxl::host::client
 
     namespace files
     {
+        // Those of any thread read the table once: a call that began before the tables were let go ends in the client, which waits for it.
+
         enum : int { kOk = 0, kNotFound = 1, kTooLarge = 2, kNotRead = 3 };
 
         /// For Read and Exists: the file of this very name, the resolver of names not asked.
@@ -2231,17 +2236,19 @@ namespace wxl::host::client
         inline int Read(const char* name, uint32_t flags, uint32_t maxSize, void (*write)(void*, const void*, uint32_t),
                         void* user)
         {
-            if (!g_files) return kNotFound;
+            const auto* table = g_files.load(std::memory_order_acquire);
+            if (!table) return kNotFound;
             const Writer writer{ write, user };
             const Into   into;
-            return g_files->read(name, flags, maxSize, write ? &detail::OnWrite : nullptr, const_cast<Writer*>(&writer));
+            return table->read(name, flags, maxSize, write ? &detail::OnWrite : nullptr, const_cast<Writer*>(&writer));
         }
         /// Nonzero when the client would find the file. Any thread.
         inline int Exists(const char* name, uint32_t flags)
         {
-            if (!g_files) return 0;
+            const auto* table = g_files.load(std::memory_order_acquire);
+            if (!table) return 0;
             const Into into;
-            return g_files->exists(name, flags);
+            return table->exists(name, flags);
         }
         /// One resolver for every name the client looks for without naming an archive, but a read with kRaw and what
         /// a resolver or a provider asks itself. For a name of the code of the interface (under Interface\FrameXML
@@ -2250,29 +2257,50 @@ namespace wxl::host::client
         /// thread is inside the one in place before.
         inline void SetResolver(ext_file_resolver fn)
         {
-            if (!g_files) return;
+            const auto* table = g_files.load(std::memory_order_acquire);
+            if (!table) return;
             if (fn) detail::g_resolver.store(fn, std::memory_order_release);
             {
                 const Into into;
-                g_files->set_resolver(fn ? &detail::OnResolve : nullptr);
+                table->set_resolver(fn ? &detail::OnResolve : nullptr);
             }
             if (!fn) detail::g_resolver.store(nullptr, std::memory_order_release);
         }
 
+        /// The table when it holds the member at `offset`, else null.
+        inline const ext_files_api* TableWith(size_t offset)
+        {
+            const auto* table = g_files.load(std::memory_order_acquire);
+            return table && table->struct_size >= offset + sizeof(void*) ? table : nullptr;
+        }
+
         /// Whether this client's table has List.
-        inline bool HasList() { return g_files && g_files->struct_size >= offsetof(ext_files_api, list) + sizeof g_files->list; }
+        inline bool HasList() { return TableWith(offsetof(ext_files_api, list)) != nullptr; }
         /// The names right inside `folder`, "" for the top one, of the archives and of the folders opened as such. 0 for a folder the
         /// client does not take. `fn` runs while the client reads: it calls no function of the client.
         inline int List(const char* folder, void (*fn)(void* user, const char* name, int isFolder), void* user)
         {
-            if (!HasList()) return 0;
+            const auto* table = TableWith(offsetof(ext_files_api, list));
+            if (!table) return 0;
             const detail::Listing listing{ fn, user };
             const Into            into;
-            return g_files->list(folder, &detail::OnName, const_cast<detail::Listing*>(&listing));
+            return table->list(folder, &detail::OnName, const_cast<detail::Listing*>(&listing));
+        }
+
+        /// Whether this client's table has Number, and with it knows files by their numbers.
+        inline bool HasNumber() { return TableWith(offsetof(ext_files_api, number)) != nullptr; }
+        /// The number of the file the client would open for a name, or 0: no such file, or none whose number it knows. Digits answer
+        /// themselves when that file is there. It may ask the resolver and the provider, on the calling thread. Any thread.
+        inline uint32_t Number(const char* name)
+        {
+            const auto* table = TableWith(offsetof(ext_files_api, number));
+            if (!table) return 0;
+            const Into into;
+            return table->number(name);
         }
 
         /// Whether this client's table has SetProvider.
-        inline bool HasProvider() { return g_files && g_files->struct_size >= offsetof(ext_files_api, set_provider) + sizeof g_files->set_provider; }
+        inline bool HasProvider() { return TableWith(offsetof(ext_files_api, set_provider)) != nullptr; }
         /// One provider, asked after the resolver, with the name it gave, before the disk and the archives; never
         /// for the code of the interface, neither for the name asked nor for the one the resolver gave. It runs on
         /// any thread, two at once; `writer` is null when the client only asks whether the file exists, and else
@@ -2280,11 +2308,12 @@ namespace wxl::host::client
         /// returns once no thread is inside the one in place before.
         inline void SetProvider(int (*fn)(const char* name, const Writer* writer))
         {
-            if (!HasProvider()) return;
+            const auto* table = TableWith(offsetof(ext_files_api, set_provider));
+            if (!table) return;
             if (fn) detail::g_provider.store(fn, std::memory_order_release);
             {
                 const Into into;
-                g_files->set_provider(fn ? &detail::OnProvide : nullptr);
+                table->set_provider(fn ? &detail::OnProvide : nullptr);
             }
             if (!fn) detail::g_provider.store(nullptr, std::memory_order_release);
         }

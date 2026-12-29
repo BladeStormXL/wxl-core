@@ -111,6 +111,9 @@
 //   stages-blurless  a client that has the stages without the blur
 //   stages-older  a client that has the stages without that screen
 //   stages-short, stages-none  a client whose "stages" table ends before has_bone, one without it: no service
+//   numbers, numbers-archives  the files by their numbers, from a storage and from archives: read, asked for, redirected and provided,
+//            from any thread, unknown, of another language
+//   numbers-none  a client that does not know them: its "files" table ends before `number`, and digits are a name
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
 //            faults, the other services from inside, a text of a spell asked through another service
 //   amounts-itemless, amounts-pointless  a client whose "amounts" table ends before set_enchantment_text, before set_effect_points
@@ -1819,6 +1822,11 @@ namespace
 
     std::map<std::string, std::string> g_archive;
     std::vector<uint32_t> g_readFlags; ///< the flags of each read
+    std::map<uint32_t, std::string> g_numbers;       ///< the names of the files that have a number
+    std::set<std::string>           g_otherLanguage; ///< those of the archive that are there for another language alone
+    bool                            g_knowsNumbers = true;  ///< digits alone are the file of that number
+    bool                            g_storage      = false; ///< the files come from a storage, not from archives
+    std::atomic<int>                g_numberCalls{ 0 };
     bool                  g_reading = false; ///< inside a read: the client holds the file
     int                   g_calledBack = 0;  ///< calls of a table made from inside the write of a read
 
@@ -1888,23 +1896,45 @@ namespace
         return !_strnicmp(name, "Interface\\FrameXML\\", 19) || !_strnicmp(name, "Interface\\GlueXML\\", 18);
     }
 
-    /// 0: no such file; 1: the archive's; 2: a provider's. `bytes` null: only whether it exists.
-    int Find(const char* name, uint32_t flags, std::string* bytes)
+    /// The number that digits alone are, 0 for a name.
+    uint32_t Digits(const std::string& text)
     {
-        std::string asked = name;
+        if (!g_knowsNumbers || text.empty() || text.size() > 10 || text[0] == '0' || text.find_first_not_of("0123456789") != std::string::npos)
+            return 0;
+        const unsigned long long number = std::stoull(text);
+        return number <= 0xFFFFFFFFu ? static_cast<uint32_t>(number) : 0;
+    }
+    /// The name a number stands for; "" for none.
+    std::string NameOfNumber(uint32_t number)
+    {
+        const auto found = g_numbers.find(number);
+        return found == g_numbers.end() ? std::string() : found->second;
+    }
+    /// What the client looks for: with archives, a number is the name that the tables of names give it, where they have one.
+    std::string Wanted(const char* text)
+    {
+        const std::string named = g_storage ? std::string() : NameOfNumber(Digits(text));
+        return named.empty() ? text : named;
+    }
+
+    /// 0: no such file; 1: the archive's, its name in `held`; 2: a provider's. `bytes` null: only whether it exists.
+    int Find(const char* name, uint32_t flags, std::string* bytes, std::string* held = nullptr)
+    {
+        std::string       asked = Wanted(name);
+        const std::string first = asked;
         if (!(flags & 1) && !t_asking)
         {
             char other[260] = {};
             ++t_asking;
             ++g_inResolver;
             if (const auto resolver = g_resolver.load();
-                resolver && resolver(name, other, sizeof other) && (!InterfaceCode(name) || InterfaceCode(other)))
-                asked = other;
+                resolver && resolver(first.c_str(), other, sizeof other) && (!InterfaceCode(first.c_str()) || InterfaceCode(other)))
+                asked = Wanted(other);
             --g_inResolver;
             Collected c;
             c.asker = g_whoRuns ? g_whoRuns() : 0;
             ++g_inProvider;
-            const auto provider = InterfaceCode(name) || InterfaceCode(asked.c_str()) ? nullptr : g_provider.load();
+            const auto provider = InterfaceCode(first.c_str()) || InterfaceCode(asked.c_str()) ? nullptr : g_provider.load();
             const int  own      = provider ? provider(asked.c_str(), bytes ? &Collect : nullptr, &c) : 0;
             --g_inProvider;
             --t_asking;
@@ -1915,8 +1945,10 @@ namespace
                 return 2;
             }
         }
-        const auto found = g_archive.find(asked);
-        if (found == g_archive.end()) return 0;
+        const uint32_t number = Digits(asked);
+        const auto     found  = g_archive.find(number ? NameOfNumber(number) : asked);
+        if (found == g_archive.end() || g_otherLanguage.contains(found->first)) return 0;
+        if (held) *held = found->first;
         if (bytes) *bytes = found->second;
         return 1;
     }
@@ -1962,7 +1994,18 @@ namespace
         g_reading = false;
         return 1;
     }
-    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver, &SetProvider, &ListArchive };
+    /// Any thread, two at once. Digits: themselves when their file is there. A name: the number of the file of a storage.
+    uint32_t NumberOf(const char* name)
+    {
+        ++g_numberCalls;
+        std::string held;
+        if (const uint32_t digits = Digits(name)) return Find(name, 0, nullptr) ? digits : 0;
+        if (!g_storage || Find(name, 0, nullptr, &held) != 1) return 0;
+        for (const auto& [number, named] : g_numbers)
+            if (named == held) return number;
+        return 0;
+    }
+    ext_files_api g_files = { sizeof(ext_files_api), 2, &ReadArchive, &FileExists, &SetResolver, &SetProvider, &ListArchive, &NumberOf };
 
     // ---- the "progress" table: no window is made, each is a record. Any thread, two at once. ----
 
@@ -7833,6 +7876,8 @@ namespace
 
 #include "tests/ClientStages.hpp"
 
+#include "tests/ClientNumbers.hpp"
+
 #include "tests/ClientAmounts.hpp"
 
 #include "tests/ClientOtherState.hpp"
@@ -7855,7 +7900,7 @@ int main(int argc, char** argv)
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
             "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|hooks|hooks-held|hooks-left|hooks-beside|hooks-before|hooks-below|hooks-guard|hooks-guard-in|hooks-idle|hooks-short|hooks-none|other-state|other-state-older|stages|stages-"
             "creation|stages-blur|stages-blurless|stages-"
-            "older|stages-short|stages-none|"
+            "older|stages-short|stages-none|numbers|numbers-archives|numbers-none|"
             "amounts|amounts-itemless|"
             "amounts-pointless|amounts-short|"
             "amounts-none|given> "
@@ -8042,6 +8087,9 @@ int main(int argc, char** argv)
     else if (mode == "stages-blur") StagesBlur(true);
     else if (mode == "stages-blurless") StagesBlur(false);
     else if (mode == "stages-older") StagesCreation(true);
+    else if (mode == "numbers") Numbers(NumberedBy::Storage);
+    else if (mode == "numbers-archives") Numbers(NumberedBy::Archives);
+    else if (mode == "numbers-none") Numbers(NumberedBy::Nobody);
     else if (mode == "stages-short") StagesNone(true);
     else if (mode == "stages-none") StagesNone(false);
     else if (mode == "amounts") ShownAmounts();

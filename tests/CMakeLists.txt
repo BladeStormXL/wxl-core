@@ -253,7 +253,7 @@ foreach(mode full lines lines-logless lines-tableless world world-closing world-
              sounds sounds-short sounds-none addons addons-older addons-none hooks hooks-held hooks-left hooks-beside hooks-before hooks-below hooks-guard hooks-guard-in hooks-idle
              hooks-short hooks-none other-state other-state-older
              stages stages-creation stages-blur stages-blurless stages-older
-             stages-short stages-none
+             stages-short stages-none numbers numbers-archives numbers-none
              amounts amounts-itemless amounts-pointless amounts-short amounts-none given)
     set(given_extension "${WXL_TEST_EXTENSION}")
     if(mode STREQUAL "looks-given")

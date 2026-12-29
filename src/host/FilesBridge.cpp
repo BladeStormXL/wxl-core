@@ -7,6 +7,9 @@
 //
 // The names of a folder are kept here while the client reads its archives, and told once it is done: the extension may then call
 // what it likes, and read one of the files.
+//
+// The number of a file is the one question of any thread, as it is for the client. A name goes to the client as it was given: whether digits
+// alone are a file by its number is the client's to say.
 
 #include "host/Bridges.hpp"
 
@@ -18,6 +21,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -28,7 +32,7 @@ namespace
     namespace cf     = wxl::host::client::files;
     namespace owners = wxl::runtime::owners;
 
-    DWORD g_thread = 0; ///< the client's main thread; 0 before the archives are open
+    std::atomic<DWORD> g_thread{ 0 }; ///< the client's main thread; 0 before the archives are open
 
     struct Reading
     {
@@ -83,6 +87,12 @@ namespace
         return ReadWith("ReadArchived", name, cf::kArchives, maxSize, sink);
     }
 
+    /// Any thread, also while the client refuses what is for its main thread alone.
+    uint32_t __cdecl Number(const char* name)
+    {
+        return name && *name && g_thread && owners::Running(owners::Current()) ? cf::Number(name) : 0;
+    }
+
     struct Listing
     {
         WXL_FileListFn                           fn;
@@ -114,13 +124,18 @@ namespace wxl::host
     bool PublishFiles()
     {
         if (!client::g_files) return false;
-        // A client that lists no folder: the table ends before List.
-        static WXL_FilesApi table = { offsetof(WXL_FilesApi, List), WXL_FILES_API_VERSION, &Read, nullptr, nullptr };
+        // A client that lists no folder: the table ends before List. One that does not know files by their numbers: before Number.
+        static WXL_FilesApi table = { offsetof(WXL_FilesApi, List), WXL_FILES_API_VERSION, &Read, nullptr, nullptr, nullptr };
         if (cf::HasList())
         {
-            table.structSize   = sizeof table;
+            table.structSize   = offsetof(WXL_FilesApi, Number);
             table.List         = &List;
             table.ReadArchived = &ReadArchived;
+        }
+        if (cf::HasNumber())
+        {
+            table.structSize = sizeof table;
+            table.Number     = &Number;
         }
         runtime::extensions::PublishInterface(WXL_FILES_API_NAME, WXL_FILES_API_VERSION, &table);
         return true;

@@ -118,6 +118,10 @@ namespace
         WXL_HeldSound numbered = 0;
         const WXL_SoundPlay byNumber = { sizeof byNumber, 567, nullptr, 0, 0, 1, 0 };
         CHECK(ask("served-a", [&] { return api.Play(&byNumber, &numbered); }) == WXL_OK && g_tones[numbered].file == "#567");
+        // Digits are a path: they go over as they are.
+        const uint64_t digits = play("served-a", 1, 0, "568");
+        CHECK(digits && g_tones[digits].file == "568" && stop("served-a", digits) == WXL_OK);
+        ToneFrame(); // its end is told while nobody hears
         CHECK(playing("served-a", wind) == 1 && playing("served-b", wind) == 0 && stop("served-b", wind) == WXL_E_DENIED &&
               ask("served-b", [&] { return api.SetVolume(wind, 1); }) == WXL_E_DENIED && g_tones[wind].volume == 0.5f);
         CHECK(ask("served-a", [&] { return api.SetVolume(wind, 0.25f); }) == WXL_OK && g_tones[wind].volume == 0.25f);
