@@ -1,5 +1,5 @@
-# Builds WarcraftXL.dll and wxl-patcher.exe (Win32) with llvm-mingw against wxl-sdk checked out beside them, runs ctest
-# under wine, and publishes both as a release on every push to main. Version: SERIES.<commit count>.
+# Builds WarcraftXL64.dll with llvm-mingw against wxl-sdk checked out beside it, runs ctest under wine, and publishes it
+# as a release on every push to main. Version: SERIES.<commit count>.
 name: Build and Release
 
 on:
@@ -57,9 +57,8 @@ jobs:
 
       - name: Install ninja and wine
         run: |
-          sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build xz-utils wine wine32:i386
+          sudo apt-get install -y --no-install-recommends ninja-build xz-utils wine wine64
 
       - name: Install llvm-mingw
         run: |
@@ -81,14 +80,12 @@ jobs:
       - name: Stage dist/
         run: |
           mkdir -p dist
-          cp build/x86/WarcraftXL.dll build/x86/wxl-patcher.exe dist/
+          cp build/WarcraftXL64.dll dist/
 
       - uses: actions/upload-artifact@v4
         with:
           name: wxl-core-${{ steps.v.outputs.version }}
-          path: |
-            dist/WarcraftXL.dll
-            dist/wxl-patcher.exe
+          path: dist/WarcraftXL64.dll
           if-no-files-found: error
 
   # The tag is made here; one made with GITHUB_TOKEN starts no other run.
@@ -112,8 +109,6 @@ jobs:
           tag_name: v${{ needs.build.outputs.version }}
           name: WarcraftXL v${{ needs.build.outputs.version }}
           body: Built from ${{ github.sha }}
-          files: |
-            WarcraftXL.dll
-            wxl-patcher.exe
+          files: WarcraftXL64.dll
           generate_release_notes: true
           prerelease: false

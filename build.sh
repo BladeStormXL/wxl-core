@@ -1,24 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds WarcraftXL.dll and wxl-patcher.exe for the 32-bit client, or with --arch x64 the WarcraftXL64.dll of a 64-bit
-# client that loads it by itself, with clang for mingw-w64, from Linux or from Git for Windows bash;
-# ./build.sh --help.
+# Builds and tests WarcraftXL64.dll with clang for mingw-w64, from Linux or from Git for Windows bash; ./build.sh --help.
 set -euo pipefail
 
 usage() {
     cat <<'TEXT'
-./build.sh [--arch x86|x64] [--client <dir>] [--sdk <dir>] [--config Release|Debug] [--clean] [--test] [--autopatch]
+./build.sh [--sdk <dir>] [--config Release|Debug] [--clean] [--test]
 
-  --arch       the target: x86 (default), the whole core for the 32-bit client, or x64, WarcraftXL64.dll
-               for a 64-bit client: the common part of the core (wxl-core-common) behind that client's tables; each
-               has its tree, build/<arch>
-  --client     client folder the DLL and the patcher are copied into after each build (kept in the cache)
   --sdk        wxl-sdk working copy; default ../wxl-sdk or ../sdk when present, else the installed package
   --test       runs ctest; the tests are Windows programs, run under wine from Linux and directly on Windows
-  --autopatch  runs wxl-patcher.exe on the client's Wow.exe (through wine from Linux)
 
-Toolchain: $CMAKE_TOOLCHAIN_FILE when set, otherwise the SDK's cmake/toolchain/mingw-i686.cmake for x86 and
-mingw-x86_64.cmake for x64 (clang mingw-w64), from the working copy or the installed package. $LLVM_MINGW_ROOT, when set, names the llvm-mingw folder whose bin is
+Toolchain: $CMAKE_TOOLCHAIN_FILE when set, otherwise the SDK's cmake/toolchain/mingw-x86_64.cmake (clang mingw-w64),
+from the working copy or the installed package. $LLVM_MINGW_ROOT, when set, names the llvm-mingw folder whose bin is
 put first on PATH. On Windows, llvm-mingw and Ninja are also taken from %LOCALAPPDATA%\Programs\llvm-mingw and
 %LOCALAPPDATA%\Programs\ninja when they are not named or on PATH.
 TEXT
@@ -31,25 +24,19 @@ case "$(uname -s)" in MINGW*|MSYS*) windows=1; list_separator=';' ;; esac
 native() { if [[ $windows -eq 1 ]]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 
 root="$(native "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
-arch="x86"
 config="Release"
-client=""
 sdk=""
 clean=0
 test=0
-autopatch=0
 reconfigure=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --arch)      arch="$2"; shift 2 ;;
-        --client)    client="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
-        --sdk)       sdk="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
-        --config)    config="$2"; shift 2 ;;
-        --clean)     clean=1; shift ;;
-        --test)      test=1; shift ;;
-        --autopatch) autopatch=1; shift ;;
-        -h|--help)   usage; exit 0 ;;
+        --sdk)     sdk="$(native "$(cd "$2" && pwd)")"; reconfigure=1; shift 2 ;;
+        --config)  config="$2"; shift 2 ;;
+        --clean)   clean=1; shift ;;
+        --test)    test=1; shift ;;
+        -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
@@ -69,15 +56,8 @@ if [[ -n "${LLVM_MINGW_ROOT:-}" ]]; then
     PATH="$LLVM_MINGW_ROOT/bin:$PATH"
 fi
 
-case "$arch" in
-    x86) toolchain_file="mingw-i686.cmake" ;;
-    x64) toolchain_file="mingw-x86_64.cmake" ;;
-    *) echo "unknown --arch '$arch': x86 or x64" >&2; exit 2 ;;
-esac
-build_dir="$root/build/$arch"
-if [[ $arch != x86 && $autopatch -eq 1 ]]; then
-    echo "--autopatch patches the 32-bit client: it goes with --arch x86." >&2; exit 2
-fi
+build_dir="$root/build"
+toolchain_file="mingw-x86_64.cmake"
 
 if [[ -z "$sdk" ]]; then
     for name in wxl-sdk sdk; do
@@ -109,7 +89,6 @@ if [[ $clean -eq 1 || $reconfigure -eq 1 || ! -f "$build_dir/CMakeCache.txt" ]];
     cmake -S "$root" -B "$build_dir" -G Ninja \
         -DCMAKE_BUILD_TYPE="$config" \
         -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
-        ${client:+-DCLIENT_PATH="$client"} \
         ${sdk:+-DWXL_SDK_DIR="$sdk"}
 fi
 cmake --build "$build_dir" --parallel
@@ -120,15 +99,4 @@ if [[ $test -eq 1 ]]; then
         (wineserver -p30 >/dev/null 2>&1 &)
     fi
     ctest --test-dir "$build_dir" --output-on-failure
-fi
-
-if [[ $autopatch -eq 1 ]]; then
-    client="$(sed -n 's/^CLIENT_PATH:PATH=//p' "$build_dir/CMakeCache.txt" | head -1)"
-    [[ -f "$client/Wow.exe" ]] || { echo "No Wow.exe in the client folder '$client' (--client)." >&2; exit 1; }
-    if [[ $windows -eq 1 ]]; then
-        "$build_dir/wxl-patcher.exe" "$client/Wow.exe"
-        exit
-    fi
-    command -v wine >/dev/null || { echo "wine runs wxl-patcher.exe from Linux; it is not installed." >&2; exit 1; }
-    wine "$build_dir/wxl-patcher.exe" "$client/Wow.exe"
 fi

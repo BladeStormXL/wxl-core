@@ -5,26 +5,26 @@
 [![License](https://img.shields.io/badge/license-GPLv3-d49a45?style=flat-square&labelColor=0a0a0a)](LICENSE)
 [![Client](https://img.shields.io/badge/client-3.3.5a%20·%2012340-c9ccd1?style=flat-square&labelColor=0a0a0a)](#build-and-test)
 [![SDK](https://img.shields.io/badge/SDK-1.2-d49a45?style=flat-square&labelColor=0a0a0a)](https://github.com/WarcraftXL/wxl-sdk)
-[![Platform](https://img.shields.io/badge/platform-Win32-c9ccd1?style=flat-square&labelColor=0a0a0a)](#build-and-test)
+[![Platform](https://img.shields.io/badge/platform-Win64-c9ccd1?style=flat-square&labelColor=0a0a0a)](#build-and-test)
 
 </div>
 
 # WarcraftXL core
 
-WarcraftXL core is the runtime (`WarcraftXL.dll`) that the 3.3.5a client loads to run extensions, and the patcher (`wxl-patcher.exe`) that makes it load it.
+WarcraftXL core is the runtime (`WarcraftXL64.dll`) that a 64-bit client of the 3.3.5a game loads to run extensions. The client loads
+the DLL by itself and gives it its tables (`src/host`); no code of the client is changed.
 
 ## Build and test
 
 With clang for mingw-w64 (llvm-mingw) and Ninja, from Linux (tests under wine) or from Git for Windows bash:
 
 ```sh
-./build.sh [--sdk ../wxl-sdk] [--client <client>] [--test] [--autopatch]
+./build.sh [--sdk ../wxl-sdk] [--test]
 ```
 
-The part of the core that holds no client address (the log, the event bus, the guard, the loader, the services, the
-settings) is a static library, `wxl-core-common`. `./build.sh --arch x64 --test` builds it with
-`WarcraftXL64.dll`, the core for a 64-bit client that loads that DLL by itself and gives it its tables (`src/host`): the
-extensions load at the same stages and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
+The DLL is in `build`. The log, the event bus, the guard, the loader, the services and the settings are a static library,
+`wxl-core-common`, which another host may link by itself. Over the tables of the client, the
+extensions load at three stages of its start and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
 `OnWorldLeave`, through `wxl.ecs` a table each of the client's world of entities, and through `wxl.storage` redirects
 and providers of the files the client opens, without transforms, through `wxl.progress` the progress window of
 the client, through `wxl.xml` the words of the interface files, when the client tells each level it loads, and the files
@@ -55,12 +55,10 @@ knows of itself, with the places shared by all, and those an extension names blu
 made is one too, with the background and the character the client has there.
 `wxl.amounts` multiplies the numbers the client shows by a factor for each kind, and lets an extension write the names of enchantments
 and change the points in the texts of spells.
-The hooks, the patches and
-everything under `src/client` stay the 32-bit client's.
 
 ## The log
 
-The type of the build says which lines the 64-bit core has: all of them in Debug; the errors alone in Release and in every type that
+The type of the build says which lines the core has: all of them in Debug; the errors alone in Release and in every type that
 defines `NDEBUG`. `-DWXL_LOG_VERBOSE=ON` or `OFF` says otherwise, for the core as for an extension (see the SDK's README).
 
 - With every line, the core writes `Logs\wxl-core64.log`, the lines of the extensions and those of the client's tables of entities in it.
@@ -69,8 +67,6 @@ defines `NDEBUG`. `-DWXL_LOG_VERBOSE=ON` or `OFF` says otherwise, for the core a
   also when that extension was built with every line. An error the client cannot take (its table is not open yet or closed already, or
   has no log) opens `Logs\wxl-core64.log`, which is not made otherwise.
 - `WXL_LOG_LEVEL` chooses among the lines a build has. It does not bring back those that were not compiled.
-
-The core of the 32-bit client keeps its file, `Logs\wxl-core.log`, and every line, in any build.
 
 Documentation: wxl_docs/core
 
