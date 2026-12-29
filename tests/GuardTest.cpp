@@ -73,6 +73,17 @@ int main(int argc, char** argv)
         for (const int which : { 0, 1, 2 }) run(which);
         CHECK(said::detail::g_failing.empty() && owners::RunningHandler() == owners::Handler{});
 
+        // One that runs inside another is over when it returns, while the other goes on: it fails, runs well, and fails again.
+        owners::Run(one, "around", [] {
+            const auto again = [](bool failsNow) {
+                lines = 0, fails = failsNow;
+                owners::Run(one, "a handler", [] { if (fails) lines += said::FirstAsked("words") != nullptr; }, { &mine[0] });
+                return lines;
+            };
+            CHECK(again(true) == 1 && again(false) == 0 && again(true) == 1 && again(true) == 0 && again(false) == 0);
+        }, { &mine[1] });
+        CHECK(said::detail::g_failing.empty());
+
         // One that runs inside itself, there straight away or through another, is one run: whichever of the two asks in vain.
         static int  failing = 0; ///< 1 the outer, 2 the inner
         static auto ask     = [](int run) { if (failing == run) lines += said::FirstAsked("words") != nullptr; };
