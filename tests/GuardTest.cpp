@@ -123,9 +123,30 @@ int main(int argc, char** argv)
         CHECK(!frame(false, true) && frame(true, false) && !frame(true, false) && !frame(false, true));
         said::Frame();
         CHECK(said::detail::g_failing.empty());
+        // One that asks for nothing for a while is forgotten; not one that goes on failing, nor what a handler asked.
+        const auto frames = [](uint32_t count) {
+            while (count--) said::Frame();
+            return said::detail::g_failing.size();
+        };
+        constexpr uint32_t kQuiet = said::detail::kQuiet;
+        CHECK(said::FirstAsked("words") && frames(kQuiet) == 1 && !said::FirstAsked("words") && frames(kQuiet) == 1 && frames(1) == 0);
+        CHECK(said::FirstAsked("words") && frames(1) == 1);
+
+        // Nothing is kept of one that stops, whether a hook or a handler of it asked.
+        said::Open();
+        owners::HasCode(bare, nullptr); // `one` has its code in the same program
+        fails = true;
+        CHECK(run(0) == 2 && said::detail::g_failing.size() == 3 && frames(kQuiet) == 2);
+        owners::HasCode(bare, GetModuleHandleA(nullptr));
+        CHECK(said::FirstAsked("words") && said::detail::g_failing.size() == 3);
+        owners::Disable(bare, "the test ends it");
         owners::HasCode(bare, nullptr);
+        CHECK(said::detail::g_failing.size() == 2 && run(0) == 0);
+        owners::Disable(one, "the test ends it");
+        CHECK(said::detail::g_failing.empty());
 
         // Looked for in what the innermost Call runs, and with none open on the whole stack, however deep: a thread begins in that DLL.
+        static const auto last  = owners::Add("last");
         const owners::Id  below = owners::Add("below");
         static owners::Id inside, further;
         static const auto deep = [](auto& self, int left) -> owners::Id {
@@ -135,9 +156,9 @@ int main(int argc, char** argv)
         };
         owners::HasCode(below, GetModuleHandleA("ntdll.dll"));
         CHECK(owners::OnStack().owner == below && deep(deep, 40) == below);
-        owners::Run(one, "a call", [] {
+        owners::Run(last, "a call", [] {
             inside = owners::OnStack().owner;
-            owners::Run(one, "another", [] {});
+            owners::Run(last, "another", [] {});
             further = deep(deep, 40);
         });
         CHECK(inside == owners::kCore && further == owners::kCore && owners::OnStack().owner == below);

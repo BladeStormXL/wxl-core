@@ -180,6 +180,7 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     wxl::runtime::iface::MainThread();
     wxl::runtime::owners::MainThread();
     ext::Install();
+    wxl::host::said::Open();
     Missing(wxl::host::PublishLua(), "wxl.lua", "the \"lua\" or the \"interface\" table");
     Missing(wxl::host::PublishInterface(), "wxl.interface", "the \"interface\" or the \"lua\" table");
     Missing(wxl::host::PublishLuaValues(), "wxl.lua-values", "the \"lua\" table");

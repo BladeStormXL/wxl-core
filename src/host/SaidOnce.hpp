@@ -2,9 +2,10 @@
 // A script error of an extension is an error of the log in every build, said once: a handler that is called each frame and fails each
 // time has one line, until it goes well again. A handler that runs inside itself is one run, the outermost.
 //
-// A function of an extension in the place of one of the client is called by the client, and no Call of its own is around it: who asks is then told by
-// the code on the stack, and what asked is the function the client entered. Nothing tells where its run ends, so a frame stands for one: it
-// is said again once a frame has passed in which it asked and nothing of it failed.
+// A function of an extension in the place of one of the client is called by the client, and no Call of its own is around it: who asks is
+// then told by the code on the stack, and what asked is the function the client entered. Nothing tells where its run ends, so a frame stands
+// for one: it is said again once a frame has passed in which it asked and nothing of it failed, or once it has asked for nothing for a good
+// while. Nothing is kept of an extension that has stopped.
 
 #pragma once
 
@@ -39,11 +40,13 @@ namespace wxl::host::said
             bool                now   = false; ///< in the run of that handler that goes on, or in this frame
             bool                bare  = false; ///< by the code of an extension that no Call of its own is around: told by frames
             bool                well  = false; ///< `bare`: something it asked for was done in this frame
+            uint32_t            quiet = 0;     ///< `bare`: the frames since it asked last
 
             bool Is(const Handler& h) const { return owner == h.owner && fn == h.fn && user == h.user && what == h.what; }
         };
         inline std::vector<Failing> g_failing;
         constexpr size_t            kMost = 256; ///< then the oldest is forgotten, and may be said again
+        constexpr uint32_t          kQuiet = 600; ///< frames without a word from a hook until it is forgotten: while it is not, Answered looks
     }
 
     /// It failed: whether that is to be said. Main thread, as Well.
@@ -129,7 +132,17 @@ namespace wxl::host::said
         std::erase_if(detail::g_failing, [](auto& one) {
             if (!one.bare) return false;
             const bool failed = std::exchange(one.now, false), well = std::exchange(one.well, false);
-            return well && !failed;
+            one.quiet = failed ? 0 : one.quiet + 1;
+            return !failed && (well || one.quiet >= detail::kQuiet);
+        });
+    }
+
+    /// Once, before any extension: what is kept of one goes with it.
+    inline void Open()
+    {
+        runtime::owners::OnDisable("errors", [](runtime::owners::Id owner) {
+            std::erase_if(detail::g_failing, [owner](const auto& one) { return one.owner == owner; });
+            return 0u; // nothing that it held
         });
     }
 }
