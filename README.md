@@ -57,8 +57,10 @@ made is one too, with the background and the character the client has there.
 and change the points in the texts of spells.
 `wxl.hooks` puts a function of an extension in the place of one of the client, by its name, when the extension's `wxl.json` has
 `"permissions": { "low_level": true }`. The client has the places for it and says which functions can be hooked. The core gives it a small piece of code of its
-own for each hook, which goes on to the extension's: so an extension that is disabled is shut out at once, on any thread, and its DLL is
-freed only when no thread is in its code any more. One that does not come out within a second stays loaded, with an error.
+own for each hook, which goes on to the extension's: so an extension that is disabled is shut out at once, on any thread. When the client
+closes, the hooks of all the extensions are taken away before the first of them stops, and the calls that still run are waited for, a
+second at most. A thread that is still in one then may go on into any extension: each stops all the same (`WXL_Stop`), but no DLL is freed,
+and the log has an error for the one the thread is in.
 
 ## The log
 

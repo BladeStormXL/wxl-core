@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Whether a thread runs the code of a DLL that is about to go, or will come back to it.
+// Which of the DLLs that are about to go a thread runs, or will come back to.
 //
 // The calling thread is walked frame by frame, by the tables of the code. Another thread is stopped for the time its stack is copied, and the
 // copy is looked at once it runs again: nothing that takes a lock is done while it stands, for it may hold that very lock. A copy cannot be
@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -121,57 +122,71 @@ namespace wxl::host::still
             }
         };
 
-        /// Whether `dll` started the thread of this stack.
-        inline bool StartedBy(const Copy& stack, const Module& dll)
+        /// The module that started the thread of this stack; null when none is found.
+        inline HMODULE Starter(const Copy& stack)
         {
             for (size_t i = stack.count; i-- > 0;)
             {
                 const HMODULE module = stack.words[i] > 0xFFFF ? ModuleOf(stack.words[i]) : nullptr;
                 if (!module || OfWindows(module)) continue;
-                if (Module(module).Returns(stack.words[i])) return dll.Is(module);
+                if (Module(module).Returns(stack.words[i])) return module;
             }
-            return false;
-        }
-
-        inline bool RunsHere(const Module& dll)
-        {
-            static void* frames[2048];
-            const USHORT count = RtlCaptureStackBackTrace(0, 2048, frames, nullptr);
-            for (USHORT i = 0; i < count; ++i)
-                if (dll.Holds(reinterpret_cast<uint64_t>(frames[i]))) return true;
-            return false;
+            return nullptr;
         }
     }
 
-    /// `also(address)`: other code that counts as the DLL's, where a thread stands.
-    inline bool Runs(const Module& dll, bool (*also)(uint64_t address))
+    /// Those of `dlls` that something runs, by their place among them.
+    using Which = std::vector<bool>;
+    inline bool Any(const Which& which) { return std::find(which.begin(), which.end(), true) != which.end(); }
+
+    /// Those the calling thread is in, or comes back to.
+    inline Which Here(const std::vector<Module>& dlls)
     {
-        if (detail::RunsHere(dll)) return true;
+        static void* frames[2048];
+        const USHORT count = RtlCaptureStackBackTrace(0, 2048, frames, nullptr);
+        Which        which(dlls.size(), false);
+        for (size_t d = 0; d < dlls.size(); ++d)
+            for (USHORT i = 0; i < count && !which[d]; ++i) which[d] = dlls[d].Holds(reinterpret_cast<uint64_t>(frames[i]));
+        return which;
+    }
+
+    /// Those another thread is in, or comes back to. `also(address)`: other code where a thread stands that may go on into any of them.
+    /// All of them for a thread that cannot be read.
+    inline Which Elsewhere(const std::vector<Module>& dlls, bool (*also)(uint64_t address))
+    {
+        const Which  all(dlls.size(), true);
         const HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (threads == INVALID_HANDLE_VALUE) return true;
+        if (threads == INVALID_HANDLE_VALUE) return all;
+        Which         which(dlls.size(), false);
         detail::Copy  stack;
         THREADENTRY32 one{};
         one.dwSize = sizeof one;
-        bool runs  = false;
-        for (BOOL more = Thread32First(threads, &one); more && !runs; more = Thread32Next(threads, &one))
+        for (BOOL more = Thread32First(threads, &one); more; more = Thread32Next(threads, &one))
         {
             if (one.th32OwnerProcessID != GetCurrentProcessId() || one.th32ThreadID == GetCurrentThreadId()) continue;
             const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | SYNCHRONIZE, FALSE, one.th32ThreadID);
             if (!thread)
             {
-                runs = GetLastError() != ERROR_INVALID_PARAMETER; // that one has ended since
-                continue;
+                if (GetLastError() == ERROR_INVALID_PARAMETER) continue; // that one has ended since
+                which = all;
+                break;
             }
-            if (stack.Take(thread))
-            {
-                runs = dll.Holds(stack.at) || also(stack.at);
-                for (size_t i = 0; i < stack.count && !runs; ++i) runs = dll.Returns(stack.words[i]);
-                if (runs && !also(stack.at)) runs = !detail::StartedBy(stack, dll);
-            }
-            else runs = WaitForSingleObject(thread, 0) != WAIT_OBJECT_0; // one that cannot be read counts, unless it has ended
+            const bool taken = stack.Take(thread), ended = !taken && WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
             CloseHandle(thread);
+            if (ended) continue;
+            if (!taken || also(stack.at))
+            {
+                which = all;
+                break;
+            }
+            for (size_t d = 0; d < dlls.size(); ++d)
+            {
+                bool runs = dlls[d].Holds(stack.at);
+                for (size_t i = 0; i < stack.count && !runs; ++i) runs = dlls[d].Returns(stack.words[i]);
+                if (runs && !dlls[d].Is(detail::Starter(stack))) which[d] = true;
+            }
         }
         CloseHandle(threads);
-        return runs;
+        return which;
     }
 }

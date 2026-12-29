@@ -134,6 +134,7 @@ namespace wxl::runtime::loader
 
         out.module = module;
         out.load   = load;
+        out.stop   = Export<WXL_StopFn>(module, "WXL_Stop");
         out.info   = info;
         out.name   = name;
         out.version = m.version;

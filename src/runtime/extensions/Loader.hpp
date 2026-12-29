@@ -29,6 +29,7 @@ namespace wxl::runtime::loader
     struct Opened
     {
         HMODULE               module = nullptr;
+        WXL_StopFn            stop   = nullptr; ///< null for one without WXL_Stop
         WXL_LoadFn            load   = nullptr;
         const WXL_PluginInfo* info   = nullptr;
         const char*           name   = nullptr;   ///< info->name, or the folder name

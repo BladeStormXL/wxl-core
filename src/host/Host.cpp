@@ -62,8 +62,9 @@ namespace
     /// extensions go while the client's tables still answer, then the tables are let go: the services answer that
     /// they are not available and nothing of the client behind `get` is read again. An extension's table of entities
     /// is closed as its DLL goes, before the host's own: the leaves the client still tells reach no extension. Once.
-    /// The client's other threads are out of every extension before the first DLL goes: the resolver and the provider
-    /// are taken back first.
+    /// The client's other threads are kept out of every extension before the first DLL goes: the resolver and the provider are taken back
+    /// first, then the hooks of all the extensions. A call in a hook that began before is waited for, a second at most; one that lasts
+    /// longer, or that stands on this very thread, leaves the DLLs where they are, and the extensions stop without that (HooksBridge.cpp).
     void Unload()
     {
         if (g_unloaded) return;
@@ -150,6 +151,7 @@ namespace
             wxl::host::SoundsFrame();
             wxl::host::AddonsFrame();
             wxl::host::StagesFrame();
+            wxl::host::HooksFrame();
             LARGE_INTEGER now, frequency;
             QueryPerformanceCounter(&now);
             QueryPerformanceFrequency(&frequency);

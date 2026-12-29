@@ -42,6 +42,7 @@ namespace
     HANDLE           inside = nullptr, go = nullptr;
     int*             stopped = nullptr; ///< of the test: what an Attach in OnStop answered
     HANDLE           ends = nullptr, ended = nullptr; ///< of a thread of this extension, which waits in its code until it stops
+    void (*meanwhile)() = nullptr;                    ///< of the test: what the hook does before it goes on
 
     template <class F>
     int Do(F f)
@@ -86,6 +87,61 @@ extern "C"
                 WaitForSingleObject(go, 20000);
                 return held.Next(x) + 1;
             }).Code();
+        });
+    }
+    /// Stands for a function of a service of this extension, which another one calls from its hook.
+    WXL_EXPORT __attribute__((noinline)) int Test_Service(HANDLE entered, HANDLE released)
+    {
+        static volatile int served = 0;
+        if (entered) SetEvent(entered);
+        if (released) WaitForSingleObject(released, 20000);
+        served = served + 1;
+        return served;
+    }
+    /// A hook that calls the service of hooked-f, and waits there or, `before`, on its way to it.
+    WXL_EXPORT int Test_HeldThrough(HANDLE entered, HANDLE released, int before)
+    {
+        static int (*service)(HANDLE, HANDLE);
+        static bool first;
+        service = reinterpret_cast<int (*)(HANDLE, HANDLE)>(GetProcAddress(GetModuleHandleA("hooked-f.dll"), "Test_Service"));
+        inside = entered, go = released, first = before != 0;
+        return Do([] {
+            return held.Attach([](int x) {
+                if (!first) return held.Next(x) + service(inside, go);
+                SetEvent(inside);
+                WaitForSingleObject(go, 20000);
+                return held.Next(x) + service(nullptr, nullptr);
+            }).Code();
+        });
+    }
+    /// A hook that has the test do something, and goes on.
+    WXL_EXPORT int Test_Meanwhile(void (*what)())
+    {
+        meanwhile = what;
+        return Do([] { return held.Attach([](int x) { return meanwhile(), held.Next(x) + 1; }).Code(); });
+    }
+    /// A hook that guards its own work, which faults the first time.
+    WXL_EXPORT int Test_Careful()
+    {
+        return Do([] {
+            return held.Attach([](int x) {
+                const bool fine = Guarded([] { *static_cast<volatile int*>(nullptr) = 1; });
+                return held.Next(x) + (fine ? 0 : 1000);
+            }).Code();
+        });
+    }
+    /// A Hook that ends while it is on.
+    WXL_EXPORT int Test_Short(int mark, void (*what)())
+    {
+        static std::atomic<int> added;
+        static Hook<hooks::Plain>* one;
+        added = mark;
+        return Do([what] {
+            Hook<hooks::Plain> shorter;
+            one = &shorter;
+            const int why = static_cast<int>(shorter.Attach([](int x) { return one->Next(x) + added; }).Code());
+            what();
+            return why;
         });
     }
     WXL_EXPORT int  Test_Off() { return Do([] { return plain.Detach(), plain ? 1 : 0; }); }

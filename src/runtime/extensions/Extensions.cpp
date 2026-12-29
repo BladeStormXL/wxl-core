@@ -29,6 +29,7 @@ namespace wxl::runtime::extensions
         {
             owners::Id owner;
             HMODULE    module;
+            WXL_StopFn stop;
         };
         std::vector<Loaded> g_modules;
 
@@ -47,7 +48,7 @@ namespace wxl::runtime::extensions
             }
             if (ext.lowLevel) owners::GrantLowLevel(id);
             if (g_host.extensionLoading) g_host.extensionLoading();
-            g_modules.push_back(Loaded{ id, ext.module });
+            g_modules.push_back(Loaded{ id, ext.module, ext.stop });
             int loaded = 0;
             if (!owners::Run(id, "WXL_Load", [&] { loaded = ext.load(&Api()); })) return false;
             if (!loaded)
@@ -147,20 +148,28 @@ namespace wxl::runtime::extensions
 
     uint32_t Unload()
     {
-        uint32_t freed = 0;
+        uint32_t           freed = 0;
+        std::vector<void*> modules, busy;
+        for (const Loaded& one : g_modules) modules.push_back(one.module);
+        if (g_host.extensionsLeaving) busy = g_host.extensionsLeaving(modules);
         while (!g_modules.empty())
         {
-            // The DLL's own end (its static objects, where an extension stops) runs inside FreeLibrary: as its code, still
-            // running for the core, so the services answer it as before.
-            HMODULE          module = g_modules.back().module;
-            const owners::Id owner  = g_modules.back().owner;
+            const auto [owner, module, stop] = g_modules.back();
             g_modules.pop_back();
-            if (g_host.extensionLeaving && !g_host.extensionLeaving(owner, module))
+            const bool runs = std::find(busy.begin(), busy.end(), module) != busy.end();
+            if (runs || (!busy.empty() && stop))
             {
-                WLOG_ERROR("extensions: '%s' is not unloaded, nor told to stop: its code still runs", owners::Name(owner));
+                // It stops all the same, or what it saves then is lost. Its static objects are left, for the code that still runs.
+                if (stop) owners::CallLast(owner, "WXL_Stop", [](void* p) { (*static_cast<const WXL_StopFn*>(p))(); }, const_cast<WXL_StopFn*>(&stop));
+                if (runs)
+                    WLOG_ERROR("extensions: '%s' is not unloaded%s: a thread is still in its code", owners::Name(owner),
+                               stop ? "" : ", nor told to stop");
+                else WLOG_INFO("extensions: '%s' stops and stays loaded: a thread that is in the code of another may come to its", owners::Name(owner));
                 owners::Retire(owner);
                 continue;
             }
+            // The DLL's own end (its static objects, where an extension stops) runs inside FreeLibrary: as its code, still
+            // running for the core, so the services answer it as before.
             // Always made, under the guard: an extension disabled a moment ago on another thread goes too.
             struct Freeing
             {

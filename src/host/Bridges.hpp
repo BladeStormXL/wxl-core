@@ -116,6 +116,8 @@ namespace wxl::host
 
     /// wxl.hooks: over the "hooks" table. Before the first extension loads.
     bool PublishHooks();
+    /// Once in a frame, outside of any call of the client: the hooks that were given back where the client could not be told go from it.
+    void HooksFrame();
     /// Every call is refused from here on. After the extensions are unloaded: those still on go on without them.
     void WithdrawHooks();
 

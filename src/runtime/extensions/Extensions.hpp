@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace wxl::runtime::extensions
 {
@@ -19,9 +20,9 @@ namespace wxl::runtime::extensions
         void (*stageLoaded)(bool last) = nullptr;
         /// OnExtensionsLoaded has been raised: the load is over.
         void (*loadDone)() = nullptr;
-        /// Just before the DLL of an extension is freed, where it stops. False: code of it still runs or will, so it is not freed, nor
-        /// stopped, and stays where it is until the process ends.
-        bool (*extensionLeaving)(uint32_t owner, void* module) = nullptr;
+        /// Before the first of the extensions stops, every DLL there: which of `modules`, those of the extensions, a thread still runs and
+        /// will not have left. With one, no DLL is freed that can be told to stop otherwise: that thread may go on into any of them.
+        std::vector<void*> (*extensionsLeaving)(const std::vector<void*>& modules) = nullptr;
     };
 
     /// Names the host's part; before the first stage.

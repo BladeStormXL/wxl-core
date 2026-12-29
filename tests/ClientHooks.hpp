@@ -98,6 +98,7 @@ namespace
         if (why != 1) return why;
         // At its closing the client looks into the module of each hook, which may be gone: it is given none.
         CHECK(OfNoModule(mine) && who && next && hook);
+        CHECK(next && *next); // the way on is never null, also before it is written below
         Placed& p  = *PlacedOf(name, signature);
         auto    at = p.on.begin();
         while (at != p.on.end() && at->order < order) ++at;
@@ -158,6 +159,15 @@ namespace
         WXL_HookFunction said{};
         CHECK(!api.Describe("Client::Plain", 0, &said) && !api.Describe("Client::Plain", 0, nullptr));
         said.structSize = sizeof said;
+        // One of a newer SDK is longer: what this core does not know is 0, and its own size is left to the caller.
+        struct
+        {
+            WXL_HookFunction known;
+            uint64_t         more, beyond;
+        } longer{};
+        longer.known.structSize = sizeof longer.known + 8, longer.more = longer.beyond = 5;
+        CHECK(api.Describe("Client::Plain", 0, &longer.known) && longer.known.structSize == sizeof longer.known + 8 && longer.known.code &&
+              longer.more == 0 && longer.beyond == 5);
         CHECK(!api.Describe(nullptr, 0, &said) && !api.Describe("Client::Plain", 2, &said) && api.Describe("Client::Plain", 1, &said));
         CHECK(said.signature == 0x13 && said.layout == 0x23 && said.line == 7 && said.state == WXL_HOOK_CAN && !said.hooks && said.code &&
               !std::strcmp(said.name, "Client::Plain") && !std::strcmp(said.text, "int (int)") && !std::strcmp(said.file, "Client.cpp"));
@@ -208,6 +218,23 @@ namespace
         CHECK(api.Attach(&request, &number, &next) == WXL_HOOK_ARGUMENT);
         CHECK(!api.Detach(99, PlacedOf("Client::Plain", 0x11)->on[0].number) && !api.Detach(1, 0) && Plain(0) == 123);
 
+        // ---- given back on another thread: off at once, from the client at the next frame, and never on twice ----
+        CHECK(OnThread([] { CHECK(Export<int (*)()>("hooked-a", "Test_Off")() == 0 && Plain(0) == 23); }));
+        CHECK(WhoIsOn() == "hooked-a hooked-e hooked-b hooked-c " && Plain(0) == 23);
+        CHECK(HookPlain("hooked-a", -7, 1) == WXL_HOOK_CAN && Plain(0) == 123 && PlacedOf("Client::Plain", 0x11)->on.size() == 5);
+        Frames(1);
+        CHECK(WhoIsOn() == "hooked-a hooked-e hooked-b hooked-c " && Plain(0) == 123);
+        // One that is being put on is given back meanwhile: it does not stay.
+        CHECK(Export<int (*)()>("hooked-a", "Test_Off")() == 0 && Plain(0) == 23);
+        g_whileAttaching = [] { CHECK(OnThread([] { CHECK(Export<int (*)()>("hooked-a", "Test_Off")() == 0); })); };
+        CHECK(HookPlain("hooked-a", -7, 1) == WXL_HOOK_CAN && Plain(0) == 23 && WhoIsOn() == "hooked-e hooked-b hooked-c ");
+        g_whileAttaching = [] { CHECK(Export<int (*)()>("hooked-a", "Test_Off")() == 0); };
+        CHECK(HookPlain("hooked-a", -7, 1) == WXL_HOOK_CAN && Plain(0) == 23 && WhoIsOn() == "hooked-e hooked-b hooked-c ");
+        // A Hook ends with its object, on whatever thread.
+        const auto shorter = Export<int (*)(int, void (*)())>("hooked-a", "Test_Short");
+        CHECK(shorter(5, [] { CHECK(Plain(0) == 28); }) == WXL_HOOK_CAN && Plain(0) == 23 && WhoIsOn() == "hooked-e hooked-b hooked-c ");
+        CHECK(HookPlain("hooked-a", -7, 1) == WXL_HOOK_CAN && Plain(0) == 123);
+
         // ---- a fault stops an extension: its hooks are off with it ----
         Export<void (*)()>("hooked-b", "Test_Fault")();
         CHECK(Has(LineWith("extensions: 'hooked-b' is disabled"), "1 hooks") && Plain(0) == 13 && WhoIsOn() == "hooked-a hooked-e hooked-c ");
@@ -249,7 +276,8 @@ namespace
         CHECK(Plain(0) == 0 && reinterpret_cast<int (*)(int)>(gate)(4) == 4); // the gates outlive the core
     }
 
-    /// The client closes while another thread is inside a hook: `returns`, and the DLL goes after it; or it does not in time, and stays.
+    /// The client closes while another thread is inside a hook: `returns`, and the DLL goes after it; or it does not in time, and every DLL
+    /// stays, each extension stopped all the same.
     void HooksHeld(bool returns)
     {
         Serve("hooks", g_hooksApi);
@@ -277,8 +305,8 @@ namespace
             CHECK(!Logged("is not unloaded"));
             releases.join();
         }
-        else CHECK(said == 0 && stopped == -1 && GetModuleHandleA("hooked-b.dll") && Logged("extensions: 'hooked-b' is not unloaded, nor told to stop: its code still runs"));
-        CHECK(!GetModuleHandleA("hooked-a.dll"));
+        else CHECK(said == 0 && stopped == WXL_HOOK_NOT_NOW && GetModuleHandleA("hooked-b.dll") && Count("extensions: 'hooked-b' is not unloaded: a thread is still in its code") == 1);
+        CHECK((GetModuleHandleA("hooked-a.dll") != nullptr) == !returns && !Logged("'hooked-a' is not unloaded"));
         PoisonTables();
         g_stop();
         CHECK(FreeLibrary(g_dll) && (GetModuleHandleA("WarcraftXL64.dll") != nullptr) == !returns);
@@ -286,6 +314,136 @@ namespace
         caller.join();
         CHECK(said == 102 && g_trapped == 0);
         CloseHandle(entered), CloseHandle(go);
+    }
+
+    /// A hook of one extension is in a service of another, or on its way there, on another thread: that one is disabled, then the client
+    /// closes. All of their code stays, and both are stopped.
+    void HooksBeside(bool before)
+    {
+        Serve("hooks", g_hooksApi);
+        PlaceFunctions();
+        for (const char* name : { "hooked-a", "hooked-b", "hooked-f" }) StageHooked(name);
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        const HANDLE entered = CreateEventA(nullptr, TRUE, FALSE, nullptr), go = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        CHECK(Export<int (*)(HANDLE, HANDLE, int)>("hooked-b", "Test_HeldThrough")(entered, go, before) == WXL_HOOK_CAN);
+        int stopped[3] = { -1, -1, -1 };
+        const char* const names[] = { "hooked-a", "hooked-b", "hooked-f" };
+        for (int i = 0; i < 3; ++i) Export<void (*)(int*)>(names[i], "Test_Stopped")(&stopped[i]);
+        std::atomic<int> said{ 0 };
+        std::thread      caller([&] { said = Held(1); });
+        CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
+        // During the game nothing is freed.
+        Export<void (*)()>("hooked-a", "Test_Fault")();
+        Frames(1);
+        CHECK(GetModuleHandleA("hooked-a.dll") && GetModuleHandleA("hooked-f.dll") && Logged("extensions: 'hooked-a' is disabled"));
+
+        const ULONGLONG since = GetTickCount64();
+        g_stage(3);
+        const ULONGLONG took = GetTickCount64() - since;
+        CHECK(took >= 900 && took < 2500); // once for all
+        CHECK(stopped[0] == -1 && stopped[1] == WXL_HOOK_NOT_NOW && stopped[2] == WXL_HOOK_NOT_NOW); // a disabled one is told nothing
+        for (const char* name : names) CHECK(GetModuleHandleA((std::string(name) + ".dll").c_str()));
+        CHECK(Logged("extensions: 'hooked-b' is not unloaded: a thread is still in its code"));
+        PoisonTables();
+        g_stop();
+        CHECK(FreeLibrary(g_dll) && GetModuleHandleA("WarcraftXL64.dll"));
+        SetEvent(go);
+        caller.join();
+        CHECK(said == 102 && g_trapped == 0);
+        CloseHandle(entered), CloseHandle(go);
+    }
+
+    /// The client closes from inside a hook, on the main thread: nobody waits for that one, and its code is there when it goes on.
+    void HooksBelow()
+    {
+        Serve("hooks", g_hooksApi);
+        PlaceFunctions();
+        for (const char* name : { "hooked-a", "hooked-b" }) StageHooked(name);
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Export<int (*)(void (*)())>("hooked-b", "Test_Meanwhile")([] { g_stage(3); }) == WXL_HOOK_CAN);
+        int stopped[2] = { -1, -1 };
+        Export<void (*)(int*)>("hooked-a", "Test_Stopped")(&stopped[0]);
+        Export<void (*)(int*)>("hooked-b", "Test_Stopped")(&stopped[1]);
+        const ULONGLONG since = GetTickCount64();
+        CHECK(Held(1) == 102);
+        CHECK(GetTickCount64() - since < 900 && stopped[0] == WXL_HOOK_NOT_NOW && stopped[1] == WXL_HOOK_NOT_NOW);
+        CHECK(GetModuleHandleA("hooked-a.dll") && GetModuleHandleA("hooked-b.dll") && Held(1) == 101);
+        PoisonTables();
+        g_stop();
+        CHECK(FreeLibrary(g_dll) && GetModuleHandleA("WarcraftXL64.dll") && g_trapped == 0);
+    }
+
+    /// What a hook guards is its extension's, whoever called the function: the client by itself, or, `inCall`, a function of the client
+    /// that another extension reached through a service.
+    void HooksGuard(bool inCall)
+    {
+        Serve("hooks", g_hooksApi);
+        PlaceFunctions();
+        StageHooked("hooked-a");
+        StageHooked("hooked-b");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Export<int (*)()>("hooked-a", "Test_Careful")() == WXL_HOOK_CAN);
+        static int said, saidToo;
+        said = saidToo = 0;
+        const auto call = [] { said = Held(1), saidToo = Held(1); };
+        if (!inCall) call();
+        else
+        {
+            g_whileAttaching = call;
+            CHECK(HookPlain("hooked-b", 0, 1) == WXL_HOOK_CAN && Plain(0) == 1);
+        }
+        CHECK(said == 1101 && saidToo == 101 && Logged("extensions: 'hooked-a' is disabled") && !Logged("extensions: 'hooked-b' is disabled"));
+        g_stage(3);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll) && !GetModuleHandleA("hooked-a.dll"));
+    }
+
+    __attribute__((noinline)) void OtherWork()
+    {
+        volatile char room[16384];
+        for (volatile char& one : room) one = 0;
+    }
+    /// A thread of the client that was in a hook, did something else since and waits for work: it is not taken for one that still is. (One
+    /// that did nothing since may be, for what its stack has left over.)
+    void HooksIdle()
+    {
+        Serve("hooks", g_hooksApi);
+        PlaceFunctions();
+        StageHooked("hooked-a");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(HookPlain("hooked-a", 0, 1) == WXL_HOOK_CAN);
+        const HANDLE ready = CreateEventA(nullptr, FALSE, FALSE, nullptr), done = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        std::vector<std::thread> workers;
+        for (int how = 0; how < 3; ++how)
+        {
+            workers.emplace_back([=] {
+                CHECK(Plain(0) == 1);
+                OtherWork();
+                SetEvent(ready);
+                if (how == 0) WaitForSingleObject(done, INFINITE);
+                if (how == 1) Sleep(2500);
+                if (how == 2) WaitForMultipleObjectsEx(1, &done, TRUE, INFINITE, TRUE);
+            });
+            CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
+        }
+        Sleep(50);
+        g_stage(3);
+        CHECK(!GetModuleHandleA("hooked-a.dll") && !Logged("is not unloaded"));
+        SetEvent(done);
+        for (std::thread& one : workers) one.join();
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll) && !GetModuleHandleA("WarcraftXL64.dll"));
+        CloseHandle(ready), CloseHandle(done);
     }
 
     /// A client without the table, or with a short one: no service, and an extension with hooks goes on without them.

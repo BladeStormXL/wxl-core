@@ -33,7 +33,7 @@ namespace wxl::host::gates
     struct Ways
     {
         std::atomic<Code> target;
-        Code              next; ///< written by the client, read by the extension, each as one whole word
+        Code              next; ///< written by the client, read by the extension, each as one whole word; never null once a gate is given
     };
     static_assert(sizeof(Ways) == 16);
 

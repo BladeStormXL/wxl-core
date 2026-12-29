@@ -2,12 +2,16 @@
 // The wxl.hooks service over a 64-bit client's "hooks" table: a function of an extension in the place of one of the client, by name.
 //
 // The client is given a gate for each hook (HookGates.hpp) and never a function of an extension. So a hook ends at one moment whatever the
-// thread: the gate is shut, and the client takes the hook away when it can.
+// thread: the gate is shut, and the client takes the hook away when it can, on its main thread, at the latest in the next frame.
 //
-// The end of an extension. Its gates are shut the moment it is stopped, on the thread that stops it. Its hooks are taken from the client with
-// all it holds, on the main thread. A call that began before still runs its code, on this thread or on another, so before its DLL is freed the
-// core waits for the last one, a second at most (StillRuns.hpp). A thread that does not come back in that time keeps the DLL, and the core, in
-// memory until the process ends. An extension that never had a hook is not waited for.
+// An extension disabled during the game. Its gates are shut the moment it is stopped, on the thread that stops it, and its hooks are taken
+// from the client with all it holds. A call that began before goes on in its code, and so may the hook of another extension that is in a
+// service of it: its DLL is not freed before the client closes.
+//
+// The client closes. A hook of one extension may call a service of any other, so the hooks of all of them end together, before the first DLL
+// goes, and the calls that began before are waited for once, a second at most (StillRuns.hpp). This thread is not waited for: a hook it is
+// in, below the close, is over only after it. Where a thread stays in one, no extension that can stop without it has its DLL freed, for that
+// thread may go on into any of them, and the core stays in memory with them until the process ends. Nobody waits when there never was a hook.
 //
 // The hooks run unguarded, as the client's own code: nothing here is on the way of a call but the gate.
 
@@ -25,7 +29,9 @@
 #include "wxl/abi/Hooks.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <vector>
 
 namespace
@@ -37,21 +43,25 @@ namespace
 
     static_assert(ch::kCan == WXL_HOOK_CAN && ch::kNotNow == WXL_HOOK_NOT_NOW);
 
-    /// The hook of a gate. Written on the main thread, under g_lock: another thread reads `owner` and `on` to shut the gates of an extension.
+    /// The hook of a gate. Written under g_lock, on the main thread; another one only ends a hook: `on` and `owed`.
     struct Hook
     {
         gates::Code function = nullptr; ///< the client's, for which the gate was made
         owners::Id  owner    = owners::kCore;
-        uint32_t    number   = 0;     ///< the client's
+        uint32_t    number   = 0;     ///< what the extension knows it by; never given twice
+        uint32_t    client   = 0;     ///< the client's number; 0 while it is being put on
         bool        on       = false; ///< the extension has it
+        bool        owed     = false; ///< it gave it back: the gate is shut, and the client is still to take the hook away
         bool        left     = false; ///< the client could not take it away: the gate stays shut, and serves for nothing else
     };
 
-    std::vector<Hook>       g_hooks; ///< by gate
-    SRWLOCK                 g_lock    = SRWLOCK_INIT;
-    bool                    g_serving = false;
-    std::vector<owners::Id> g_hookers; ///< those that ever had a hook
-    owners::Id              g_leaving = owners::kCore;
+    std::vector<Hook> g_hooks; ///< by gate
+    SRWLOCK           g_lock = SRWLOCK_INIT;
+    uint32_t          g_last = 0;
+    std::atomic<bool> g_serving{ false };
+    std::atomic<bool> g_owed{ false };  ///< one is owed
+    bool              g_ever   = false; ///< there was a hook
+    bool              g_ending = false; ///< the extensions stop: no hook from here on
 
     struct Locked
     {
@@ -69,14 +79,16 @@ namespace
             if (g_hooks[gate].on && g_hooks[gate].owner == owner) gates::Shut(gate);
     }
 
+    /// On the main thread, where the client takes calls. One that is being put on is left to Put.
     void TakeAway(uint32_t gate)
     {
-        const uint32_t number = g_hooks[gate].number;
         gates::Shut(gate);
-        const bool     gone = ch::Detach(number);
+        const uint32_t client = g_hooks[gate].client;
+        const bool     gone   = client && ch::Detach(client);
         const Locked   locked;
         g_hooks[gate].on   = false;
-        g_hooks[gate].left = !gone;
+        g_hooks[gate].owed = !client;
+        g_hooks[gate].left = client && !gone;
     }
 
     uint32_t DropHooks(owners::Id owner)
@@ -87,33 +99,53 @@ namespace
         return taken;
     }
 
-    /// Before the DLL of an extension is freed: its hooks are off, and once no thread is in its code, true.
-    bool Leave(owners::Id owner, void* module)
+    /// Those given back where the client could not be told.
+    void TakeOwed()
     {
-        g_leaving = owner; // no hook from here on, from its OnStop either
-        if (std::find(g_hookers.begin(), g_hookers.end(), owner) == g_hookers.end()) return true;
-        DropHooks(owner);
-        const wxl::host::still::Module dll(module);
-        constexpr int                  kTries = 100;
-        for (int i = 0; i < kTries; ++i)
+        for (uint32_t gate = 0; gate < g_hooks.size(); ++gate)
+            if (g_hooks[gate].owed) TakeAway(gate);
+    }
+
+    /// Before the first extension stops: every hook is off, and the calls that began before have come back, or the DLLs they are in are the
+    /// answer.
+    std::vector<void*> Leave(const std::vector<void*>& modules)
+    {
+        namespace still = wxl::host::still;
+        g_ending        = true;
+        if (!g_ever) return {};
         {
-            if (!wxl::host::still::Runs(dll, &gates::Holds)) return true;
-            Sleep(10);
+            const Locked locked;
+            for (uint32_t gate = 0; gate < g_hooks.size(); ++gate) gates::Shut(gate);
         }
-        // Its code goes on to run, and calls the core's.
+        for (uint32_t gate = 0; gate < g_hooks.size(); ++gate)
+            if (g_hooks[gate].on || g_hooks[gate].owed) TakeAway(gate);
+
+        std::vector<still::Module> dlls;
+        for (const void* module : modules) dlls.emplace_back(module);
+        constexpr ULONGLONG kMost = 1000;
+        const ULONGLONG     since = GetTickCount64();
+        still::Which        busy  = still::Elsewhere(dlls, &gates::Holds);
+        while (still::Any(busy) && GetTickCount64() - since < kMost) Sleep(10), busy = still::Elsewhere(dlls, &gates::Holds);
+        const still::Which here = still::Here(dlls);
+        std::vector<void*> stay;
+        for (size_t i = 0; i < modules.size(); ++i)
+            if (busy[i] || here[i]) stay.push_back(modules[i]);
+        if (stay.empty()) return stay;
+        // Their code goes on to run, and calls the core's.
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&g_hooks), &self);
-        return false;
+        return stay;
     }
 
     /// The gate for one more hook on this function: one that served for it and is off, or a new one.
     uint32_t GateFor(gates::Code function)
     {
         for (uint32_t gate = 0; gate < g_hooks.size(); ++gate)
-            if (g_hooks[gate].function == function && !g_hooks[gate].on && !g_hooks[gate].left) return gate;
+            if (g_hooks[gate].function == function && !g_hooks[gate].on && !g_hooks[gate].owed && !g_hooks[gate].left) return gate;
         const uint32_t gate = gates::Take();
         if (gate == gates::kNone) return gate;
         gates::Shut(gate);
+        gates::Of(gate).next = function; // until the client writes the way on
         const Locked locked;
         g_hooks.push_back({ function });
         return gate;
@@ -137,33 +169,43 @@ namespace
 
         const uint32_t gate = GateFor(function.code);
         if (gate == gates::kNone) return WXL_HOOK_ARGUMENT;
-        // All of it before the client has it: the first call may come before `attach` has returned.
-        WXL_HookCode* const before = *next;
-        *next                      = &gates::Of(gate).next;
+        // All of it before the client has it: the first call may come before `attach` has returned, and may give the hook back.
+        const uint32_t      wasHook = *hook, number = ++g_last;
+        WXL_HookCode* const wasNext = *next;
+        std::atomic_ref(*next).store(&gates::Of(gate).next, std::memory_order_release);
+        std::atomic_ref(*hook).store(number, std::memory_order_release);
         {
             const Locked locked;
-            g_hooks[gate].owner = r.self, g_hooks[gate].on = true, g_hooks[gate].number = 0;
+            Hook&        one = g_hooks[gate];
+            one.owner = r.self, one.on = true, one.owed = false, one.number = number, one.client = 0;
             gates::Aim(gate, r.mine);
         }
-        uint32_t       number = 0;
+        uint32_t       client = 0;
         const uint32_t why =
-            ch::Attach(owners::Name(r.self), r.name, r.signature, r.order, gates::Enter(gate), &gates::Of(gate).next, &number);
+            ch::Attach(owners::Name(r.self), r.name, r.signature, r.order, gates::Enter(gate), &gates::Of(gate).next, &client);
+        bool owed = false;
         {
             const Locked locked;
-            g_hooks[gate].number = number;
-            g_hooks[gate].on     = why == ch::kCan;
+            Hook&        one = g_hooks[gate];
+            one.client       = client;
             // Stopped meanwhile, on another thread: it may have come before `on` was there to be seen.
             if (why != ch::kCan || !owners::Running(r.self)) gates::Shut(gate);
+            if (why != ch::kCan) one.on = one.owed = false;
+            owed = one.owed;
         }
-        if (why != ch::kCan) return *next = before, why;
-        if (std::find(g_hookers.begin(), g_hookers.end(), r.self) == g_hookers.end()) g_hookers.push_back(r.self);
-        *hook = number;
+        if (why != ch::kCan)
+        {
+            *next = wasNext, *hook = wasHook;
+            return why;
+        }
+        g_ever = true;
+        if (owed) TakeAway(gate);
         return WXL_HOOK_CAN;
     }
 
     // ---- the service -------------------------------------------------------------------------------------------------
 
-    bool May() { return g_serving && !wxl::runtime::iface::Refusal(); }
+    bool May() { return g_serving.load(std::memory_order_acquire) && !wxl::runtime::iface::Refusal(); }
 
     uint32_t __cdecl Find(const char* name, uint64_t signature)
     {
@@ -174,7 +216,11 @@ namespace
     {
         ext_hook_function f{};
         if (!name || !out || out->structSize < offsetof(WXL_HookFunction, code) + sizeof out->code || !May() || !ch::Describe(name, which, &f)) return 0;
-        *out = { out->structSize, f.state, f.signature, f.layout, f.name, f.text, f.file, f.line, f.flags, f.hooks, 0, f.code };
+        // As long as the caller's: one of an older SDK has no room for more, and one of a newer asks for what is not known here.
+        const uint32_t         size = out->structSize;
+        const WXL_HookFunction said{ size, f.state, f.signature, f.layout, f.name, f.text, f.file, f.line, f.flags, f.hooks, 0, f.code };
+        std::memset(out, 0, size);
+        std::memcpy(out, &said, std::min<size_t>(size, sizeof said));
         return 1;
     }
 
@@ -187,7 +233,7 @@ namespace
             return WXL_HOOK_ARGUMENT;
         }
         const WXL_HookRequest& r    = *request;
-        const bool             lives = r.self != owners::kCore && r.self != g_leaving && owners::Running(r.self);
+        const bool             lives = r.self != owners::kCore && !g_ending && owners::Running(r.self);
         const uint32_t         why  = May() && lives ? Put(r, hook, next) : WXL_HOOK_NOT_NOW;
         if (why != WXL_HOOK_CAN) WLOG_ERROR("hooks: no hook of '%s' on %s: %s", owners::Name(r.self), r.name, wxl::HookReason(why));
         return why;
@@ -195,10 +241,18 @@ namespace
 
     int __cdecl Detach(uint32_t self, uint32_t hook)
     {
-        if (!hook || !May()) return 0;
-        for (uint32_t gate = 0; gate < g_hooks.size(); ++gate)
-            if (g_hooks[gate].on && g_hooks[gate].number == hook && g_hooks[gate].owner == self) return TakeAway(gate), 1;
-        return 0;
+        if (!hook || !g_serving.load(std::memory_order_acquire)) return 0;
+        {
+            const Locked locked;
+            uint32_t     gate = 0;
+            while (gate < g_hooks.size() && !(g_hooks[gate].on && g_hooks[gate].number == hook && g_hooks[gate].owner == self)) ++gate;
+            if (gate == g_hooks.size()) return 0;
+            gates::Shut(gate);
+            g_hooks[gate].on = false, g_hooks[gate].owed = true;
+            g_owed.store(true, std::memory_order_release);
+        }
+        if (May()) wxl::host::HooksFrame();
+        return 1;
     }
 
     const WXL_HooksApi g_api = { sizeof(WXL_HooksApi), WXL_HOOKS_API_VERSION, &Find, &Describe, &Attach, &Detach };
@@ -213,10 +267,15 @@ namespace wxl::host
         owners::OnStop(&ShutAll);
         owners::OnDisable("hooks", &DropHooks);
         runtime::extensions::Host host;
-        host.extensionLeaving = &Leave;
+        host.extensionsLeaving = &Leave;
         runtime::extensions::SetHost(host);
         runtime::extensions::PublishInterface(WXL_HOOKS_API_NAME, WXL_HOOKS_API_VERSION, const_cast<WXL_HooksApi*>(&g_api));
         return true;
+    }
+
+    void HooksFrame()
+    {
+        if (g_owed.load(std::memory_order_acquire) && May() && g_owed.exchange(false)) TakeOwed();
     }
 
     void WithdrawHooks() { g_serving = false; }
