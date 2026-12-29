@@ -114,10 +114,10 @@ namespace wxl::runtime::manifest
         }
         if (const Value* permissions = json::Member(root, "permissions"))
         {
-            // Nothing here asks for the permission; a manifest that has it wrong is still refused.
             const Value* lowLevel = json::Member(*permissions, "low_level");
             if (lowLevel && lowLevel->kind != Value::Kind::Bool)
                 return Invalid("has \"permissions.low_level\" that is not true or false");
+            m.lowLevel = lowLevel && lowLevel->text == "true";
         }
         if (const Value* load = json::Member(*extension, "load"))
         {

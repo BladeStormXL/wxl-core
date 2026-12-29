@@ -19,6 +19,9 @@ namespace wxl::runtime::extensions
         void (*stageLoaded)(bool last) = nullptr;
         /// OnExtensionsLoaded has been raised: the load is over.
         void (*loadDone)() = nullptr;
+        /// Just before the DLL of an extension is freed, where it stops. False: code of it still runs or will, so it is not freed, nor
+        /// stopped, and stays where it is until the process ends.
+        bool (*extensionLeaving)(uint32_t owner, void* module) = nullptr;
     };
 
     /// Names the host's part; before the first stage.

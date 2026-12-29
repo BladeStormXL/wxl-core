@@ -114,6 +114,11 @@ namespace wxl::host
     /// No name is known from here on, and every call is refused.
     void WithdrawAddons();
 
+    /// wxl.hooks: over the "hooks" table. Before the first extension loads.
+    bool PublishHooks();
+    /// Every call is refused from here on. After the extensions are unloaded: those still on go on without them.
+    void WithdrawHooks();
+
     /// wxl.stages: over the "stages" table. After PublishInterface.
     bool PublishStages();
     /// Before the first file of an interface: the client has ended every stage of the one before.

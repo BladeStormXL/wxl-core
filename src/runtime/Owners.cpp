@@ -26,6 +26,7 @@ namespace wxl::runtime::owners
         {
             std::string       name;
             std::string       folder;
+            bool              lowLevel = false;
             std::atomic<bool> running{ true };
             std::atomic<int>  late{ kNotLate }; ///< disabled where nothing could be taken back yet, and why
         };
@@ -104,6 +105,12 @@ namespace wxl::runtime::owners
         }
 
         std::atomic<bool (*)()> g_hostFault{ nullptr };
+        std::atomic<void (*)(Id)> g_stop{ nullptr };
+
+        void Stopped(Id owner)
+        {
+            if (const auto stop = g_stop.load(std::memory_order_acquire)) stop(owner);
+        }
 
         /// The filter of the guard, run where the fault was raised, before any frame is unwound. A fault of the
         /// host's own code keeps searching: nothing is recorded and nothing unwound.
@@ -155,6 +162,20 @@ namespace wxl::runtime::owners
         const Owner* o = Find(owner);
         return o ? o->folder.c_str() : "";
     }
+
+    void GrantLowLevel(Id owner)
+    {
+        if (Owner* o = Find(owner)) o->lowLevel = true;
+    }
+
+    bool LowLevel(Id owner)
+    {
+        if (owner == kCore) return true;
+        const Owner* o = Find(owner);
+        return o && o->lowLevel;
+    }
+
+    void OnStop(void (*stop)(Id owner)) { g_stop.store(stop, std::memory_order_release); }
 
     bool Running(Id owner)
     {
@@ -270,6 +291,7 @@ namespace wxl::runtime::owners
         if (elsewhere || Held())
         {
             if (!o->running.exchange(false)) return;
+            Stopped(owner);
             o->late.store(elsewhere ? kLateThread : kLateHeld, std::memory_order_release);
             g_late.store(true, std::memory_order_release);
             WLOG_ERROR("extensions: '%s' is disabled: %s; what it holds is taken back %s", o->name.c_str(),
@@ -334,6 +356,7 @@ namespace wxl::runtime::owners
             const bool ran = o->running.exchange(false);
             const int  late = o->late.exchange(kNotLate);
             if (!ran && !late) return false;
+            if (ran) Stopped(owner);
             held = TakeAll(owner);
             return true;
         }

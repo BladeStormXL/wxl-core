@@ -45,6 +45,7 @@ namespace wxl::runtime::extensions
                 WLOG_ERROR("extensions: '%s' refused: too many extensions", ext.name);
                 return false;
             }
+            if (ext.lowLevel) owners::GrantLowLevel(id);
             if (g_host.extensionLoading) g_host.extensionLoading();
             g_modules.push_back(Loaded{ id, ext.module });
             int loaded = 0;
@@ -154,6 +155,12 @@ namespace wxl::runtime::extensions
             HMODULE          module = g_modules.back().module;
             const owners::Id owner  = g_modules.back().owner;
             g_modules.pop_back();
+            if (g_host.extensionLeaving && !g_host.extensionLeaving(owner, module))
+            {
+                WLOG_ERROR("extensions: '%s' is not unloaded, nor told to stop: its code still runs", owners::Name(owner));
+                owners::Retire(owner);
+                continue;
+            }
             // Always made, under the guard: an extension disabled a moment ago on another thread goes too.
             struct Freeing
             {

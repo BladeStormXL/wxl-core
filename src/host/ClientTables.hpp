@@ -590,6 +590,34 @@ extern "C"
         uint32_t version;
         int (*set_source)(const ext_addon_source* source); ///< copied; null: none
     };
+
+    /// What `describe` of "hooks" says of a function of the client. The texts stay good until the client ends.
+    struct ext_hook_function
+    {
+        uint64_t    signature, layout;
+        const char* name;
+        const char* text;
+        const char* file;
+        uint32_t    line;
+        uint32_t    flags;
+        uint32_t    state; ///< of client::hooks, kCan or why not
+        uint32_t    hooks;
+        void (*code)(void); ///< the entry, its hooks met; null unless `state` is kCan
+    };
+
+    /// Functions of a DLL in the place of those of the client, by name. The client keeps `mine` and the place of `next` as long as the hook
+    /// is on. At its closing it looks into the modules the hooks came from, whether or not they are still loaded: `mine` must not be in a
+    /// DLL that was freed by then.
+    struct ext_hooks_api
+    {
+        uint32_t struct_size;
+        uint32_t version;
+        uint32_t (*find)(const char* name, uint64_t signature);
+        int (*describe)(const char* name, uint32_t which, ext_hook_function* out);
+        uint32_t (*attach)(const char* who, const char* name, uint64_t signature, int32_t order, void (*mine)(void), void (**next)(void),
+                           uint32_t* hook);
+        int (*detach)(uint32_t hook); ///< 0: the hook is still on
+    };
     /// Stages: models a DLL puts together in one frame of the type Model, seen by one camera. A number is never given again. Each answers
     /// 1, or 0 with nothing changed; the four that read write nothing then.
     struct ext_stage_camera
@@ -759,6 +787,10 @@ static_assert(sizeof(ext_addon_source) == 48 && offsetof(ext_addon_source, owns)
               offsetof(ext_addon_source, loadable) == 24 && offsetof(ext_addon_source, load) == 32 &&
               offsetof(ext_addon_source, metadata) == 40);
 static_assert(sizeof(ext_addons_api) == 16 && offsetof(ext_addons_api, set_source) == 8);
+static_assert(sizeof(ext_hook_function) == 64 && offsetof(ext_hook_function, name) == 16 && offsetof(ext_hook_function, line) == 40 &&
+              offsetof(ext_hook_function, state) == 48 && offsetof(ext_hook_function, code) == 56);
+static_assert(sizeof(ext_hooks_api) == 40 && offsetof(ext_hooks_api, find) == 8 && offsetof(ext_hooks_api, describe) == 16 &&
+              offsetof(ext_hooks_api, attach) == 24 && offsetof(ext_hooks_api, detach) == 32);
 static_assert(sizeof(ext_stage_camera) == 44 && offsetof(ext_stage_camera, target_x) == 16 && offsetof(ext_stage_camera, roll) == 28 &&
               offsetof(ext_stage_camera, far_clip) == 40);
 static_assert(sizeof(ext_stage_model) == 32 && offsetof(ext_stage_model, file) == 8 && offsetof(ext_stage_model, outfit) == 16 &&
@@ -833,7 +865,7 @@ namespace wxl::host::client
                        kObjectsVersion = 1, kProgressVersion = 1, kXmlVersion = 1, kLooksVersion = 1, kRowsVersion = 1,
                        kDrawingVersion = 1, kCharactersVersion = 1, kVariablesVersion = 1,
                        kSpellsVersion = 1, kItemsVersion = 1, kAmountsVersion = 1, kSoundVersion = 1,
-                       kAddonsVersion = 1, kStagesVersion = 1;
+                       kAddonsVersion = 1, kStagesVersion = 1, kHooksVersion = 1;
 
     /// What "rows" answers for a row there is not.
     constexpr uint32_t kNoRow = 0xFFFFFFFFu;
@@ -885,6 +917,7 @@ namespace wxl::host::client
     inline const ext_sound_api*     g_sound     = nullptr;
     inline const ext_addons_api*    g_addons    = nullptr;
     inline const ext_stages_api*    g_stages    = nullptr;
+    inline const ext_hooks_api*     g_hooks     = nullptr;
     inline const ext_amounts_api*   g_amounts   = nullptr;
     /// Read on any thread, written on the main one.
     inline std::atomic<const ext_progress_api*> g_progress{ nullptr };
@@ -960,6 +993,7 @@ namespace wxl::host::client
         g_items     = Get<ext_items_api>("items", kItemsVersion);
         g_sound     = Get<ext_sound_api>("sound", kSoundVersion);
         g_addons    = Get<ext_addons_api>("addons", kAddonsVersion);
+        g_hooks     = Get<ext_hooks_api>("hooks", kHooksVersion);
         // Taken without its last three functions too: stages::HasClientModels and stages::HasBlur say which.
         g_stages    = Get<ext_stages_api>("stages", kStagesVersion, offsetof(ext_stages_api, client_model));
         // Taken without its last two functions too: amounts::HasItems and amounts::HasPoints say which.
@@ -978,7 +1012,7 @@ namespace wxl::host::client
         g_lua = nullptr, g_interface = nullptr, g_net = nullptr, g_files = nullptr, g_widgets = nullptr, g_objects = nullptr;
         g_xml = nullptr, g_looks = nullptr, g_drawing = nullptr, g_characters = nullptr, g_variables = nullptr, g_spells = nullptr;
         g_items = nullptr, g_amounts = nullptr, g_sound = nullptr, g_addons = nullptr;
-        g_stages = nullptr;
+        g_stages = nullptr, g_hooks = nullptr;
         g_progress.store(nullptr, std::memory_order_release);
         g_rows.store(nullptr, std::memory_order_release);
     }
@@ -2753,6 +2787,40 @@ namespace wxl::host::client
             const int  taken = g_addons->set_source(source ? &given : nullptr);
             detail::g_source = taken ? source : before;
             return taken;
+        }
+    }
+
+    namespace hooks
+    {
+        /// What `find` and `attach` answer; the others are reasons.
+        constexpr uint32_t kCan = 1, kNotNow = 10;
+
+        inline uint32_t Find(const char* name, uint64_t signature)
+        {
+            if (!g_hooks) return kNotNow;
+            const Into into;
+            return g_hooks->find(name, signature);
+        }
+        inline bool Describe(const char* name, uint32_t which, ext_hook_function* out)
+        {
+            if (!g_hooks) return false;
+            const Into into;
+            return g_hooks->describe(name, which, out) != 0;
+        }
+        /// `next` is written before `mine` can be called, and again as long as the hook is on.
+        inline uint32_t Attach(const char* who, const char* name, uint64_t signature, int32_t order, void (*mine)(void), void (**next)(void),
+                               uint32_t* hook)
+        {
+            if (!g_hooks) return kNotNow;
+            const Into into;
+            return g_hooks->attach(who, name, signature, order, mine, next, hook);
+        }
+        /// False: the hook is still on, or there was none.
+        inline bool Detach(uint32_t hook)
+        {
+            if (!g_hooks) return false;
+            const Into into;
+            return g_hooks->detach(hook) != 0;
         }
     }
 

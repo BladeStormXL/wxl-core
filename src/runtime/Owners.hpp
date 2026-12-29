@@ -25,6 +25,10 @@ namespace wxl::runtime::owners
     /// "core" for 0, "?" for an id never added.
     const char* Name(Id owner);
 
+    /// permissions.low_level of its manifest: it may hook functions of the client. The core may.
+    void GrantLowLevel(Id owner);
+    bool LowLevel(Id owner);
+
     /// Whether the owner's code is still called. The core always is.
     bool Running(Id owner);
 
@@ -77,6 +81,10 @@ namespace wxl::runtime::owners
 
     /// Registers a kind of thing Disable takes back, named for the log ("subscriptions").
     void OnDisable(const char* what, TakeBack takeBack);
+
+    /// For code of an owner that is not reached through Call: `stop` is called at the very moment an owner is stopped, on the thread that
+    /// stops it, so before what it holds is taken back, which may have to wait. It calls nothing of the client nor of an extension.
+    void OnStop(void (*stop)(Id owner));
 
     /// Stops calling the owner's code and takes back everything registered with OnDisable. Once.
     void Disable(Id owner, const char* reason);

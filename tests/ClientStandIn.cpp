@@ -7795,6 +7795,8 @@ namespace
 
 #include "tests/ClientAddons.hpp"
 
+#include "tests/ClientHooks.hpp"
+
 #include "tests/ClientStages.hpp"
 
 #include "tests/ClientAmounts.hpp"
@@ -7817,7 +7819,7 @@ int main(int argc, char** argv)
             "characters-end|characters-endless|characters-short|characters-none|variables|variables-any|variables-anyless|"
             "variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|other-state|other-state-older|stages|stages-"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|hooks|hooks-held|hooks-left|hooks-short|hooks-none|other-state|other-state-older|stages|stages-"
             "creation|stages-blur|stages-blurless|stages-"
             "older|stages-short|stages-none|"
             "amounts|amounts-itemless|"
@@ -7985,6 +7987,11 @@ int main(int argc, char** argv)
     else if (mode == "addons") AddonsServed(false);
     else if (mode == "addons-older") AddonsServed(true);
     else if (mode == "addons-none") AddonsNone();
+    else if (mode == "hooks") HooksServed();
+    else if (mode == "hooks-held") HooksHeld(true);
+    else if (mode == "hooks-left") HooksHeld(false);
+    else if (mode == "hooks-short") HooksNone(true);
+    else if (mode == "hooks-none") HooksNone(false);
     else if (mode == "other-state") OtherState(false);
     else if (mode == "other-state-older") OtherState(true);
     else if (mode == "stages") StagesServed();

@@ -50,6 +50,7 @@ namespace wxl::runtime::manifest
         std::string version; ///< extension.version, empty when absent
         std::string arch = "x86"; ///< extension.arch, "x86" or "x64"; a manifest without it is an x86 DLL's
         Stage       stage = Stage::Engine;
+        bool        lowLevel = false; ///< permissions.low_level: it may hook functions of the client
         std::string error;
     };
 

@@ -211,6 +211,21 @@ wxl_add_extension(wxl-test-drawn
 wxl_add_extension(wxl-test-served
     SOURCES extensions/host/Served.cpp
     OUTPUT_DIRECTORY "${client_built}/wxl-test-served")
+# wxl.hooks: extensions over wxl::Hook, one source, told by the test what to do. The wxl.json of each asks for low_level, but that of d.
+set(hooked_extensions "")
+foreach(one a b c d e f)
+    set(low_level true)
+    if(one STREQUAL "d")
+        set(low_level false)
+    endif()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hooked-${one}.json" @ONLY CONTENT
+         "{ \"manifest\": 1, \"permissions\": { \"low_level\": @low_level@ }, \"extension\": { \"id\": \"hooked-@one@\", \"version\": \"1.0.0\" } }\n")
+    wxl_add_extension(hooked-${one}
+        SOURCES extensions/host/Hooked.cpp
+        MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/hooked-${one}.json"
+        OUTPUT_DIRECTORY "${client_built}/hooked-${one}")
+    list(APPEND hooked_extensions hooked-${one})
+endforeach()
 wxl_add_extension(wxl-drawing
     SOURCES "${wxl_sdk_examples}/drawing/src/Drawing.cpp"
     OUTPUT_DIRECTORY "${client_built}/wxl-drawing")
@@ -220,7 +235,7 @@ target_link_libraries(wxl-client-stand-in PRIVATE WarcraftXL::sdk)
 target_compile_definitions(wxl-client-stand-in PRIVATE ${WXL_DEFS})
 add_dependencies(wxl-client-stand-in WarcraftXL wxl-test-scripted wxl-test-entities wxl-ecs wxl-test-stored
                  wxl-storage wxl-test-worded wxl-test-filed wxl-test-scripts wxl-test-throwing wxl-script wxl-test-windowed
-                 wxl-test-looked wxl-test-tabled wxl-test-drawn wxl-drawing wxl-test-served wxl-test-current)
+                 wxl-test-looked wxl-test-tabled wxl-test-drawn wxl-drawing wxl-test-served ${hooked_extensions} wxl-test-current)
 set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json beside it, for the extension-host-given test")
 set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
     "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
@@ -235,7 +250,7 @@ foreach(mode full lines lines-logless lines-tableless world world-closing world-
              variables variables-any variables-anyless variables-short variables-none spells spells-short spells-none
              tooltips tooltips-older tooltips-endless models models-older types types-older types-pastless
              items items-held items-short items-none
-             sounds sounds-short sounds-none addons addons-older addons-none other-state other-state-older
+             sounds sounds-short sounds-none addons addons-older addons-none hooks hooks-held hooks-left hooks-short hooks-none other-state other-state-older
              stages stages-creation stages-blur stages-blurless stages-older
              stages-short stages-none
              amounts amounts-itemless amounts-pointless amounts-short amounts-none given)

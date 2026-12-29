@@ -147,9 +147,11 @@ namespace
         CHECK(!mf::Compatible({ 0, 9 }, core));
         CHECK(!mf::Compatible({ 2, 0 }, core));
 
-        // permissions.low_level: nothing asks for it any more, a manifest may still have it.
+        // permissions.low_level: asked for by an extension that hooks functions of the client.
         const char* base = R"({ "extension": { "abi": "1.2" } )";
-        CHECK(mf::Parse(std::string(base) + "}").status == mf::Status::Ok);
+        CHECK(mf::Parse(std::string(base) + "}").status == mf::Status::Ok && !mf::Parse(std::string(base) + "}").lowLevel);
+        CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": true } })").lowLevel);
+        CHECK(!mf::Parse(std::string(base) + R"(, "permissions": { "low_level": false } })").lowLevel);
         CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": true } })").status == mf::Status::Ok);
         CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": false } })").status == mf::Status::Ok);
         CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": 1 } })").status == mf::Status::Invalid);

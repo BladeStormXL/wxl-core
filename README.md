@@ -55,6 +55,10 @@ knows of itself, with the places shared by all, and those an extension names blu
 made is one too, with the background and the character the client has there.
 `wxl.amounts` multiplies the numbers the client shows by a factor for each kind, and lets an extension write the names of enchantments
 and change the points in the texts of spells.
+`wxl.hooks` puts a function of an extension in the place of one of the client, by its name, when the extension's `wxl.json` has
+`"permissions": { "low_level": true }`. The client has the places for it and says which functions can be hooked. The core gives it a small piece of code of its
+own for each hook, which goes on to the extension's: so an extension that is disabled is shut out at once, on any thread, and its DLL is
+freed only when no thread is in its code any more. One that does not come out within a second stays loaded, with an error.
 
 ## The log
 

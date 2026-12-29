@@ -16,7 +16,7 @@ namespace logtext
     inline bool Kept(const std::string& text)
     {
         for (const char* mark : { "' is disabled", "' refused: ", "' faulted: ", "extensions: loaded '", "gets no table of entities", "registered a provider",
-                                  "registered a transform", "the client refused the security", "an access violation", "a C++ exception nothing caught" })
+                                  "registered a transform", "hooks: no hook of", "is not unloaded", "the client refused the security", "an access violation", "a C++ exception nothing caught" })
             if (text.find(mark) != std::string::npos) return true;
         return wxl::log::kVerbose;
     }
