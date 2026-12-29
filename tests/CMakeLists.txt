@@ -250,7 +250,7 @@ foreach(mode full lines lines-logless lines-tableless world world-closing world-
              variables variables-any variables-anyless variables-short variables-none spells spells-short spells-none
              tooltips tooltips-older tooltips-endless models models-older types types-older types-pastless
              items items-held items-short items-none
-             sounds sounds-short sounds-none addons addons-older addons-none hooks hooks-held hooks-left hooks-beside hooks-before hooks-below hooks-guard hooks-guard-in hooks-idle
+             sounds sounds-short sounds-none addons addons-older addons-none hooks hooks-held hooks-left hooks-beside hooks-before hooks-old hooks-below hooks-guard hooks-guard-in hooks-idle
              hooks-short hooks-none other-state other-state-older
              stages stages-creation stages-blur stages-blurless stages-older
              stages-short stages-none numbers numbers-archives numbers-none

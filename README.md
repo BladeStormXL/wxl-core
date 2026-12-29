@@ -59,8 +59,9 @@ and change the points in the texts of spells.
 `"permissions": { "low_level": true }`. The client has the places for it and says which functions can be hooked. The core gives it a small piece of code of its
 own for each hook, which goes on to the extension's: so an extension that is disabled is shut out at once, on any thread. When the client
 closes, the hooks of all the extensions are taken away before the first of them stops, and the calls that still run are waited for, a
-second at most. A thread that is still in one then may go on into any extension: each stops all the same (`WXL_Stop`), but no DLL is freed,
-and the log has an error for the one the thread is in.
+second at most. A thread that may still be in one then may go on into any extension: no DLL is freed, and each stops all the same, by its
+`WXL_Stop`. The log has an error for the one the thread may be in, and one for each that has no `WXL_Stop`, built with an SDK before it: that
+one stays in memory too, and is not told to stop.
 
 ## The log
 

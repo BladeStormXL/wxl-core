@@ -157,13 +157,14 @@ namespace wxl::runtime::extensions
             const auto [owner, module, stop] = g_modules.back();
             g_modules.pop_back();
             const bool runs = std::find(busy.begin(), busy.end(), module) != busy.end();
-            if (runs || (!busy.empty() && stop))
+            if (!busy.empty())
             {
                 // It stops all the same, or what it saves then is lost. Its static objects are left, for the code that still runs.
                 if (stop) owners::CallLast(owner, "WXL_Stop", [](void* p) { (*static_cast<const WXL_StopFn*>(p))(); }, const_cast<WXL_StopFn*>(&stop));
-                if (runs)
-                    WLOG_ERROR("extensions: '%s' is not unloaded%s: a thread is still in its code", owners::Name(owner),
-                               stop ? "" : ", nor told to stop");
+                if (!stop)
+                    WLOG_ERROR("extensions: '%s' is not unloaded, nor told to stop, for it has no WXL_Stop: %s", owners::Name(owner),
+                               runs ? "a thread may still be in its code" : "a thread that is in the code of another may come to its");
+                else if (runs) WLOG_ERROR("extensions: '%s' is not unloaded: a thread may still be in its code", owners::Name(owner));
                 else WLOG_INFO("extensions: '%s' stops and stays loaded: a thread that is in the code of another may come to its", owners::Name(owner));
                 owners::Retire(owner);
                 continue;

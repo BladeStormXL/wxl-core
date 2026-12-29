@@ -94,6 +94,7 @@
 //            and on another, a hook the client cannot take away, one put on while its extension is stopped; the end
 //   hooks-held, hooks-left  the client closes while a thread is inside a hook, which ends in time or does not
 //   hooks-beside, hooks-before  the same with that hook in a service of another extension, or on its way there
+//   hooks-old  the same, on its way into an extension that has no WXL_Stop
 //   hooks-below  the client closes from inside a hook, on the main thread
 //   hooks-guard, hooks-guard-in  a fault in what a hook guards, called by the client itself or inside a service
 //   hooks-idle  the client closes while threads that were in a hook wait for work
@@ -7898,7 +7899,7 @@ int main(int argc, char** argv)
             "characters-end|characters-endless|characters-short|characters-none|variables|variables-any|variables-anyless|"
             "variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
-            "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|hooks|hooks-held|hooks-left|hooks-beside|hooks-before|hooks-below|hooks-guard|hooks-guard-in|hooks-idle|hooks-short|hooks-none|other-state|other-state-older|stages|stages-"
+            "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|hooks|hooks-held|hooks-left|hooks-beside|hooks-before|hooks-old|hooks-below|hooks-guard|hooks-guard-in|hooks-idle|hooks-short|hooks-none|other-state|other-state-older|stages|stages-"
             "creation|stages-blur|stages-blurless|stages-"
             "older|stages-short|stages-none|numbers|numbers-archives|numbers-none|"
             "amounts|amounts-itemless|"
@@ -8074,6 +8075,7 @@ int main(int argc, char** argv)
     else if (mode == "hooks-left") HooksHeld(false);
     else if (mode == "hooks-beside") HooksBeside(false);
     else if (mode == "hooks-before") HooksBeside(true);
+    else if (mode == "hooks-old") HooksOld();
     else if (mode == "hooks-below") HooksBelow();
     else if (mode == "hooks-guard") HooksGuard(false);
     else if (mode == "hooks-guard-in") HooksGuard(true);

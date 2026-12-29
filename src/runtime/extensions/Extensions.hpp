@@ -21,7 +21,7 @@ namespace wxl::runtime::extensions
         /// OnExtensionsLoaded has been raised: the load is over.
         void (*loadDone)() = nullptr;
         /// Before the first of the extensions stops, every DLL there: which of `modules`, those of the extensions, a thread still runs and
-        /// will not have left. With one, no DLL is freed that can be told to stop otherwise: that thread may go on into any of them.
+        /// will not have left. With one, no DLL is freed: that thread may go on into any of them. Each is told to stop by its WXL_Stop.
         std::vector<void*> (*extensionsLeaving)(const std::vector<void*>& modules) = nullptr;
     };
 

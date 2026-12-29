@@ -10,8 +10,9 @@
 //
 // The client closes. A hook of one extension may call a service of any other, so the hooks of all of them end together, before the first DLL
 // goes, and the calls that began before are waited for once, a second at most (StillRuns.hpp). This thread is not waited for: a hook it is
-// in, below the close, is over only after it. Where a thread stays in one, no extension that can stop without it has its DLL freed, for that
-// thread may go on into any of them, and the core stays in memory with them until the process ends. Nobody waits when there never was a hook.
+// in, below the close, is over only after it. Where a thread stays in one, no DLL is freed, for that thread may go on into any of them, and
+// the core stays in memory with them until the process ends: each stops by its WXL_Stop, and one that has none is not told. Nobody waits
+// when there never was a hook.
 //
 // The hooks run unguarded, as the client's own code: nothing here is on the way of a call but the gate.
 

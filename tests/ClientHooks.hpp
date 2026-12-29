@@ -8,6 +8,10 @@
 #include "wxl/Hook.hpp"
 #include "wxl/abi/Hooks.h"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
 namespace
 {
     // ---- the client's side: functions with a place, and the table "hooks" ----
@@ -305,7 +309,7 @@ namespace
             CHECK(!Logged("is not unloaded"));
             releases.join();
         }
-        else CHECK(said == 0 && stopped == WXL_HOOK_NOT_NOW && GetModuleHandleA("hooked-b.dll") && Count("extensions: 'hooked-b' is not unloaded: a thread is still in its code") == 1);
+        else CHECK(said == 0 && stopped == WXL_HOOK_NOT_NOW && GetModuleHandleA("hooked-b.dll") && Count("extensions: 'hooked-b' is not unloaded: a thread may still be in its code") == 1);
         CHECK((GetModuleHandleA("hooked-a.dll") != nullptr) == !returns && !Logged("'hooked-a' is not unloaded"));
         PoisonTables();
         g_stop();
@@ -345,7 +349,52 @@ namespace
         CHECK(took >= 900 && took < 2500); // once for all
         CHECK(stopped[0] == -1 && stopped[1] == WXL_HOOK_NOT_NOW && stopped[2] == WXL_HOOK_NOT_NOW); // a disabled one is told nothing
         for (const char* name : names) CHECK(GetModuleHandleA((std::string(name) + ".dll").c_str()));
-        CHECK(Logged("extensions: 'hooked-b' is not unloaded: a thread is still in its code"));
+        CHECK(Logged("extensions: 'hooked-b' is not unloaded: a thread may still be in its code"));
+        PoisonTables();
+        g_stop();
+        CHECK(FreeLibrary(g_dll) && GetModuleHandleA("WarcraftXL64.dll"));
+        SetEvent(go);
+        caller.join();
+        CHECK(said == 102 && g_trapped == 0);
+        CloseHandle(entered), CloseHandle(go);
+    }
+
+    /// The copy of an extension the client is about to load, as one built before WXL_Stop: the name of that export is another.
+    bool WithoutStop(const std::string& name)
+    {
+        const std::filesystem::path at = std::filesystem::path(g_root) / "Extensions" / name / (name + ".dll");
+        std::ifstream               in(at, std::ios::binary);
+        std::string                 all{ std::istreambuf_iterator<char>(in), {} };
+        in.close();
+        int changed = 0;
+        for (size_t i; (i = all.find("WXL_Stop")) != std::string::npos; ++changed) all.replace(i, 8, "WXL_Stpp");
+        std::ofstream(at, std::ios::binary) << all;
+        return changed > 0;
+    }
+
+    /// The client closes while another thread is in a hook of one extension and goes on, once the client has closed, into one that has no
+    /// WXL_Stop: that one stays as the others do, and the log says that it was not told.
+    void HooksOld()
+    {
+        Serve("hooks", g_hooksApi);
+        PlaceFunctions();
+        for (const char* name : { "hooked-a", "hooked-b", "hooked-f" }) StageHooked(name);
+        CHECK(WithoutStop("hooked-f"));
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        const HANDLE entered = CreateEventA(nullptr, TRUE, FALSE, nullptr), go = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        CHECK(Export<int (*)(HANDLE, HANDLE, int)>("hooked-b", "Test_HeldThrough")(entered, go, 1) == WXL_HOOK_CAN);
+        static int stopped = -1, stoppedToo = -1; // the second is written as the process ends
+        Export<void (*)(int*)>("hooked-a", "Test_Stopped")(&stopped);
+        Export<void (*)(int*)>("hooked-f", "Test_Stopped")(&stoppedToo);
+        std::atomic<int> said{ 0 };
+        std::thread      caller([&] { said = Held(1); });
+        CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
+        g_stage(3);
+        CHECK(stopped == WXL_HOOK_NOT_NOW && stoppedToo == -1);
+        CHECK(GetModuleHandleA("hooked-a.dll") && GetModuleHandleA("hooked-b.dll") && GetModuleHandleA("hooked-f.dll"));
+        CHECK(Count("extensions: 'hooked-f' is not unloaded, nor told to stop, for it has no WXL_Stop: ") == 1 && !Logged("'hooked-a' is not unloaded"));
         PoisonTables();
         g_stop();
         CHECK(FreeLibrary(g_dll) && GetModuleHandleA("WarcraftXL64.dll"));
