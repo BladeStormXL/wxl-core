@@ -74,7 +74,7 @@ namespace
         return std::to_string(major) + "." + std::to_string(minor);
     }
 
-    /// A manifest for a DLL of `arch`; an x86 one says nothing, as a manifest written before extension.arch.
+    /// A manifest for a DLL of `arch`; for x86 it says nothing, as a manifest written before extension.arch.
     std::string AbiFor(const std::string& abi, const std::string& arch)
     {
         const std::string member = arch == "x86" ? "" : ", \"arch\": \"" + arch + "\"";
@@ -147,11 +147,11 @@ namespace
         CHECK(!mf::Compatible({ 0, 9 }, core));
         CHECK(!mf::Compatible({ 2, 0 }, core));
 
-        // permissions.low_level: raw detours.
+        // permissions.low_level: nothing asks for it any more, a manifest may still have it.
         const char* base = R"({ "extension": { "abi": "1.2" } )";
-        CHECK(!mf::Parse(std::string(base) + "}").lowLevel);
-        CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": true } })").lowLevel);
-        CHECK(!mf::Parse(std::string(base) + R"(, "permissions": { "low_level": false } })").lowLevel);
+        CHECK(mf::Parse(std::string(base) + "}").status == mf::Status::Ok);
+        CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": true } })").status == mf::Status::Ok);
+        CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": false } })").status == mf::Status::Ok);
         CHECK(mf::Parse(std::string(base) + R"(, "permissions": { "low_level": 1 } })").status == mf::Status::Invalid);
 
         // extension.load: when the extension loads.
@@ -169,7 +169,7 @@ namespace
         CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": "x64" } })").arch == "x64");
         CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": "arm64" } })").status == mf::Status::Invalid);
         CHECK(mf::Parse(R"({ "extension": { "abi": "1.2", "arch": 64 } })").status == mf::Status::Invalid);
-        CHECK(std::string(mf::CoreArch()) == (sizeof(void*) == 4 ? "x86" : "x64"));
+        CHECK(std::string(mf::CoreArch()) == "x64");
 
         CHECK(mf::Core().major == WXL_SDK_VERSION_MAJOR && mf::Core().minor == WXL_SDK_VERSION_MINOR);
     }
@@ -244,8 +244,8 @@ namespace
         Stage("older-minor", "current", Abi(Version(major, 0)).c_str());
         CHECK(Open("older-minor", ext));
 
-        // A DLL of the other architecture, by its manifest: refused before LoadLibrary, both architectures named.
-        const std::string mine = mf::CoreArch(), other = mine == "x86" ? "x64" : "x86";
+        // A DLL of another architecture, by its manifest: refused before LoadLibrary, both architectures named.
+        const std::string mine = mf::CoreArch(), other = "x86";
         Stage("other-arch", "current", AbiFor(Version(major, minor), other).c_str());
         CHECK(!Open("other-arch", ext, ("says an " + other + " DLL").c_str()));
         CHECK(!Open("other-arch", ext, ("this core is " + mine).c_str()));

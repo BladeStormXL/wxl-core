@@ -26,7 +26,6 @@ namespace wxl::runtime::owners
         {
             std::string       name;
             std::string       folder;
-            bool              lowLevel = false;
             std::atomic<bool> running{ true };
             std::atomic<int>  late{ kNotLate }; ///< disabled where nothing could be taken back yet, and why
         };
@@ -35,7 +34,6 @@ namespace wxl::runtime::owners
         {
             const char* what;
             TakeBack    takeBack;
-            Kept        kept;
         };
 
         /// A fixed table: another thread reading it never sees it move.
@@ -152,18 +150,6 @@ namespace wxl::runtime::owners
         return o ? o->name.c_str() : "?";
     }
 
-    void GrantLowLevel(Id owner)
-    {
-        if (Owner* o = Find(owner)) o->lowLevel = true;
-    }
-
-    bool LowLevel(Id owner)
-    {
-        if (owner == kCore) return true;
-        const Owner* o = Find(owner);
-        return o && o->lowLevel;
-    }
-
     const char* Folder(Id owner)
     {
         const Owner* o = Find(owner);
@@ -259,15 +245,15 @@ namespace wxl::runtime::owners
         }
     }
 
-    void OnDisable(const char* what, TakeBack takeBack, Kept kept)
+    void OnDisable(const char* what, TakeBack takeBack)
     {
-        if (takeBack) Kinds().push_back(Kind{ what, takeBack, kept });
+        if (takeBack) Kinds().push_back(Kind{ what, takeBack });
     }
 
     namespace
     {
         /// Stops calling the owner's code and takes back what it holds; false when that was done already. `held`
-        /// says what was taken back and what was kept.
+        /// says what was taken back.
         bool Stop(Owner* o, Id owner, std::string& held);
 
         /// What `owner` holds, taken back kind by kind, in words.
@@ -354,7 +340,7 @@ namespace wxl::runtime::owners
 
         std::string TakeAll(Id owner)
         {
-            std::string taken, kept, held;
+            std::string taken;
             for (const Kind& kind : Kinds())
             {
                 const uint32_t n = kind.takeBack(owner);
@@ -363,16 +349,8 @@ namespace wxl::runtime::owners
                     if (!taken.empty()) taken += ", ";
                     taken += std::to_string(n) + " " + kind.what;
                 }
-                const uint32_t k = kind.kept ? kind.kept(owner) : 0;
-                if (k)
-                {
-                    if (!kept.empty()) kept += ", ";
-                    kept += std::to_string(k) + " resident " + kind.what;
-                }
             }
-            held = taken.empty() ? "it held nothing to take back" : "taken back: " + taken;
-            if (!kept.empty()) held += "; kept: " + kept;
-            return held;
+            return taken.empty() ? "it held nothing to take back" : "taken back: " + taken;
         }
     }
 }

@@ -185,9 +185,6 @@ namespace wxl::runtime::xml::files
         if (host && g_sources.alive && host->ListenSources) host->ListenSources(true);
     }
 
-    bool NobodyHearsFiles() { return !g_files.alive; }
-    bool NobodyHearsSources() { return !g_sources.alive; }
-
     void Parsed(const char* name, void* root)
     {
         if (!g_files.alive || !Serving() || !root) return;
@@ -208,8 +205,6 @@ namespace wxl::runtime::xml::files
             file.head.user       = one.user;
             Call(one, &file.head, "WXL_XmlFileFn", Told{ &file, nullptr });
         }
-        if (g_host && g_host->NodeFree)
-            for (void* const node : file.taken) g_host->NodeFree(node);
     }
 
     bool Read(const char* name, const char* text, uint32_t size, std::string* other)
@@ -369,12 +364,5 @@ namespace wxl::runtime::xml::files
         told->head.text = told->other->c_str();
         told->head.size = size;
         return 1;
-    }
-
-    void Forget()
-    {
-        g_host    = nullptr;
-        g_files   = {};
-        g_sources = {};
     }
 }

@@ -18,7 +18,7 @@ namespace wxl::runtime::manifest
     /// The SDK version this core serves (the SDK it was built against).
     Version Core();
 
-    /// The architecture of this core, as extension.arch spells it: "x86" or "x64".
+    /// The architecture of this core, as extension.arch spells it.
     const char* CoreArch();
 
     /// Parses "major.minor" or "major.minor.patch"; the patch is ignored.
@@ -49,7 +49,6 @@ namespace wxl::runtime::manifest
         std::string id;      ///< extension.id, empty when absent
         std::string version; ///< extension.version, empty when absent
         std::string arch = "x86"; ///< extension.arch, "x86" or "x64"; a manifest without it is an x86 DLL's
-        bool        lowLevel = false; ///< permissions.low_level: raw detours, patches
         Stage       stage = Stage::Engine;
         std::string error;
     };

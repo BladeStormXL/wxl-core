@@ -4206,7 +4206,7 @@ namespace
             CHECK(Call("TS_Call").Printed() == "false,false" && g_ranFns == before);
             CHECK(Call("TS_Drop").Printed() == "" && g_dropsOfUnknown == 0);
 
-            // The SDK's example, the same source as in a 32-bit client.
+            // The SDK's example.
             const uint64_t panel = MakeWidget("Panel", "Button");
             CHECK(Call("WxlScript_Describe", { WidgetOf(panel)->object }).Printed() == "'Panel','Button',0.0");
             CHECK(Call("WxlScript_Sum", { N(1), N(2), N(3) }).Printed() == "6.0");
@@ -5232,7 +5232,7 @@ namespace
         const uint64_t empty = OpenWindow("windowed-a", 2, &answer);
         w                    = WindowOf(empty);
         CHECK(answer == 1 && w.open && !w.hasTitle && w.hasMessage && w.message.empty() && !w.hasLabel);
-        // A flag the service does not name is dropped, as the window of a 32-bit client ignores it.
+        // A flag the service does not name is dropped.
         const uint64_t flagged = OpenWindow("windowed-a", 3, &answer);
         CHECK(answer == 1 && WindowOf(flagged).open && WindowOf(flagged).flags == 2 && g_progressRefused == 0);
         // Texts longer than the client copies are cut by the host.
@@ -5266,7 +5266,7 @@ namespace
             g_progressWindows[first].cancelled = true;
         }
         CHECK(WindowCancelled("windowed-a", first) == 1 && WindowCancelled("windowed-a", bare) == 0 && WindowOf(first).open);
-        // Another extension may use the handle, as in a 32-bit client.
+        // Another extension may use the handle.
         CHECK(WindowCancelled("windowed-b", first) == 1);
 
         // A handle that was never given, none, and a closed one: the client is not asked.
@@ -7348,7 +7348,7 @@ namespace
             g_xmlTemplates["Row"] = { El("Frame", { { "parentArray", "Rows" } }) };
             const uint64_t list = Create(El("Frame", { { "settled", "yes" }, { "radius", "1" }, { "onLoad", "list" } },
                 { El("Frames", {}, { El("Frame", { { "inherits", "Row" }, { "parentArray", "Rows" }, { "settled", "yes" }, { "radius", "2" }, { "onLoad", "row" } }) }) }));
-            // The words at Whole of a frame run before its child frames are made, as on 32 bits.
+            // The words at Whole of a frame run before its child frames are made.
             CHECK(Notes() == "radius:1:clean;radius:2:clean;row;list;settled:clean;settled:clean;");
             CHECK(FieldOf(list, "Rows") && FieldOf(list, "Rows")->table->pairs.size() == 1);
             CHECK(g_xmlAside == 0);
@@ -7370,7 +7370,7 @@ namespace
             CHECK(Notes() == "mixin;keys;" && Field(Last(), "kind") == "'mixed'" && Field(Last(), "text") == "'t'" && Field(titled, "Texts") == "table");
 
             // Base is After here. The client reads the animations inside the group's level: their words run before those
-            // of the group's own level, where a 32-bit core runs them after.
+            // of the group's own level.
             g_xmlTemplates["GT"] = { El("AnimationGroup", { { "mixin", "M" } }) };
             g_xmlTemplates["AT"] = { El("Alpha", {}, { El("KeyValues", {}, { Pair("step", "1", { { "type", "number" } }) }) }) };
             *g_counts = {};
@@ -7438,7 +7438,7 @@ namespace
             Create(El("Frame", { { "extraTemplate", "Stock" } }));
             Create(Holding({ El("Texture", { { "lateTemplate", "StockArt" } }) }));
             CHECK(g_counts->taken == 1 && g_counts->denied == 3);
-            // After takes one for a texture. At Base this client takes none, where a 32-bit core runs its words: said once.
+            // After takes one for a texture. At Base this client takes none: said once.
             Create(Holding({ El("Texture", { { "extraTemplate", "StockArt" } }) }));
             CHECK(g_counts->taken == 2 && Field(Last(), "stock") == "'x'");
             for (int i = 0; i < 2; ++i) Create(Holding({ El("Texture", { { "baseTemplate", "StockArt" } }) }));

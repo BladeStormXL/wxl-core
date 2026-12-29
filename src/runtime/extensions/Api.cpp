@@ -69,8 +69,6 @@ namespace wxl::runtime::extensions
 
         void* __cdecl ApiGetInterface(const char* name, uint32_t version) { return GetInterface(name, version); }
 
-        /// The x86 table carries the detour and patch members, the 32-bit client's (ApiLowLevel.cpp); the
-        /// x86-64 table has none.
         const WXL_Api g_api = {
             sizeof(WXL_Api),
             WXL_API_VERSION,

@@ -136,8 +136,7 @@ namespace wxl::runtime::loader
         out.load   = load;
         out.info   = info;
         out.name   = name;
-        out.version  = m.version;
-        out.lowLevel = m.lowLevel;
+        out.version = m.version;
         out.beforeLibrary = beforeLibrary;
         out.afterLibrary  = afterLibrary;
         return true;

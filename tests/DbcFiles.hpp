@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The files of the game's tables for the tests of wxl.dbc, read and made here apart from the service: a .dbc file held value
 // by value against what the service answers, a file made for each table of the catalogue, and the rules of the service over
-// those files, the same for both clients.
+// those files.
 
 #pragma once
 
@@ -152,7 +152,7 @@ namespace dbcfiles
                     const float    got  = api.Float(held, row, column);
                     float          asked;
                     std::memcpy(&asked, &want, sizeof asked);
-                    // Bit for bit, but for a NaN, which a 32-bit function's return may quieten.
+                    // Bit for bit, but for a NaN: which one it is does not matter.
                     right = std::memcmp(&got, &want, sizeof got) == 0 || (std::isnan(got) && std::isnan(asked));
                 }
                 else

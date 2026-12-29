@@ -88,16 +88,15 @@ namespace
     // ---- the security of a level ----------------------------------------------------------------------------------
 
     /// The client's answer for the level it tells now. It is as good for the element as for a template.
-    bool LevelTaint(void*, uint64_t* taint, bool* ofTemplate)
+    bool LevelTaint(void*, uint64_t* taint)
     {
-        *taint      = files::LevelTaint(g_told.widget);
-        *ofTemplate = true;
+        *taint = files::LevelTaint(g_told.widget);
         return *taint != 0;
     }
 
     /// The taint in place is none here, or that of the word that made this load: the client puts back what it found,
-    /// so nothing leaks and `leaks` has no meaning.
-    void Run(uint64_t taint, bool, void (*fn)(void* context), void* context)
+    /// so nothing leaks.
+    void Run(uint64_t taint, void (*fn)(void* context), void* context)
     {
         if (files::RunWith(taint, fn, context)) return;
         static bool told = false;
@@ -521,10 +520,9 @@ namespace
     const xml::Host g_host = {
         &NodeName,    &NodeText,       &NodeAttribute,       &NodeAttributeAt, &NodeParent, &NodeFirstChild, &NodeNext,
         &xml::names::TypeIs, &ObjectIs, &xml::names::ClientReads, &WidgetOf,   &WidgetAlive, &LevelTaint,    &Run,
-        &Secure,      &SetField,       &Mixin,               &Append,          &FieldWidget, &CallMethod,    nullptr,
-        nullptr,      &ClassOf,        &TemplateLoad,        &Listen,          true,
-        &ListenFiles, &ListenSources,  &Aside,               &NodeSetName,     &NodeSetText, &NodeSetAttribute, &NodeAdd,
-        &NodeCopy,    &NodeMove,       &NodeRemove,          nullptr,
+        &Secure,      &SetField,       &Mixin,               &Append,          &FieldWidget, &CallMethod,    &TemplateLoad,
+        &Listen,      &ListenFiles,    &ListenSources,       &Aside,           &NodeSetName, &NodeSetText,    &NodeSetAttribute,
+        &NodeAdd,     &NodeCopy,       &NodeMove,            &NodeRemove,
     };
 
     bool g_published = false;

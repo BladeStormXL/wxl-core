@@ -158,9 +158,7 @@ namespace wxl::runtime::script
 
         /// Pushes the value, nil for one that cannot be pushed: one value in every case it returns from. A table is built in a
         /// protected call of its own, so an error raised while it is built leaves nil in its place and the values after it
-        /// follow. Entering that call is not covered in the 32-bit client: the function it runs is a closure made for it, that
-        /// push may run a collection step, and a finalizer that raises there raises a script error of the whole call, as in
-        /// any other push here.
+        /// follow.
         void PushHeld(void* state, const Held& held)
         {
             switch (held.type)
@@ -809,8 +807,6 @@ namespace wxl::runtime::script
     Outcome     OutcomeOf(const Call* call) { return call->outcome; }
     const char* Message(const Call* call) { return call->message.c_str(); }
 
-    bool Ended(const Call* call) { return call->ended; }
-
     int Results(Call* call, void* state)
     {
         if (call->ended) return 0;
@@ -859,25 +855,5 @@ namespace wxl::runtime::script
             Ending ending{ made.type->end, made.self };
             owners::Call(made.type->owner, made.type->name.c_str(), &InvokeEnd, &ending);
         }
-    }
-
-    uint32_t Objects() { return static_cast<uint32_t>(g_made.size()); }
-    uint32_t Added() { return static_cast<uint32_t>(g_entries.size()); }
-
-    void Forget()
-    {
-        g_host = nullptr;
-        g_kept.clear();
-        g_byName.clear();
-        g_entries.clear();
-        g_calls.clear();
-        g_running = nullptr;
-        g_pushings.clear();
-        g_made.clear();
-        g_dropLater.clear();
-        g_releaseLater.clear();
-        g_ended.clear();
-        g_types.clear();
-        g_toldLists.clear();
     }
 }

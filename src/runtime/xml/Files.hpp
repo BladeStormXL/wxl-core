@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The files of the wxl.xml service: who hears each interface file once it is parsed and may change its tree, and who hears
 // each script file once it is read and may give another text. The host tells the files and changes the client's tree; what
-// is asked of it is checked here first, so both clients refuse the same things.
+// is asked of it is checked here first.
 //
 // An element is good in one call: the innermost one that runs, for its own file. The elements of the file are listed at the
 // first one an extension names, and no other pointer is read. An element that was taken out stays readable until every
-// function was called for the file, and is given back to the host then.
+// function was called for the file.
 
 #pragma once
 
@@ -25,9 +25,6 @@ namespace wxl::runtime::xml::files
     void Bind(const Host* host);
 
     // ---- what the host tells, on the main thread --------------------------------------------------------------------
-    /// No function hears the files, the scripts: the host may tell nothing.
-    bool NobodyHearsFiles();
-    bool NobodyHearsSources();
     /// `root` is the outermost element of the file `file`, parsed and not loaded yet. The tree may be another one after it.
     void Parsed(const char* file, void* root);
     /// The script file `file` was read. True: `other` is the text to compile in its place. A file under the WTF folder is told
@@ -67,7 +64,4 @@ namespace wxl::runtime::xml::files
     int __cdecl         NodeRemove(WXL_XmlNode node);
     int __cdecl         OnSource(WXL_XmlSourceFn fn, void* user);
     int __cdecl         SourceSetText(WXL_XmlSource* source, const char* text, uint32_t size);
-
-    /// Forgets everything, the host included: for a test.
-    void Forget();
 }

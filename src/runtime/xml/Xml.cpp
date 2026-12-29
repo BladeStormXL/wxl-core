@@ -55,12 +55,10 @@ namespace wxl::runtime::xml
             void*        node   = nullptr;
             const TypeWords* words  = nullptr;
             uint64_t     taint  = 0;
-            bool         ofTemplate = false;
             bool         based = false; ///< its words at Base have run
             bool         closing = false; ///< its words at After run now
             bool         mute  = false; ///< the client gave no security for it: none of its words runs
             bool         extra = false; ///< a template a word asked for
-            uint64_t     mark  = 0; ///< the number of the last Mark made when it began
         };
 
         /// One thing a level said for a word.
@@ -98,7 +96,6 @@ namespace wxl::runtime::xml
             std::string value;
             uint64_t    taint = 0;
             std::shared_ptr<const Tree> tree; ///< what `level` and `node` name
-            uint64_t    mark  = 0; ///< that of the level
         };
 
         /// The head is what the extension is given.
@@ -123,14 +120,6 @@ namespace wxl::runtime::xml
         std::vector<Level>                              g_open;
         std::unordered_map<void*, std::vector<Kept>>    g_whole;
         std::vector<Kept>                               g_done;
-        struct Mark
-        {
-            uint64_t          number;
-            wxl::stack::Noted at;
-            bool              left = false; ///< a script error jumped over it
-        };
-        std::vector<Mark>                               g_marks;       ///< the calls of Marked, the innermost last
-        uint64_t                                        g_number = 0; ///< the last one given to one of them
         void*                                           g_extra   = nullptr; ///< the object the client reads one more template into, for a word
         std::unordered_set<std::string>                 g_told;
 
@@ -311,7 +300,7 @@ namespace wxl::runtime::xml
         }
 
         /// From here on `kept` holds copies: the client frees the elements of a file at its end, which comes before Done
-        /// when the file is loaded inside another load, and lends an element for one call on 64 bits. `tree` is the one
+        /// when the file is loaded inside another load, and lends an element for one call. `tree` is the one
         /// of the level, made at the first of its words that waits.
         void Hold(Kept& kept, std::shared_ptr<const Tree>& tree)
         {
@@ -376,8 +365,8 @@ namespace wxl::runtime::xml
         }
 
         /// Runs a word once; what it answered.
-        int Run(const Word* word, uint64_t widget, void* level, void* node, const char* value, uint64_t taint, bool leaks,
-                uint32_t flags, void* object = nullptr)
+        int Run(const Word* word, uint64_t widget, void* level, void* node, const char* value, uint64_t taint, uint32_t flags,
+                void* object = nullptr)
         {
             if (!g_host || word->dead || !owners::Running(word->owner)) return WXL_XML_HANDLED;
             Call call;
@@ -391,14 +380,14 @@ namespace wxl::runtime::xml
             call.word            = word;
             call.object          = object;
             call.taint           = taint;
-            g_host->Run(taint, leaks, &Enter, &call);
+            g_host->Run(taint, &Enter, &call);
             return call.answer;
         }
 
         int Run(const Kept& kept, uint32_t flags)
         {
             return Run(kept.word, kept.widget, kept.level, kept.node, kept.hasValue ? kept.value.c_str() : nullptr, kept.taint,
-                       false, flags);
+                       flags);
         }
 
         Kept Keep(const Said& said, uint64_t widget, const Level& level)
@@ -411,22 +400,7 @@ namespace wxl::runtime::xml
             kept.hasValue = said.value != nullptr;
             if (said.value) kept.value = said.value;
             kept.taint = level.taint;
-            kept.mark  = level.mark;
             return kept;
-        }
-
-        void RunDone();
-
-        /// The calls of Marked from the number `mark` on were jumped over by a script error: the levels read under
-        /// them are not told to the end, and their objects are not made. When none of the host stands any more, the load is over
-        /// and nothing of it is kept. Inside a load that goes on, a word at Done of a level that was read still waits
-        /// with those of that load, as long as its widget lives.
-        void Jumped(uint64_t mark)
-        {
-            std::erase_if(g_open, [mark](const Level& level) { return level.mark >= mark; });
-            for (auto& [object, kept] : g_whole) std::erase_if(kept, [mark](const Kept& one) { return one.mark >= mark; });
-            std::erase_if(g_whole, [](const auto& one) { return one.second.empty(); });
-            if (g_marks.empty()) g_done.clear();
         }
 
         /// What every region reads of the level is read: its words at Base run.
@@ -439,7 +413,7 @@ namespace wxl::runtime::xml
             const uint64_t widget = g_host->WidgetOf(level.object);
             if (!widget) return;
             for (const Said& one : said)
-                Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0, level.object);
+                Run(one.word, widget, one.level, one.node, one.value, level.taint, 0, level.object);
         }
 
         /// The level is over: its words at After run, with the ones at Base that did not, and the others are kept for
@@ -483,7 +457,7 @@ namespace wxl::runtime::xml
             // A word may run scripts, which may make elements: nothing of the lists is held over a call.
             for (const Said& one : said)
                 if (one.word->when <= WXL_XML_AFTER)
-                    Run(one.word, widget, one.level, one.node, one.value, level.taint, !level.ofTemplate, 0, level.object);
+                    Run(one.word, widget, one.level, one.node, one.value, level.taint, 0, level.object);
             // Held before the first try: every try of a word is given the same node, which it may compare.
             for (Kept& kept : early)
             {
@@ -715,35 +689,6 @@ namespace wxl::runtime::xml
             return g_host->CallMethod(widget, method, values, count, flags) ? 1 : 0;
         }
 
-        /// The words of the template `name` for the object, the one it inherits first. `asked`: the security of the level that
-        /// asks for it. False when it cannot be taken.
-        bool ExtraLevel(void* object, uint64_t widget, const char* name, uint64_t asked, int depth)
-        {
-            uint64_t    taint = 0;
-            void* const node  = g_host->TemplateTake(name, &taint);
-            if (!node) return false;
-            // A template of the client is read as whoever asks for it.
-            if (!taint) taint = asked;
-            // The whole text is one name, as for the client. It is the node's own: copied before a word runs.
-            const char* const inherits = depth < 16 ? g_host->NodeAttribute(node, "inherits") : nullptr;
-            if (inherits && *inherits) ExtraLevel(object, widget, std::string(inherits).c_str(), taint, depth + 1);
-            // A word of an inherited template may have ended the widget.
-            if (g_host && g_alive && g_host->WidgetAlive(widget))
-            {
-                Level level;
-                level.object     = object;
-                level.node       = node;
-                level.words      = WordsOf(object, g_host->ClassOf(object));
-                level.taint      = taint;
-                level.ofTemplate = true;
-                level.extra      = true;
-                level.mark       = g_number;
-                if (level.words->any) Close(level);
-            }
-            if (g_host) g_host->TemplateGive(name);
-            return true;
-        }
-
         int __cdecl ApiTemplate(WXL_XmlCall* call, const char* name)
         {
             if (!Running(call) || !name || !*name || std::strlen(name) > WXL_XML_MAX_NAME) return 0;
@@ -751,14 +696,10 @@ namespace wxl::runtime::xml
             void* const       object  = running->object;
             if (!object || running->word->when > WXL_XML_AFTER || !g_host->WidgetAlive(call->widget)) return 0;
             if (g_host->ObjectIs(object, "Frame")) return 0;
-            if (g_host->TemplateLoad)
-            {
-                void* const outer  = std::exchange(g_extra, object);
-                int         loaded = 0;
-                wxl::stack::Around([&] { loaded = g_host->TemplateLoad(call->widget, name); }, [outer] { g_extra = outer; });
-                return loaded ? 1 : 0;
-            }
-            return ExtraLevel(object, call->widget, name, running->taint, 0) ? 1 : 0;
+            void* const outer  = std::exchange(g_extra, object);
+            int         loaded = 0;
+            wxl::stack::Around([&] { loaded = g_host->TemplateLoad(call->widget, name); }, [outer] { g_extra = outer; });
+            return loaded ? 1 : 0;
         }
 
         const WXL_XmlApi g_api = {
@@ -809,8 +750,6 @@ namespace wxl::runtime::xml
 
     const WXL_XmlApi* Api() { return &g_api; }
 
-    bool Idle() { return g_alive == 0; }
-
     void LevelBegan(void* object, uintptr_t type, void* node)
     {
         if (!g_alive || !g_host || !object || !node) return;
@@ -821,8 +760,7 @@ namespace wxl::runtime::xml
         level.node   = node;
         level.words  = words;
         level.extra  = object == g_extra;
-        level.mark   = g_number;
-        level.mute   = !g_host->LevelTaint(node, &level.taint, &level.ofTemplate);
+        level.mute   = !g_host->LevelTaint(node, &level.taint);
         if (level.mute) TellOnce("the client gives no security for the level of a widget: its words do not run");
         g_open.push_back(level);
     }
@@ -838,20 +776,6 @@ namespace wxl::runtime::xml
             const Level level = g_open[i];
             if (level.words->base && !level.mute) Base(level);
             return;
-        }
-    }
-
-    void TemplateReleased(void* node)
-    {
-        if (g_open.empty() || !node) return;
-        // A template is held by one reader at a time, so one level at most is being read on it.
-        for (size_t i = g_open.size(); i-- > 0;)
-        {
-            if (g_open[i].node != node) continue;
-            const Level level = g_open[i];
-            g_open.erase(g_open.begin() + static_cast<ptrdiff_t>(i));
-            Close(level);
-            break;
         }
     }
 
@@ -877,23 +801,7 @@ namespace wxl::runtime::xml
         RunWhole(object);
     }
 
-    void ObjectLoaded(void* object)
-    {
-        if (g_open.empty() && g_whole.empty()) return;
-        for (size_t i = 0; g_host && !g_host->tellsEnds && i < g_open.size();)
-        {
-            if (g_open[i].object != object)
-            {
-                ++i;
-                continue;
-            }
-            const Level level = g_open[i];
-            g_open.erase(g_open.begin() + static_cast<ptrdiff_t>(i));
-            Close(level);
-            i = 0; // the word may have opened and closed others
-        }
-        RunWhole(object);
-    }
+    void ObjectLoaded(void* object) { RunWhole(object); }
 
     void BeforeOnLoad()
     {
@@ -913,37 +821,6 @@ namespace wxl::runtime::xml
         g_done = std::move(still);
     }
 
-    void Marked(Around around, void (*fn)(void*), void* context)
-    {
-        const volatile char place  = 0;
-        const uint64_t      number = ++g_number;
-        uint64_t            jumped = 0;
-        while (!g_marks.empty() && (g_marks.back().left || !g_marks.back().at.Stands()))
-        {
-            jumped = g_marks.back().number;
-            g_marks.pop_back();
-        }
-        if (jumped) Jumped(jumped);
-        g_marks.push_back(Mark{ number, wxl::stack::Noted(&place) });
-
-        bool returned = false;
-        wxl::stack::Around([&] { fn(context), returned = true; },
-                           [&] {
-                               for (Mark& mark : g_marks)
-                                   if (!returned && mark.number == number) mark.left = true;
-                           });
-
-        size_t at = g_marks.size();
-        while (at > 0 && g_marks[at - 1].number != number) --at;
-        // The interface ended meanwhile: nothing here is its business any more.
-        if (at == 0) return;
-        jumped = at < g_marks.size() ? g_marks[at].number : 0;
-        g_marks.erase(g_marks.begin() + static_cast<ptrdiff_t>(at), g_marks.end());
-        if (jumped) Jumped(jumped);
-        g_marks.pop_back();
-        if (around == Around::Scope && g_marks.empty() && (!g_done.empty() || !g_open.empty())) RunDone();
-    }
-
     void LoadEnded(bool whole)
     {
         g_open.clear();
@@ -952,18 +829,11 @@ namespace wxl::runtime::xml
         else g_done.clear();
     }
 
-    void ObjectGone(void* object)
-    {
-        if (!g_open.empty()) std::erase_if(g_open, [object](const Level& level) { return level.object == object; });
-        if (!g_whole.empty()) g_whole.erase(object);
-    }
-
     void InterfaceEnded()
     {
         g_open.clear();
         g_whole.clear();
         g_done.clear();
-        g_marks.clear();
     }
 
     void MethodRaised(uint64_t widget, const char* method, const char* text)
@@ -984,23 +854,5 @@ namespace wxl::runtime::xml
         TellOnce(std::string(method) + " of " + who + " raised a script error: " + (text ? text : "?"));
     }
 
-    uint32_t Words() { return g_alive; }
-    uint32_t OpenLevels() { return static_cast<uint32_t>(g_open.size()); }
     uint32_t Waiting() { return static_cast<uint32_t>(g_done.size()); }
-
-    void Forget()
-    {
-        g_host = nullptr;
-        g_words.clear();
-        g_alive = 0;
-        ++g_version;
-        g_types.clear();
-        g_open.clear();
-        g_whole.clear();
-        g_done.clear();
-        g_marks.clear();
-        g_extra   = nullptr;
-        g_told.clear();
-        files::Forget();
-    }
 }

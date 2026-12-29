@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What the client itself names in an interface file: its types of widgets with the one each is made from, and the
-// attributes and elements its loader asks a node for. The 32-bit and the 64-bit client read the same ones.
+// attributes and elements its loader asks a node for.
 
 #pragma once
 

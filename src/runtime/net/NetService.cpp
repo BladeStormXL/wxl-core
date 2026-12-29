@@ -32,7 +32,7 @@ namespace wxl::runtime::net
         }
 
         /// An exception ends here and goes on as the fault the owners' guard catches: the function is the
-        /// extension's bare one, and in 32 bits an exception that nothing catches on its way ends the process.
+        /// extension's bare one.
         void CallCreateHandler(void* context)
         {
             const auto& held = *static_cast<const CreateHandler*>(context);

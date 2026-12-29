@@ -117,8 +117,8 @@ target_link_libraries(wxl-bench PRIVATE wxl_common WarcraftXL::sdk)
 target_compile_definitions(wxl-bench PRIVATE ${WXL_DEFS})
 add_test(NAME bench COMMAND wxl-bench)
 
-# --- a host that links the common part: the stages called by hand, the SDK's examples without a hook or a client
-# address loaded, events sent, an extension that faults and one that throws disabled while the host goes on, a DLL
+# --- a host that links the common part: the stages called by hand, the SDK's examples loaded,
+# events sent, an extension that faults and one that throws disabled while the host goes on, a DLL
 # of another architecture refused.
 if(WXL_SDK_DIR)
     set(wxl_sdk_examples "${WXL_SDK_DIR}/examples")

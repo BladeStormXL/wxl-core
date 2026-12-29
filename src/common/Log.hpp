@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The leveled log of each binary (the DLL and the patcher each have their own).
+// The leveled log.
 
 #pragma once
 
@@ -38,11 +38,7 @@ namespace wxl::log
     /// Opens the file sink (truncated: one file per session), once.
     void Open(const char* path);
 
-    /// The same with `relative` under the folder of the program's exe, wherever the program was started from; under
-    /// the current folder when that one cannot be named or written. Loads nothing: good under the loader lock.
-    void OpenBesideExe(const char* relative);
-
-    /// Writes to the console too (command-line tools): Warn and above to stderr, the rest to stdout.
+    /// Writes to the console too (the tests): Warn and above to stderr, the rest to stdout.
     void EnableConsole(const char* prefix);
 
     /// Whether a line at `level` would be written; the WLOG_* macros format nothing otherwise.

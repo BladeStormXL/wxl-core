@@ -4,8 +4,6 @@
 
 #include "wxl/abi/Plugin.h"
 
-#include <cstring>
-
 namespace wxl::runtime::net
 {
     void Handlers::SetFirst(uint32_t first) { m_first.store(first, std::memory_order_relaxed); }
@@ -100,25 +98,5 @@ namespace wxl::runtime::net
             return true;
         }
         return false;
-    }
-
-    bool Split(const uint8_t* data, uint32_t base, uint32_t read, uint32_t size, Message& out)
-    {
-        if (!data || read < base || read > size || size - read < 2) return false;
-        const uint8_t* at = data + (read - base);
-        uint16_t       opcode;
-        std::memcpy(&opcode, at, sizeof opcode);
-        out.opcode = opcode;
-        out.body   = at + 2;
-        out.size   = size - read - 2;
-        return true;
-    }
-
-    std::vector<uint8_t> Frame(uint32_t opcode, const void* data, uint32_t size)
-    {
-        std::vector<uint8_t> bytes(sizeof opcode + size);
-        std::memcpy(bytes.data(), &opcode, sizeof opcode);
-        if (size) std::memcpy(bytes.data() + sizeof opcode, data, size);
-        return bytes;
     }
 }

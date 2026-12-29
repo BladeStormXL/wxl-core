@@ -297,7 +297,7 @@ namespace wxl::host
         iface::Bind(&g_host);
         ui::SetEventNames(&OnEventNames);
         ui::SetLoad(&OnLoad);
-        // A client from before load_files: the table ends before LoadFiles, as that of the 32-bit core does.
+        // A client from before load_files: the table ends before LoadFiles.
         static WXL_InterfaceApi table = *iface::Api();
         if (ui::HasLogin())
         {

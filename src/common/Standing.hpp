@@ -5,11 +5,11 @@
 // than the one a function was called with, a coroutine kept from before, that call may be anywhere further out: no destructor of the
 // frames between runs, and neither does the line that would take the note back.
 //
-// But the jump of both clients (longjmp) unwinds the stack as Windows does for a fault, and has the handler of every frame it leaves
+// But the jump of the client (longjmp) unwinds the stack as Windows does for a fault, and has the handler of every frame it leaves
 // called. So a note is taken back by such a handler, of a frame around the call (Around): it goes at the very moment its call is over,
 // by a return, a fault, an exception or a jump, and it is kept in the core's own memory. Nothing is concluded from what lies on the stack.
 //
-// NOT COVERED: a jump that has no handler called, one that puts the registers back by itself. Neither client has one; an extension that
+// NOT COVERED: a jump that has no handler called, one that puts the registers back by itself. The client has none; an extension that
 // jumps so over the core's functions leaves their notes behind. A place is kept with most of them for that: a call can only be open for
 // one further in on the stack, so such a note is over once something further out than the function that made the call asks. Asked from
 // that function itself, or from further in, it is believed: a walk of the bus is taken for open and lets nothing go, and what ran
@@ -24,7 +24,6 @@
 #include <list>
 #include <type_traits>
 #include <utility>
-
 
 namespace wxl::stack
 {

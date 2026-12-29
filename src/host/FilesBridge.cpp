@@ -114,7 +114,7 @@ namespace wxl::host
     bool PublishFiles()
     {
         if (!client::g_files) return false;
-        // A client that lists no folder: the table ends before List, as that of the 32-bit core does.
+        // A client that lists no folder: the table ends before List.
         static WXL_FilesApi table = { offsetof(WXL_FilesApi, List), WXL_FILES_API_VERSION, &Read, nullptr, nullptr };
         if (cf::HasList())
         {

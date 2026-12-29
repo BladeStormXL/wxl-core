@@ -45,14 +45,13 @@ namespace wxl::runtime::extensions
                 WLOG_ERROR("extensions: '%s' refused: too many extensions", ext.name);
                 return false;
             }
-            if (ext.lowLevel) owners::GrantLowLevel(id);
             if (g_host.extensionLoading) g_host.extensionLoading();
             g_modules.push_back(Loaded{ id, ext.module });
             int loaded = 0;
             if (!owners::Run(id, "WXL_Load", [&] { loaded = ext.load(&Api()); })) return false;
             if (!loaded)
             {
-                // Left loaded, its code no longer called: a detour it attached may be on a stack.
+                // Left loaded, its code no longer called: the client may still hold a function of it.
                 owners::Disable(id, "it declined to initialise (WXL_Load returned 0)");
                 return false;
             }

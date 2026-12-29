@@ -148,11 +148,9 @@ namespace wxl::runtime::script
     Outcome OutcomeOf(const Call* call);
     /// The text of the script error: what Fail was given, or the function's name and why it was not run to its end.
     const char* Message(const Call* call);
-    /// Pushes the results on `state` with the host's pushes, which may raise; answers how many.
+    /// Pushes the results on `state` with the host's pushes, which may raise; answers how many. 0, with nothing of the script
+    /// state touched, when the interface the call was made on ended while its function ran.
     int Results(Call* call, void* state);
-    /// Whether the interface the call was made on ended while its function ran. Nothing of its script state may be
-    /// touched then: Results answers 0, no error is raised, and the host leaves the stack alone.
-    bool Ended(const Call* call);
     /// Gives the record back, once the protected call has returned and before the host raises on a path that never
     /// comes back to it. For a function that was left by a jump, the current owner is put back as Open found it.
     void End(Call* call);
@@ -167,12 +165,4 @@ namespace wxl::runtime::script
     void ObjectEnded(uint64_t object);
     /// Once in a frame, outside every script: the extensions hear the end of the objects noted since.
     void Frame();
-    /// How many objects have not heard their end yet.
-    uint32_t Objects();
-
-    /// How many functions are added.
-    uint32_t Added();
-
-    /// Forgets everything, the host included: for a test.
-    void Forget();
 }

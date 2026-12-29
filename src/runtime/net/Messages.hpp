@@ -89,13 +89,6 @@ namespace wxl::runtime::net
         uint32_t       size   = 0;
     };
 
-    /// The opcode and body of a CDataStore's unread bytes (`data` holds bytes `base` on, `read` and `size`
-    /// count from the stream's start); false when fewer than the two opcode bytes are left.
-    bool Split(const uint8_t* data, uint32_t base, uint32_t read, uint32_t size, Message& out);
-
-    /// What NetClient::Send is handed: the opcode as four bytes, then the body.
-    std::vector<uint8_t> Frame(uint32_t opcode, const void* data, uint32_t size);
-
     /// The host's connection to a world server. Both are called on the main thread.
     struct Host
     {
@@ -124,8 +117,4 @@ namespace wxl::runtime::net
 
     /// The host's connection is gone: Connected answers 0 and Send WXL_E_NOT_FOUND from here on.
     void Unbind();
-
-    /// The same over the 32-bit client's connection; its dispatch hook is the "net" feature, the one that calls
-    /// CharacterCreating the "character-create" feature (client/ClientConnection/CharacterCreate.cpp).
-    void Publish();
 }

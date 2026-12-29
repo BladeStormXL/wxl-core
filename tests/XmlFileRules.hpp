@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// What the files of wxl.xml promise, checked through the service's table in the same way over a 32-bit and a 64-bit core. Three
-// extensions hear the files, in this order; the bench of each core gives a load of an interface file and of a script file.
+// What the files of wxl.xml promise, checked through the service's table. Three
+// extensions hear the files, in this order; the bench gives a load of an interface file and of a script file.
 
 #pragma once
 

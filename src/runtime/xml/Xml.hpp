@@ -8,10 +8,7 @@
 // at the end of the level. The ones at Whole wait until every level of the widget is read, the ones at Done until the
 // outermost element is made. A type of widget that has no word costs one lookup in LevelBegan and nothing afterwards.
 //
-// The two clients tell the ends in two ways, and a host uses one (`tellsEnds`). The 32-bit one: a level is over when its
-// template is given back (TemplateReleased) or when its widget has read them all (ObjectLoaded), and the outermost element
-// is made when the last call of Marked ends. The 64-bit one says the end of each level (LevelEnded) and of each outermost
-// load (LoadEnded).
+// The client says the end of each level (LevelEnded) and of each outermost load (LoadEnded).
 //
 // An element is read during the call that told it and never after: the client frees the elements of a file at its end, which
 // comes before Done when the file is loaded inside another load. What a word at Whole or at Done is given is a copy of the
@@ -24,7 +21,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace wxl::runtime::xml
 {
@@ -51,14 +47,12 @@ namespace wxl::runtime::xml
         uint64_t (*WidgetOf)(void* object);
         int (*WidgetAlive)(uint64_t widget);
 
-        /// The security of the level that begins on `node` now, as a number Run takes: the template's when the node
-        /// is an addon's template being inherited or an element written inside one, else the one in place. `ofTemplate`: the
-        /// node is a template being inherited, or that element. False when the client gives none: no word of the level runs.
-        bool (*LevelTaint)(void* node, uint64_t* taint, bool* ofTemplate);
-        /// Runs fn(context) with that security in place, one scope open, and puts back what it found. With `leaks`,
-        /// the security is left alone going in, and what a read told is left in place going out when the client's own
-        /// read would have left it. When the client takes no such number, fn is not called: no word runs another way.
-        void (*Run)(uint64_t taint, bool leaks, void (*fn)(void* context), void* context);
+        /// The security of the level that begins on `node` now, as a number Run takes. False when the client gives none: no word
+        /// of the level runs.
+        bool (*LevelTaint)(void* node, uint64_t* taint);
+        /// Runs fn(context) with that security in place, one scope open, and puts back what it found. When the client takes no
+        /// such number, fn is not called: no word runs another way.
+        void (*Run)(uint64_t taint, void (*fn)(void* context), void* context);
 
         // ---- what a word does on a widget: inside Run, raising no script error ----------------------------------
         int (*Secure)();
@@ -69,21 +63,12 @@ namespace wxl::runtime::xml
         int (*CallMethod)(uint64_t widget, const char* method, const WXL_ScriptValue* values, uint32_t count, uint32_t flags);
 
         // ---- one more template for a widget ---------------------------------------------------------------------
-        /// The element of the template `name`, held until TemplateGive, with the security it was stored with as a
-        /// number Run takes, 0 for none; null when there is none or when it is being read.
-        void* (*TemplateTake)(const char* name, uint64_t* taint);
-        void (*TemplateGive)(const char* name);
-        /// The number LevelBegan takes for the class of the object.
-        uintptr_t (*ClassOf)(void* object);
         /// The client reads the template `name` into the widget as one more level, with the calls of any level; 0 when
-        /// it does not. Null: the registry runs the words of the template by itself (TemplateTake).
+        /// it does not.
         int (*TemplateLoad)(uint64_t widget, const char* name);
 
         /// Told when the first word is declared and when the last one is gone; may be null.
         void (*Listen)(bool words);
-        /// The host says the end of each level (LevelEnded): a level still open when its object is loaded was stopped by a
-        /// script error. Else ObjectLoaded ends the levels of the object.
-        bool tellsEnds;
 
         // ---- the files (Files.hpp): what the registry asks was checked by it --------------------------------------
         /// Told when the first function of OnFile (of OnSource) is given and when the last one is gone. False when the client
@@ -100,8 +85,6 @@ namespace wxl::runtime::xml
         void* (*NodeCopy)(void* node, void* parent, void* before);
         int (*NodeMove)(void* node, void* parent, void* before);
         int (*NodeRemove)(void* node);
-        /// Gives back a removed element with all under it; null for a client that does it by itself at the end of the call.
-        void (*NodeFree)(void* node);
     };
 
     /// Names the host, null for none: Declare then answers WXL_E_UNSUPPORTED. Registers what a disabled extension
@@ -111,44 +94,24 @@ namespace wxl::runtime::xml
     /// The service's table.
     const WXL_XmlApi* Api();
 
-    /// True while no word is declared: the host may then tell nothing.
-    bool Idle();
-
     /// The client starts to read the level `node` of `object`. `type` is a number that is the same for every object
     /// of one class and differs between classes.
     void LevelBegan(void* object, uintptr_t type, void* node);
     /// What every region reads of the level `node` of `object` is read: the words at Base run. A host that never
     /// says it for a kind of object has them run with the words at After.
     void LevelBase(void* object, void* node);
-    /// The template `node` is given back: its level, when one is being read, is over.
-    void TemplateReleased(void* node);
     /// The level `node` of `object` is read, the part of the widget's class included: its words at After run. When it
     /// was the last one open, so do the words at Whole, before the client makes the child frames; an animation's wait
     /// for ObjectLoaded, since its group has not read its own level yet.
     void LevelEnded(void* object, void* node);
-    /// Every level of `object` is read, and its OnLoad has not run: the levels still open are over, then the words
-    /// at Whole run.
+    /// Every level of `object` is read, and its OnLoad has not run: the words at Whole run. A level still
+    /// open was stopped by a script error.
     void ObjectLoaded(void* object);
     /// The OnLoad of a frame is about to run: the early words that wait are tried again.
     void BeforeOnLoad();
-    /// What a function of the host calls the client's loader for: Scope the making of an element, and what runs the OnLoad of a
-    /// widget; Reading the reading of one level.
-    enum class Around { Scope, Reading };
-    /// Makes that call, fn(context). They nest, and the words at Done run when a scope ends and none is open any more. After a script
-    /// error that jumped over some, the next one, or the end of one further out, drops what they had begun: all that waits when none
-    /// is left, as LoadEnded(false).
-    void Marked(Around around, void (*fn)(void* context), void* context);
-    template <class F>
-    void Marked(Around around, F&& f)
-    {
-        using Fn = std::remove_reference_t<F>;
-        Marked(around, [](void* p) { (*static_cast<Fn*>(p))(); }, const_cast<void*>(static_cast<const void*>(&f)));
-    }
     /// The outermost load is over. Whole: the words at Done run. Else nothing of it is kept: its widget was destroyed,
     /// or a script error stopped it. A level left open belongs to an object whose load an error stopped: it is dropped.
     void LoadEnded(bool whole);
-    /// The object is destroyed: nothing waits for it any more.
-    void ObjectGone(void* object);
     /// The interface in place ends: what waited is dropped, the declarations stay.
     void InterfaceEnded();
 
@@ -156,12 +119,6 @@ namespace wxl::runtime::xml
     /// line is said once.
     void MethodRaised(uint64_t widget, const char* method, const char* text);
 
-    /// How many words are declared and alive.
-    uint32_t Words();
-    /// How many levels are being read, and how many calls wait for Done.
-    uint32_t OpenLevels();
+    /// How many calls wait for Done.
     uint32_t Waiting();
-
-    /// Forgets everything, the host included: for a test.
-    void Forget();
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Each extension's declared settings as a WXL_SettingsSet named after it: what the script functions of the sets
-// (runtime/script/SettingsFunctions.hpp) and, in the 32-bit client, the profiles reach them by.
+// (runtime/script/SettingsFunctions.hpp) reach them by.
 
 #pragma once
 

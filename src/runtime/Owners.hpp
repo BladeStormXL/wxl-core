@@ -19,10 +19,6 @@ namespace wxl::runtime::owners
     /// Answers kCore when the table is full.
     Id Add(const char* name, const char* folder = nullptr);
 
-    /// permissions.low_level (raw detours and patches); the core has it.
-    void GrantLowLevel(Id owner);
-    bool LowLevel(Id owner);
-
     /// "" for the core.
     const char* Folder(Id owner);
 
@@ -79,12 +75,8 @@ namespace wxl::runtime::owners
     /// Takes back what an owner holds of one kind; answers how many.
     using TakeBack = uint32_t (*)(Id owner);
 
-    /// Answers how many of one kind an owner keeps through Disable.
-    using Kept = uint32_t (*)(Id owner);
-
-    /// Registers a kind of thing Disable takes back, named for the log ("subscriptions"); `kept`, if any,
-    /// counts the ones of that kind it leaves in place (resident hooks).
-    void OnDisable(const char* what, TakeBack takeBack, Kept kept = nullptr);
+    /// Registers a kind of thing Disable takes back, named for the log ("subscriptions").
+    void OnDisable(const char* what, TakeBack takeBack);
 
     /// Stops calling the owner's code and takes back everything registered with OnDisable. Once.
     void Disable(Id owner, const char* reason);

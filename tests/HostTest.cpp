@@ -128,12 +128,12 @@ int main(int argc, char** argv)
     CHECK(SetCurrentDirectoryA(g_root.c_str()));
     DeleteFileA("Extensions\\wxl-test-greets\\wxl-test-greets.ini");
 
-    const std::string mine = mf::CoreArch(), other = mine == "x86" ? "x64" : "x86";
+    const std::string mine = mf::CoreArch(), other = "x86";
     const std::string currentDll = g_current + "\\wxl-test-current.dll";
     for (const char* name : { "wxl-events", "wxl-tally", "wxl-test-greets", "wxl-test-crashes", "wxl-test-raises" })
         StageBuilt(name);
-    // The same DLL three more times, each named after its folder: at the startup stage, under a manifest of the
-    // other architecture, and under one that names none (an x86 DLL's).
+    // The same DLL three more times, each named after its folder: at the startup stage, under a manifest of
+    // another architecture, and under one that names none (it counts as x86).
     Stage("early", currentDll, Manifest(", \"arch\": \"" + mine + "\", \"load\": \"startup\""));
     Stage("other-arch", currentDll, Manifest(", \"arch\": \"" + other + "\""));
     Stage("unnamed-arch", currentDll, Manifest(""));
@@ -175,17 +175,13 @@ int main(int argc, char** argv)
     ext::LoadEngine();
     CHECK(g_seams == "<>ss<><><><><>E." && g_extensionsLoaded == 6);
 
-    // The other architecture is refused before LoadLibrary, both architectures named; so is a manifest that
-    // names none when this host is not x86.
+    // Another architecture is refused before LoadLibrary, both architectures named; so is a manifest that names none.
     CHECK(Logged("extensions: 'other-arch' refused: wxl.json says an " + other + " DLL (extension.arch); this core is " +
                  mine + " and loads " + mine + " extensions only"));
     CHECK(OwnerOf("other-arch") == owners::kCore);
     CHECK(!GetModuleHandleA("other-arch.dll"));
-    if (mine != "x86")
-    {
-        CHECK(Logged("extensions: 'unnamed-arch' refused: wxl.json says an x86 DLL (extension.arch); this core is " + mine));
-        CHECK(!GetModuleHandleA("unnamed-arch.dll"));
-    }
+    CHECK(Logged("extensions: 'unnamed-arch' refused: wxl.json says an x86 DLL (extension.arch); this core is " + mine));
+    CHECK(!GetModuleHandleA("unnamed-arch.dll"));
 
     // The service example: published and used once every extension had loaded.
     CHECK(Logged("wxl-tally: total 5"));

@@ -33,7 +33,6 @@ namespace wxl::runtime::loader
         const WXL_PluginInfo* info   = nullptr;
         const char*           name   = nullptr;   ///< info->name, or the folder name
         std::string           version;            ///< extension.version of its manifest, empty when absent
-        bool                  lowLevel = false;   ///< its manifest grants permissions.low_level
         Mark                  beforeLibrary;      ///< just before LoadLibrary
         Mark                  afterLibrary;       ///< just after it (the DLL mapped, its static initialisers run)
     };

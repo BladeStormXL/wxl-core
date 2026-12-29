@@ -10,7 +10,6 @@
 #include <windows.h>
 
 #include <cstdio>
-#include <cstring>
 #include <string>
 
 namespace
@@ -175,25 +174,6 @@ int main(int argc, char** argv)
     CHECK(patched.Set(1, 0x600, &HandlerA, nullptr) == WXL_OK);
     patched.SetFirst(0x700);
     CHECK(!patched.Find(0x600, found));
-
-    // The split: opcode then body, from the store's read position; too short is no message.
-    const uint8_t stream[] = { 0x21, 0x05, 0x00, 0x00, 0x80, 0x3F, 0xAA };
-    net::Message  message;
-    CHECK(net::Split(stream, 0, 0, sizeof stream, message));
-    CHECK(message.opcode == 0x521 && message.body == stream + 2 && message.size == 5);
-    CHECK(net::Split(stream + 2, 2, 2, sizeof stream, message) && message.opcode == 0);
-    CHECK(net::Split(stream, 0, 5, sizeof stream, message) && message.size == 0);
-    CHECK(!net::Split(stream, 0, 6, sizeof stream, message));
-    CHECK(!net::Split(stream, 0, 8, sizeof stream, message));
-    CHECK(!net::Split(stream, 4, 2, sizeof stream, message));
-    CHECK(!net::Split(nullptr, 0, 0, 4, message));
-
-    // The frame: four opcode bytes, then the body.
-    const uint8_t body[] = { 1, 2, 3 };
-    const auto    frame  = net::Frame(0x522, body, sizeof body);
-    const uint8_t want[] = { 0x22, 0x05, 0x00, 0x00, 1, 2, 3 };
-    CHECK(frame.size() == sizeof want && std::memcmp(frame.data(), want, sizeof want) == 0);
-    CHECK(net::Frame(0x523, nullptr, 0).size() == 4);
 
     Creations(argv[1]);
 

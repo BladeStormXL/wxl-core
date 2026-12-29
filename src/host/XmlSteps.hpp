@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The script functions the words of the interface files use on a 64-bit client (XmlBridge.cpp), as one text: what they do is
-// plain Lua 5.1 of the client, so a test runs the same text in the Lua of the 32-bit one.
+// The script functions the words of the interface files use (XmlBridge.cpp), as one text: plain Lua 5.1 of the client.
 
 #pragma once
 

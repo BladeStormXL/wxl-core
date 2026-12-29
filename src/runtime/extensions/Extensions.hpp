@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Loading the extensions of Extensions\, in three stages of the host's startup. The host calls each stage where
-// its own startup reaches it: the 32-bit client from three detours (ClientLoader.cpp), a host that links the core
-// from its own code.
+// its own startup reaches it.
 
 #pragma once
 

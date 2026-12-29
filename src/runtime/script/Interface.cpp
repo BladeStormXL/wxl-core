@@ -92,8 +92,8 @@ namespace wxl::runtime::iface
             return false;
         }
 
-        /// Whose code raises the event: the caller when it declared it; for the core's own stack (a detour of an
-        /// extension runs there), the first of its declarers still running. WXL_OK; WXL_E_INVALID_ARGUMENT when the
+        /// Whose code raises the event: the caller when it declared it; for the core's own stack (a function of an
+        /// extension the core did not call runs there), the first of its declarers still running. WXL_OK; WXL_E_INVALID_ARGUMENT when the
         /// caller did not declare it; WXL_E_DENIED when the extensions it would be raised for are all disabled.
         int Raiser(const Event& event, owners::Id* out)
         {

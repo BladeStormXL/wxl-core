@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The catalogue of wxl.dbc: the tables of the 3.3.5a client and the columns of their files, by name. One for both
-// clients; Catalog.gen.cpp is generated.
+// The catalogue of wxl.dbc: the tables of the 3.3.5a client and the columns of their files, by name.
+// Catalog.gen.cpp is generated.
 
 #pragma once
 

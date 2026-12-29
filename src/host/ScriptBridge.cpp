@@ -595,7 +595,7 @@ namespace wxl::host
         // registry's, and nothing reads the size but the extensions.
         static WXL_ScriptApi table = *script::Api();
         if (!lua::HasKept()) table.structSize = offsetof(WXL_ScriptApi, FunctionIs);
-        // It ends before MouseFocus for a client that has not both, as that of the 32-bit core does.
+        // It ends before MouseFocus for a client that has not both.
         else if (widgets::HasMouse() && ui::HasLogin())
         {
             table.structSize   = sizeof table;

@@ -16,6 +16,6 @@ namespace wxl::runtime::settings
     void Publish();
 
     /// Has `declared(ext)` called each time an extension has declared its settings: the host shows them where it
-    /// can (the 32-bit client: the profiles and its Lua). One function; null for none.
+    /// can. One function; null for none.
     void OnDeclared(void (*declared)(const std::string& ext));
 }

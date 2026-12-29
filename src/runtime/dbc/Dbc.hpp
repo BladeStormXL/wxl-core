@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The wxl.dbc service: names, columns and types, the same for both clients. The rows are read by a Source, which each
-// client has its own of: engine/dbc/ClientRows.cpp and host/DbcBridge.cpp.
+// The wxl.dbc service: names, columns and types. The rows are read by a Source, the host's (host/DbcBridge.cpp).
 
 #pragma once
 
