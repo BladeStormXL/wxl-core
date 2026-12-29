@@ -25,47 +25,11 @@
 #include <type_traits>
 #include <utility>
 
-#if defined(WXL_ARCH_X86)
-/// The handler of a frame of Around, a C function so the image's SafeSEH table can name it.
-extern "C" inline EXCEPTION_DISPOSITION __cdecl wxl_stack_x86_left(EXCEPTION_RECORD* record, void* establisher, CONTEXT*, void*);
-#endif
 
 namespace wxl::stack
 {
     namespace detail
     {
-#if defined(WXL_ARCH_X86)
-        /// One registration on the thread's handler chain: the record the system walks, then ours.
-        struct Registration
-        {
-            void* prev;
-            void* handler;
-            void (*over)(void*);
-            void*         note;
-            volatile bool linked;
-
-            Registration(void (*fn)(void*), void* what) noexcept
-                : prev(seh::x86::ChainHead()), handler(reinterpret_cast<void*>(&wxl_stack_x86_left)), over(fn), note(what), linked(true)
-            {
-                seh::x86::SetChainHead(this);
-            }
-            ~Registration()
-            {
-                if (!linked) return;
-                linked = false;
-                seh::x86::SetChainHead(prev);
-                over(note);
-            }
-            Registration(const Registration&)            = delete;
-            Registration& operator=(const Registration&) = delete;
-        };
-
-        WXL_NOINLINE inline void Enclose(void (*fn)(void*), void* context, void (*over)(void*), void* note)
-        {
-            const Registration registration(over, note);
-            fn(context);
-        }
-#else
         WXL_NOINLINE inline void Enclose(void (*fn)(void*), void* context, void (*over)(void*), void* note)
         {
             __try
@@ -77,7 +41,6 @@ namespace wxl::stack
                 over(note);
             }
         }
-#endif
     }
 
     /// f(), then over(), once, however the call ends. After a jump over() runs before anything where the jump lands, while the frames
@@ -167,18 +130,3 @@ namespace wxl::stack
     };
 }
 
-#if defined(WXL_ARCH_X86)
-/// Called by the system for each frame it unwinds, and first to ask who takes a fault: nobody here.
-extern "C" inline __attribute__((used)) EXCEPTION_DISPOSITION __cdecl wxl_stack_x86_left(EXCEPTION_RECORD* record, void* establisher,
-                                                                                         CONTEXT*, void*)
-{
-    auto* const frame = static_cast<::wxl::stack::detail::Registration*>(establisher);
-    if ((record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) && frame->linked)
-    {
-        frame->linked = false; // the system takes it off the chain itself
-        frame->over(frame->note);
-    }
-    return ExceptionContinueSearch;
-}
-__asm__(".safeseh _wxl_stack_x86_left");
-#endif

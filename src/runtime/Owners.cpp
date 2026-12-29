@@ -105,7 +105,6 @@ namespace wxl::runtime::owners
             }
         }
 
-#if !defined(WXL_ARCH_X86)
         std::atomic<bool (*)()> g_hostFault{ nullptr };
 
         /// The filter of the guard, run where the fault was raised, before any frame is unwound. A fault of the
@@ -132,23 +131,6 @@ namespace wxl::runtime::owners
                 return false;
             }
         }
-#else
-        /// Holds no object with a destructor: the guard may leave it through a longjmp. The owner's code is
-        /// reached by a call of its own (seh::Called), which is what the x86-64 guard covers.
-        __declspec(noinline) bool Guarded(void (*fn)(void*), void* context, seh::Fault* fault)
-        {
-            WXL_SEH_TRY(seh::Catch::Any)
-            {
-                seh::Called(fn, context);
-                return true;
-            }
-            WXL_SEH_EXCEPT
-            {
-                *fault = WXL_SEH_FAULT();
-                return false;
-            }
-        }
-#endif
     }
 
     Id Add(const char* name, const char* folder)
@@ -205,9 +187,7 @@ namespace wxl::runtime::owners
         g_putBack = putBack;
     }
 
-#if !defined(WXL_ARCH_X86)
     void SetHostFault(bool (*fn)()) { g_hostFault.store(fn, std::memory_order_release); }
-#endif
 
     namespace
     {

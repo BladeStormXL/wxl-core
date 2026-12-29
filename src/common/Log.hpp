@@ -8,10 +8,8 @@
 #include <cstdint>
 
 // 1: every line is compiled; 0: the errors alone, and the few of WLOG_KEPT. The build type says it (NDEBUG: 0), and the CMake
-// option WXL_LOG_VERBOSE, ON or OFF, says otherwise. The core of the 32-bit client has every line in any build.
-#if defined(WXL_ARCH_X86)
-#define WXL_CORE_LOG_VERBOSE 1
-#elif defined(WXL_LOG_VERBOSE)
+// option WXL_LOG_VERBOSE, ON or OFF, says otherwise.
+#if defined(WXL_LOG_VERBOSE)
 #define WXL_CORE_LOG_VERBOSE WXL_LOG_VERBOSE
 #elif defined(NDEBUG)
 #define WXL_CORE_LOG_VERBOSE 0
@@ -53,14 +51,12 @@ namespace wxl::log
     /// One line; thread-safe.
     void Write(Level level, const char* fmt, ...);
 
-#if !defined(WXL_ARCH_X86)
     /// For a host whose client keeps a log of its own: each line is given to `fn`, without its time, before the file and the
     /// console; true says it was taken, and it goes nowhere else. Any thread, two at once. Null: none.
     void SetTaker(bool (*fn)(Level level, const char* line));
 
     /// Opens the file sink at the first Error nobody took, not before; a lesser line does not open it and is lost.
     void OpenAtError(const char* path);
-#endif
 
     /// Writes `last` as an Info line, flushes and closes the file sink (process exit). Skipped when a
     /// thread ended while holding the log, so it never blocks the exit.

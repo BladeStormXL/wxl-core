@@ -6,9 +6,6 @@
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
-#if defined(WXL_ARCH_X86)
-#include "runtime/extensions/ApiLowLevel.hpp"
-#endif
 
 #include <cstdarg>
 #include <cstdio>
@@ -82,19 +79,10 @@ namespace wxl::runtime::extensions
             &ApiDisconnect,
             &ApiConnected,
             &ApiEmit,
-#if defined(WXL_ARCH_X86)
-            &lowlevel::HookAttach,
-            &lowlevel::HookAttachByName,
-            &lowlevel::InterceptAttach,
-#endif
             &ApiSelf,
             &ApiRun,
             &ApiPublishInterface,
             &ApiGetInterface,
-#if defined(WXL_ARCH_X86)
-            &lowlevel::Patch,
-            &lowlevel::HookAttachEx,
-#endif
         };
     }
 

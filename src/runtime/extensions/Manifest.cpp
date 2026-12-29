@@ -80,11 +80,7 @@ namespace wxl::runtime::manifest
 
     const char* CoreArch()
     {
-#if defined(WXL_ARCH_X86)
-        return "x86";
-#else
         return "x64";
-#endif
     }
 
     bool Compatible(Version extension, Version core)

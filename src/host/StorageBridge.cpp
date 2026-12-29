@@ -18,7 +18,6 @@
 
 #include "common/Log.hpp"
 #include "common/Standing.hpp"
-#include "engine/storage/Providers.hpp"
 #include "host/ClientTables.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
@@ -33,8 +32,12 @@ namespace
 {
     namespace cf     = wxl::host::client::files;
     namespace owners = wxl::runtime::owners;
-    using wxl::storage::kMaxRedirectName;
-    using wxl::storage::kMaxRegistrations;
+
+    /// Registrations kept per kind; one more is refused.
+    constexpr uint32_t kMaxRegistrations = 64;
+
+    /// The longest name a redirect may answer with, terminator included.
+    constexpr uint32_t kMaxRedirectName = 260;
 
     /// Written on the main thread, read on any without a lock: an item is whole before the count that shows it, and
     /// none ever moves or goes. One whose owner no longer runs is skipped.

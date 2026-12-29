@@ -28,10 +28,8 @@ namespace
     bool               g_minLevelResolved = false;
     bool               g_console          = false;
     char               g_consolePrefix[32] = {};
-#if !defined(WXL_ARCH_X86)
     std::atomic<bool (*)(Level, const char*)> g_taker{ nullptr };
     char               g_later[MAX_PATH] = {}; ///< the file the first Error opens; empty: none, or opened already
-#endif
 
     bool FlushEveryLine()
     {
@@ -99,13 +97,11 @@ namespace
             if (g_consolePrefix[0]) fputs(g_consolePrefix, out);
             fputs(line, out);
         }
-#if !defined(WXL_ARCH_X86)
         if (!g_file && level >= Level::Error && g_later[0])
         {
             OpenLocked(g_later);
             g_later[0] = '\0';
         }
-#endif
         if (!g_file) return;
         fputs(line, g_file);
         if (++pending < kFlushEvery && level < Level::Warn && !FlushEveryLine()) return;
@@ -195,7 +191,6 @@ namespace wxl::log
 
     bool Enabled(Level level) { return level >= MinLevel(); }
 
-#if !defined(WXL_ARCH_X86)
     void SetTaker(bool (*fn)(Level level, const char* line)) { g_taker.store(fn, std::memory_order_release); }
 
     void OpenAtError(const char* path)
@@ -203,14 +198,11 @@ namespace wxl::log
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_file && path) strncpy_s(g_later, path, _TRUNCATE);
     }
-#endif
 
     void Close(const char* last)
     {
         if (!g_mutex.try_lock()) return;
-#if !defined(WXL_ARCH_X86)
         g_later[0] = '\0';
-#endif
         if (g_file)
         {
             if (kVerbose && last && Enabled(Level::Info))
@@ -232,10 +224,8 @@ namespace wxl::log
         va_start(args, fmt);
         vsnprintf(body, sizeof body, fmt, args);
         va_end(args);
-#if !defined(WXL_ARCH_X86)
         // Without the lock: what takes it is the client's, which has its own.
         if (const auto taker = g_taker.load(std::memory_order_acquire); taker && taker(level, body)) return;
-#endif
 
         SYSTEMTIME time;
         GetLocalTime(&time);

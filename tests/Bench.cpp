@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// wxl-bench.exe: the cost of one dispatch through the bus, a hook chain, an interceptor, On, a signal, an override, a settings walk.
+// wxl-bench.exe: the cost of one dispatch through the bus, On, a signal, an override, a settings walk.
 
 #include "engine/events/Event.hpp"
-#include "engine/hook/Hook.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Api.hpp"
 #include "runtime/settings/Store.hpp"
 
 #include "wxl/Extension.hpp"
-#include "wxl/Intercept.hpp"
 #include "wxl/Listener.hpp"
 #include "wxl/Signal.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
-#include <utility>
 #include <vector>
 
 // Every allocation and release of the program, counted while a timed loop runs.
@@ -153,77 +149,6 @@ namespace
         }
     }
 
-    // --- a raw hook chain ----------------------------------------------------------------------------
-
-    using IntFn = int(__cdecl*)(int);
-
-    volatile int g_salt = 0;
-
-    /// Long enough for the 5-byte jump, and not inlined.
-    extern "C" __declspec(noinline) int __cdecl HookTarget(int x)
-    {
-        int r = x * 2;
-        if (g_salt) r += g_salt * 3 + (r >> 1);
-        return r;
-    }
-
-    extern "C" __declspec(noinline) int __cdecl InterceptTarget(int x)
-    {
-        int r = x * 3;
-        if (g_salt) r += g_salt * 5 + (r >> 2);
-        return r;
-    }
-
-    IntFn volatile g_hookCall      = &HookTarget;
-    IntFn volatile g_interceptCall = &InterceptTarget;
-
-    IntFn g_next[kMaxLinks] = {};
-
-    template <uint32_t I>
-    int __cdecl Link(int x)
-    {
-        ++g_hits;
-        return g_next[I](x);
-    }
-
-    template <uint32_t... I>
-    constexpr std::array<IntFn, sizeof...(I)> MakeLinks(std::integer_sequence<uint32_t, I...>)
-    {
-        return { &Link<I>... };
-    }
-    constexpr auto kLinks = MakeLinks(std::make_integer_sequence<uint32_t, kMaxLinks>{});
-
-    void BenchHookChain()
-    {
-        uint32_t linked = 0;
-        for (uint32_t n : kSizes)
-        {
-            for (; linked < n; ++linked)
-                wxl::hook::Install("bench link", reinterpret_cast<void*>(&HookTarget), reinterpret_cast<void*>(kLinks[linked]),
-                                   reinterpret_cast<void**>(&g_next[linked]), int(linked));
-            wxl::hook::EnableAll();
-            Measure("hook chain (core links)", n, [] { g_hookCall(1); });
-        }
-    }
-
-    // --- an interceptor, as an extension writes it ---------------------------------------------------
-
-    void BenchInterceptor()
-    {
-        auto&                          interceptor = wxl::Intercept<IntFn, &InterceptTarget>();
-        std::vector<wxl::Interception> held;
-        held.reserve(kMaxLinks);
-        for (uint32_t n : kSizes)
-        {
-            while (held.size() < n)
-            {
-                if (held.size() % 2 == 0) held.push_back(interceptor.Before([](auto&) { ++g_hits; }));
-                else held.push_back(interceptor.After([](auto&) { ++g_hits; }));
-            }
-            Measure("interceptor (Before/After)", n, [] { g_interceptCall(1); });
-        }
-    }
-
     // --- handlers, signals and overrides on the bus ----------------------------------------------------
 
     void BenchOn()
@@ -311,15 +236,12 @@ namespace
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    wxl::hook::Init();
     g_ext = owners::Add("bench");
     owners::Run(g_ext, "bind", [] { wxl::Bind(&wxl::runtime::extensions::Api(), "bench"); });
 
     std::printf("%-28s %3s %10s %10s %12s\n", "case", "N", "ns/call", "ns/handler", "allocs/call");
     BenchBus<ev::Event::OnSoundPlay>("bus (core handlers)", owners::kCore);
     BenchBus<ev::Event::OnBlpLoad>("bus (extension handlers)", g_ext);
-    BenchHookChain();
-    BenchInterceptor();
     BenchOn();
     BenchSignals();
     BenchOverrides();
