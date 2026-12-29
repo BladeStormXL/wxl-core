@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # mingw-w64: Microsoft's keywords the code uses (__declspec, conventions on pointers), and the C++ runtime
-# linked in statically: the DLL lives in the player's Wow.exe, which ships none of its DLLs.
+# linked in statically: the DLL lives in the client's program, which has none of its DLLs beside it.
 if(MINGW)
     add_compile_options(-fms-extensions)
     add_link_options(-static)

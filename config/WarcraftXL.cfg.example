@@ -1,6 +1,6 @@
 # WarcraftXL.cfg: the core's own settings. Extensions keep theirs in Extensions\<name>\<name>.ini.
 #
-# Location: next to Wow.exe (or one folder up).
+# Location: next to the client's program (or one folder up).
 #
 # Format: KEY=value, one per line. '#' or ';' starts a comment. Spaces are tolerated.
 # Priority: environment variable > this file > default.
