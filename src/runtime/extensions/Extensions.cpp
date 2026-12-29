@@ -47,6 +47,7 @@ namespace wxl::runtime::extensions
                 return false;
             }
             if (ext.lowLevel) owners::GrantLowLevel(id);
+            owners::HasCode(id, ext.module);
             if (g_host.extensionLoading) g_host.extensionLoading();
             g_modules.push_back(Loaded{ id, ext.module, ext.stop });
             int loaded = 0;

@@ -183,11 +183,11 @@ namespace
         if (results < 0)
         {
             const char* const message = lua::Type(state, -1) == kString ? lua::ToLString(state, -1, nullptr) : nullptr;
-            if (wxl::host::said::FirstAsked("xml"))
-                WLOG_ERROR("xml: a word of '%s' is not done, a script error was raised: %s", wxl::runtime::owners::Name(wxl::runtime::owners::Current()),
-                           message ? message : "?");
+            if (const char* const who = wxl::host::said::FirstAsked("xml"))
+                WLOG_ERROR("xml: a word of '%s' is not done, a script error was raised: %s", who, message ? message : "?");
             work.answer = failed;
         }
+        else wxl::host::said::Answered("xml");
         lua::SetTop(state, top);
         return work.answer;
     }

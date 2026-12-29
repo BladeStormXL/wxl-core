@@ -5,6 +5,8 @@
 #include "host/SaidOnce.hpp"
 #include "runtime/Owners.hpp"
 
+#include <windows.h>
+
 #include <csetjmp>
 #include <cstdio>
 #include <string>
@@ -54,11 +56,11 @@ int main(int argc, char** argv)
         static bool       fails = true;
         static int        lines = 0;
         static int        mine[3]; // the places of three handlers
-        const owners::Id  one   = owners::Add("asks in vain");
+        static const auto one   = owners::Add("asks in vain");
         const auto        run   = [&](int which) {
             lines = 0;
             owners::Run(one, "a handler", [] {
-                for (int i = 0; fails && i < 3; ++i) lines += said::FirstAsked(i == 2 ? "values" : "words");
+                for (int i = 0; fails && i < 3; ++i) lines += said::FirstAsked(i == 2 ? "values" : "words") != nullptr;
             }, { &mine[which] });
             return lines;
         };
@@ -70,6 +72,47 @@ int main(int argc, char** argv)
         fails = false;
         for (const int which : { 0, 1, 2 }) run(which);
         CHECK(said::detail::g_failing.empty() && owners::RunningHandler() == owners::Handler{});
+
+        // One that runs inside itself, there straight away or through another, is one run: whichever of the two asks in vain.
+        static int  failing = 0; ///< 1 the outer, 2 the inner
+        static auto ask     = [](int run) { if (failing == run) lines += said::FirstAsked("words") != nullptr; };
+        for (const bool through : { false, true })
+        {
+            const auto nested = [&](int fails) {
+                lines = 0, failing = fails;
+                static bool between;
+                between = through;
+                owners::Run(one, "a handler", [] {
+                    static const auto inner = [] { owners::Run(one, "a handler", [] { ask(2); }, { &mine[0] }); };
+                    if (between) owners::Run(one, "another", [] { inner(); }, { &mine[1] });
+                    else inner();
+                    ask(1);
+                }, { &mine[0] });
+                return lines;
+            };
+            CHECK(nested(1) == 1 && nested(1) == 0 && nested(2) == 0 && nested(2) == 0 && nested(1) == 0);
+            CHECK(nested(0) == 0 && said::detail::g_failing.empty() && nested(2) == 1 && nested(2) == 0 && nested(0) == 0);
+        }
+        CHECK(!owners::Runs(one, { &mine[0] }) && said::detail::g_failing.empty());
+
+        // The code of an extension outside any Call: named by its DLL, and told by frames.
+        CHECK(owners::OnStack().owner == owners::kCore && !std::strcmp(said::FirstAsked("words"), "core"));
+        said::detail::g_failing.clear();
+        const owners::Id bare = owners::Add("bare");
+        owners::HasCode(bare, GetModuleHandleA(nullptr));
+        CHECK(owners::OnStack().owner == bare && owners::OnStack().fn);
+        const char* const who = said::FirstAsked("words");
+        CHECK(who && !std::strcmp(who, "bare") && !said::FirstAsked("words"));
+        const auto frame = [](bool asks, bool fine) {
+            said::Frame();
+            if (fine) said::Answered("words"), said::Answered("values");
+            return asks && said::FirstAsked("words") != nullptr;
+        };
+        CHECK(!frame(true, false) && !frame(true, true) && !frame(true, true) && !frame(false, false) && !frame(true, false));
+        CHECK(!frame(false, true) && frame(true, false) && !frame(true, false) && !frame(false, true));
+        said::Frame();
+        CHECK(said::detail::g_failing.empty());
+        owners::HasCode(bare, nullptr);
     }
 
     // What a host puts back after a fault: once the log has the fault, before the owner is disabled. A fault in it is told, the

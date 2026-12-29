@@ -64,7 +64,7 @@ namespace wxl::host
                 lua::SetTop(state, top);
             },
             &t);
-        if (t.returned) said::Well({ owner, what, handler, user });
+        said::Ran({ owner, what, handler, user }, t.returned);
         return t.returned;
     }
 

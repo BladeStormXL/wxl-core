@@ -25,6 +25,7 @@
 
 #include "host/Bridges.hpp"
 #include "host/ClientTables.hpp"
+#include "host/SaidOnce.hpp"
 
 #include "common/Log.hpp"
 #include "common/Standing.hpp"
@@ -152,6 +153,7 @@ namespace
             wxl::host::AddonsFrame();
             wxl::host::StagesFrame();
             wxl::host::HooksFrame();
+            wxl::host::said::Frame();
             LARGE_INTEGER now, frequency;
             QueryPerformanceCounter(&now);
             QueryPerformanceFrequency(&frequency);

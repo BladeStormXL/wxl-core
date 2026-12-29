@@ -59,6 +59,25 @@ namespace wxl::runtime::owners
     /// for one that was disabled on another thread and whose take-back still waits.
     bool CallLast(Id owner, const char* what, void (*fn)(void* context), void* context);
 
+    /// A handler as Call knows it: by the text of `what` when it is not named.
+    inline Handler Known(const char* what, const Handler& handler) { return handler == Handler{} ? Handler{ what } : handler; }
+
+    /// Whether a Call of this handler of the owner stands on this thread, the innermost or one further out. Looked for among the 64 outermost.
+    bool Runs(Id owner, const Handler& handler);
+
+    /// The DLL of the owner: its code is known from then on, for OnStack. Main thread.
+    void HasCode(Id owner, const void* module);
+
+    /// The owner whose own code is innermost on this thread's stack, in a Call or not, as a function of an extension in the place of one of
+    /// the client is; and where that code was entered: the start of the outermost of its functions that follow each other there. kCore and
+    /// null when there is none. It walks the stack: for what is rare. Main thread.
+    struct Entered
+    {
+        Id          owner = kCore;
+        const void* fn    = nullptr;
+    };
+    Entered OnStack();
+
     /// The function the innermost Call of this thread runs; the text of its `what` for one that was not named. None outside any Call.
     Handler RunningHandler();
     /// Told on the main thread after each Call of an extension that returned, as `owner`'s `handler`; null: none.

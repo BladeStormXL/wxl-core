@@ -3,6 +3,7 @@
 // do, which runs as this extension's code under the core's guard. Its hooks are its own code, so its DLL must not go under them.
 
 #include <wxl/Hook.hpp>
+#include <wxl/LuaValues.hpp>
 #include <wxl/wxl.hpp>
 
 #include <atomic>
@@ -39,6 +40,7 @@ namespace
     Hook<hooks::Held>                     held;
 
     std::atomic<int> digit{ 0 };
+    void*            script = nullptr; ///< the script state of the test
     HANDLE           inside = nullptr, go = nullptr;
     int*             stopped = nullptr; ///< of the test: what an Attach in OnStop answered
     HANDLE           ends = nullptr, ended = nullptr; ///< of a thread of this extension, which waits in its code until it stops
@@ -111,6 +113,18 @@ extern "C"
                 SetEvent(inside);
                 WaitForSingleObject(go, 20000);
                 return held.Next(x) + service(nullptr, nullptr);
+            }).Code();
+        });
+    }
+    /// A hook that asks a service of the core for something, with no guard of its own.
+    WXL_EXPORT int Test_Asks(void* state)
+    {
+        script = state;
+        return Do([] {
+            return held.Attach([](int x) {
+                static Service<LuaValues> values;
+                const bool                pushed = values && values->Push(script, LuaList().String("a value"));
+                return held.Next(x) + (pushed ? 1 : 0);
             }).Code();
         });
     }

@@ -28,6 +28,7 @@ namespace wxl::runtime::owners
             std::string       folder;
             bool              lowLevel = false;
             std::atomic<bool> running{ true };
+            uint64_t          code = 0, codeEnd = 0; ///< its DLL: HasCode
             std::atomic<int>  late{ kNotLate }; ///< disabled where nothing could be taken back yet, and why
         };
 
@@ -51,6 +52,15 @@ namespace wxl::runtime::owners
         thread_local Id               g_current = kCore; ///< it counts while a call of g_calls stands
         thread_local Handler          g_handler;         ///< as g_current
         thread_local stack::Outermost g_calls;           ///< the calls of this thread into an owner, or into the core for one
+        struct Open
+        {
+            Id      owner;
+            Handler handler;
+        };
+        constexpr uint32_t    kMostOpen = 64;
+        thread_local Open     g_open[kMostOpen]; ///< the calls of g_calls, the outermost first
+        thread_local uint32_t g_openCount = 0;   ///< as g_current; those there was no room for count too
+
         thread_local const char*      g_held = nullptr;
         thread_local stack::Outermost g_holding; ///< the calls of Hold of this thread: g_held is the text of the outermost
 
@@ -206,6 +216,46 @@ namespace wxl::runtime::owners
         g_leaveClient.store(back ? leave : nullptr, std::memory_order_release);
     }
 
+    bool Runs(Id owner, const Handler& handler)
+    {
+        if (!g_calls.Stands()) return false;
+        for (uint32_t i = 0; i < g_openCount && i < kMostOpen; ++i)
+            if (g_open[i].owner == owner && g_open[i].handler == handler) return true;
+        return false;
+    }
+
+    void HasCode(Id owner, const void* module)
+    {
+        Owner* const o = Find(owner);
+        if (!o || !module) return;
+        const auto* const dos = static_cast<const IMAGE_DOS_HEADER*>(module);
+        const auto* const nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(static_cast<const uint8_t*>(module) + dos->e_lfanew);
+        o->code               = reinterpret_cast<uintptr_t>(module);
+        o->codeEnd            = o->code + nt->OptionalHeader.SizeOfImage;
+    }
+
+    Entered OnStack()
+    {
+        void*        frames[256];
+        const USHORT count = RtlCaptureStackBackTrace(0, 256, frames, nullptr);
+        const auto   whose = [](const void* at) {
+            const uint64_t address = reinterpret_cast<uintptr_t>(at);
+            for (Id id = g_count.load(std::memory_order_acquire); id >= 1; --id)
+                if (address >= g_owners[id - 1]->code && address < g_owners[id - 1]->codeEnd) return id;
+            return kCore;
+        };
+        for (USHORT i = 0; i < count; ++i)
+        {
+            const Id owner = whose(frames[i]);
+            if (owner == kCore) continue;
+            while (i + 1 < count && whose(frames[i + 1]) == owner) ++i;
+            DWORD64           base     = 0;
+            const auto* const function = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(frames[i]), &base, nullptr);
+            return { owner, function ? reinterpret_cast<const void*>(base + function->BeginAddress) : frames[i] };
+        }
+        return {};
+    }
+
     Handler RunningHandler() { return g_calls.Stands() ? g_handler : Handler{}; }
 
     void OnReturned(void (*fn)(Id owner, const Handler& handler)) { g_returned.store(fn, std::memory_order_release); }
@@ -252,7 +302,8 @@ namespace wxl::runtime::owners
             // Disabled and not taken back yet: none of its code runs, whatever still names it.
             if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire)) return false;
             const Id      previous = Current();
-            const Handler outer = g_handler, own = handler == Handler{} ? Handler{ what } : handler;
+            const Handler outer = g_handler, own = Known(what, handler);
+            const uint32_t open = g_calls.Stands() ? g_openCount : 0;
             const auto    leave = owner == kCore ? nullptr : g_leaveClient.load(std::memory_order_acquire);
             uintptr_t     mark  = 0;
             seh::Fault    fault;
@@ -261,13 +312,15 @@ namespace wxl::runtime::owners
             g_calls.Around(
                 [&](bool) {
                     g_current = owner, g_handler = own;
+                    if (open < kMostOpen) g_open[open] = { owner, own };
+                    g_openCount = open + 1;
                     if (leave) mark = leave();
                     if (owner == kCore) return fn(context);
                     if (g_note) g_note(place);
                     returned = Guarded(fn, context, &fault);
                 },
                 [&](bool) {
-                    g_current = previous, g_handler = outer;
+                    g_current = previous, g_handler = outer, g_openCount = open;
                     if (!leave) return;
                     if (const auto back = g_backToClient.load(std::memory_order_acquire)) back(mark);
                 });

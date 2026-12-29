@@ -280,6 +280,25 @@ namespace
         d.keepOff = 1;
         CHECK(AnswerItem(26, 1, 0, { 4 }) == 1 && Told() == All("a26/1/0/4", "c26/1/0/4", "d26/1/0/4") && !g_taint);
         CHECK(Logged("WXL_ItemsApi::OnAnswer: 'served-c' let a script error out: Test.lua:7: from an answer"));
+        // One that hears an answer while it hears another, and fails in one of the two each time: said once, until a whole run goes well.
+        {
+            const auto lines = [] { return Count("WXL_ItemsApi::OnAnswer: 'served-c' let a script error out: Test.lua:7: from an answer"); };
+            static int fails, deep;
+            deep   = 0;
+            c.does = [] {
+                const int run = ++deep; // 1 the outer, 2 the inner
+                if (run == 1) AnswerItem(26, 1, 0, {});
+                deep = run - 1;
+                if (fails == run) Error(nullptr, "from an answer");
+            };
+            const auto told = [&](int which, int times) {
+                for (fails = which; times--;) AnswerItem(26, 1, 0, {});
+                return lines();
+            };
+            const auto before = lines();
+            CHECK(told(1, 3) == before && told(2, 3) == before && told(0, 1) == before && told(2, 3) == before + 1 && told(1, 2) == before + 1);
+            Told();
+        }
         // It may ask of the client there, as anywhere: the range, a line, one more that hears the next answer.
         ItemHeard late{ { "l", nullptr }, 0, nullptr };
         a.with = nullptr;

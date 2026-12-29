@@ -454,6 +454,56 @@ namespace
         CHECK(g_trapped == 0 && FreeLibrary(g_dll) && !GetModuleHandleA("hooked-a.dll"));
     }
 
+    /// A hook that the client calls by itself, and that asks a service in vain: the error has the name of its extension, once until a frame
+    /// has passed in which it went well. The same inside a call of another extension.
+    void HooksAsk()
+    {
+        Serve("hooks", g_hooksApi);
+        PlaceFunctions();
+        StageHooked("hooked-a");
+        StageHooked("hooked-b");
+        CHECK(g_start(&g_api) == 1);
+        g_stage(1);
+        g_stage(2);
+        CHECK(Export<int (*)(void*)>("hooked-a", "Test_Asks")(&g_state) == WXL_HOOK_CAN);
+        g.raise          = &RaiseMemory;
+        const auto calls = [](std::initializer_list<bool> fine) {
+            for (const bool one : fine)
+            {
+                const size_t stack = g.stack.size();
+                g.failAt           = one ? 0 : g.allocations + 1;
+                CHECK(Held(1) == (one ? 102 : 101) && g.stack.size() == stack + one && !g_jump);
+                g.failAt = 0;
+                g.stack.resize(stack);
+            }
+            return Count("lua-values: a value of 'hooked-a' is not pushed, a script error was raised while it was built: Test.lua:7: not enough memory");
+        };
+        CHECK(calls({ true }) == 0 && calls({ false, false }) == 1);
+        for (int i = 0; i < 3; ++i)
+        {
+            Frames(1);
+            CHECK(calls({ false }) == 1);
+        }
+        Frames(1);
+        CHECK(calls({ true, false, true }) == 1);
+        Frames(1);
+        CHECK(calls({ false }) == 1);
+        Frames(1);
+        CHECK(calls({ true }) == 1);
+        Frames(1);
+        CHECK(calls({ false }) == 2);
+        Frames(1);
+        CHECK(calls({ true }) == 2);
+        Frames(1);
+        g_whileAttaching = [&] { CHECK(calls({ false, false }) == 3); };
+        CHECK(HookPlain("hooked-b", 0, 1) == WXL_HOOK_CAN && Plain(0) == 1);
+        CHECK(!Logged("a value of 'core'") && !Logged("a value of 'hooked-b'"));
+        g_stage(3);
+        PoisonTables();
+        g_stop();
+        CHECK(g_trapped == 0 && FreeLibrary(g_dll) && !GetModuleHandleA("hooked-a.dll"));
+    }
+
     __attribute__((noinline)) void OtherWork()
     {
         volatile char room[16384];
