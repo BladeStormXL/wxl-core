@@ -173,7 +173,7 @@ wxl_add_extension(wxl-test-stored
 wxl_add_extension(wxl-storage
     SOURCES "${wxl_sdk_examples}/storage/src/Storage.cpp"
     OUTPUT_DIRECTORY "${client_built}/wxl-storage")
-# wxl.script: an extension over the C++ names, and the SDK's example, one source for both targets.
+# wxl.script: an extension over the C++ names, and the SDK's example.
 wxl_add_extension(wxl-test-scripts
     SOURCES extensions/host/Scripts.cpp
     OUTPUT_DIRECTORY "${client_built}/wxl-test-scripts")
@@ -242,7 +242,7 @@ set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
 foreach(mode full lines lines-logless lines-tableless world world-closing world-stop world-left entities entities-stop entities-left
              entities-client-fault refused missing language language-older older settings storage storage-end storage-older
              storage-none storage-idle script script-older script-short script-globals script-throws progress
-             progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
+             progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-alone xml-short
              xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless
              drawing-effectless drawing-ownless drawing-animationless drawing-groupless drawing-textless
              drawing-lookless drawing-scaleless drawing-startless drawing-cornerless drawing-short drawing-none

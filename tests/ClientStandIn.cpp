@@ -48,6 +48,7 @@
 //            in a push, a callback that faults, the sets of a disabled extension, a value kept in the .ini
 //   xml      wxl.xml: the words of extensions through a loader in the order of the client: security, moments, templates,
 //            the end of a load, faults, a reload, the cost with and without words
+//   xml-alone  one extension hears the interface files and another the scripts: the client tells each kind only while it is heard
 //   xml-files  the files of wxl.xml: the rules of XmlFileRules.hpp through three extensions; the client is given a function while
 //            one hears, and none before the first and after the last
 //   xml-short, xml-moments  a client whose "xml" table ends before `moments`, one that tells no Base: no service
@@ -7824,6 +7825,8 @@ namespace
 
 #include "tests/ClientLanguage.hpp"
 
+#include "tests/ClientFilesAlone.hpp"
+
 #include "tests/ClientStages.hpp"
 
 #include "tests/ClientAmounts.hpp"
@@ -7841,7 +7844,7 @@ int main(int argc, char** argv)
             "<full|lines|lines-logless|lines-tableless|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
             "client-fault|refused|missing|language|language-older|older|settings|script|script-older|script-short|script-globals|script-throws|"
             "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
-            "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
+            "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-alone|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-end|characters-endless|characters-short|characters-none|variables|variables-any|variables-anyless|"
             "variables-short|variables-none|spells|spells-short|spells-none|"
@@ -7961,6 +7964,7 @@ int main(int argc, char** argv)
     else if (mode == "client-fault-push-child") ClientFaultChild(true);
     else if (mode == "xml") Words();
     else if (mode == "xml-files") Files();
+    else if (mode == "xml-alone") FilesAlone();
     else if (mode == "xml-short") WordsOlder(true);
     else if (mode == "xml-moments") WordsOlder(false);
     else if (mode == "dbc") Tables("", false);

@@ -36,11 +36,25 @@ namespace wxl::runtime::extensions
             log::Write(severity, "%s: %s", tag ? tag : "extension", line);
         }
 
+        /// Whether an event ever comes. The rest are kept for their ids; an extension may raise one itself (Emit).
+        bool Raised(events::Event event)
+        {
+            using events::Event;
+            return event == Event::OnUpdate || event == Event::OnWorldEnter || event == Event::OnWorldLeave || event == Event::OnSettingChanged ||
+                   event == Event::OnExtensionsLoaded;
+        }
+
         int __cdecl ApiConnect(uint32_t event, WXL_Handle subject, int32_t priority, WXL_EventFn handler, void* user,
                                WXL_ReleaseFn release, WXL_Connection* out)
         {
             if (event < uint32_t(events::Event::Count))
+            {
+                if constexpr (log::kVerbose)
+                    if (!Raised(events::Event(event)))
+                        WLOG_WARN("extensions: '%s' listens to %s, which this core never raises", owners::Name(owners::Current()),
+                                  events::Name(events::Event(event)));
                 return events::Connect(events::Event(event), subject, priority, handler, user, release, out);
+            }
             WLOG_ERROR("extensions: '%s' connected to unknown event %u", owners::Name(owners::Current()), event);
             if (out) *out = WXL_Connection{};
             return WXL_E_INVALID_ARGUMENT;
@@ -62,7 +76,7 @@ namespace wxl::runtime::extensions
         {
             if (!fn) return WXL_E_INVALID_ARGUMENT;
             if (!owners::Running(self)) return WXL_E_EXPIRED;
-            return owners::Call(self, "an interceptor", fn, context) ? WXL_OK : WXL_E_EXPIRED;
+            return owners::Call(self, "WXL_Api::Run", fn, context) ? WXL_OK : WXL_E_EXPIRED;
         }
 
         void __cdecl ApiPublishInterface(const char* name, uint32_t version, void* iface)
