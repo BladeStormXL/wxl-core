@@ -234,7 +234,7 @@ namespace wxl::runtime::iface
                     auto* c = static_cast<HandlerCall*>(p);
                     c->fn(c->user, c->load);
                 },
-                call);
+                call, { reinterpret_cast<const void*>(call->fn), call->user });
         }
     }
 

@@ -39,14 +39,30 @@ namespace wxl::runtime::owners
     /// inside the owner's code, over the guard): `owner` is what Current answered before that Call. It holds while a Call stands.
     void Resume(Id owner);
 
+    /// Which function of an extension a call runs, told from the others of the extension: its address and what it was given, or any two
+    /// addresses that are its own. Never read, only compared.
+    struct Handler
+    {
+        const void* fn   = nullptr;
+        const void* user = nullptr;
+
+        bool operator==(const Handler&) const = default;
+    };
+
     /// Runs fn(context) as `owner`'s code, under a guard that catches any fault or exception leaving
     /// it: the owner is then disabled and false returned, and the caller goes on as if the call had
-    /// returned. The core's own code runs unguarded. `what` names the call for the log ("WXL_Load").
-    bool Call(Id owner, const char* what, void (*fn)(void* context), void* context);
+    /// returned. The core's own code runs unguarded. `what` names the call for the log ("WXL_Load"). `handler` is for a `what` that
+    /// several functions of the extension share.
+    bool Call(Id owner, const char* what, void (*fn)(void* context), void* context, const Handler& handler = {});
 
     /// The same for the last call into an owner, the one that frees its DLL: made whatever the owner's state, also
     /// for one that was disabled on another thread and whose take-back still waits.
     bool CallLast(Id owner, const char* what, void (*fn)(void* context), void* context);
+
+    /// The function the innermost Call of this thread runs; the text of its `what` for one that was not named. None outside any Call.
+    Handler RunningHandler();
+    /// Told on the main thread after each Call of an extension that returned, as `owner`'s `handler`; null: none.
+    void OnReturned(void (*fn)(Id owner, const Handler& handler));
 
     /// For a host that stands on a client whose functions the extensions reach, through the host's services or
     /// directly. The guard asks `fn` at the moment of a fault, on the thread that faulted and before any frame is
@@ -75,11 +91,11 @@ namespace wxl::runtime::owners
     void SetPlace(void (*note)(Place& place), void (*putBack)(const Place& place, bool damaged));
 
     template <class F>
-    bool Run(Id owner, const char* what, F&& f)
+    bool Run(Id owner, const char* what, F&& f, const Handler& handler = {})
     {
         using Fn = std::remove_reference_t<F>;
         return Call(owner, what, [](void* p) { (*static_cast<Fn*>(p))(); },
-                    const_cast<void*>(static_cast<const void*>(&f)));
+                    const_cast<void*>(static_cast<const void*>(&f)), handler);
     }
 
     /// Takes back what an owner holds of one kind; answers how many.

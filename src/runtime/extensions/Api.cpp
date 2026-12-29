@@ -76,7 +76,7 @@ namespace wxl::runtime::extensions
         {
             if (!fn) return WXL_E_INVALID_ARGUMENT;
             if (!owners::Running(self)) return WXL_E_EXPIRED;
-            return owners::Call(self, "WXL_Api::Run", fn, context) ? WXL_OK : WXL_E_EXPIRED;
+            return owners::Call(self, "WXL_Api::Run", fn, context, { reinterpret_cast<const void*>(fn) }) ? WXL_OK : WXL_E_EXPIRED;
         }
 
         void __cdecl ApiPublishInterface(const char* name, uint32_t version, void* iface)

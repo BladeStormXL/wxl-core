@@ -359,7 +359,7 @@ namespace wxl::runtime::xml
                 files::Told{ nullptr, nullptr, context },
                 [](void* p) {
                     auto* const call = static_cast<Call*>(p);
-                    if (!owners::Call(call->word->owner, call->word->name.c_str(), &Invoke, call)) call->answer = WXL_XML_HANDLED;
+                    if (!owners::Call(call->word->owner, call->word->name.c_str(), &Invoke, call, { call->word })) call->answer = WXL_XML_HANDLED;
                 },
                 context);
         }

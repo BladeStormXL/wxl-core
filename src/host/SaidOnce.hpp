@@ -9,6 +9,7 @@
 
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wxl::host::said
@@ -30,6 +31,8 @@ namespace wxl::host::said
             std::string         what;
             const void*         fn;
             const void*         user;
+            bool                asked = false; ///< by a handler, of a service: FirstAsked
+            bool                now   = false; ///< in the run of that handler that goes on
 
             bool Is(const Handler& h) const { return owner == h.owner && fn == h.fn && user == h.user && what == h.what; }
         };
@@ -51,5 +54,30 @@ namespace wxl::host::said
     inline void Well(const Handler& h)
     {
         if (!detail::g_failing.empty()) std::erase_if(detail::g_failing, [&](const auto& one) { return one.Is(h); });
+    }
+
+    /// A handler returned: what it asked for in vain is said again once it has run without that.
+    inline void Returned(runtime::owners::Id owner, const runtime::owners::Handler& handler)
+    {
+        bool left = false;
+        std::erase_if(detail::g_failing, [&](auto& one) {
+            const bool over = one.asked && one.owner == owner && one.fn == handler.fn && one.user == handler.user && !std::exchange(one.now, false);
+            left |= one.asked && !over;
+            return over;
+        });
+        if (!left) runtime::owners::OnReturned(nullptr);
+    }
+
+    /// Something the running handler of an extension asked of a service failed, `what` naming the service: whether that is to be said. One
+    /// line for the handler, however many times it asks and whatever for, until it runs and nothing of it fails.
+    inline bool FirstAsked(const char* what)
+    {
+        const runtime::owners::Handler running = runtime::owners::RunningHandler();
+        const Handler                  asked{ runtime::owners::Current(), what, running.fn, running.user };
+        const bool                     first = First(asked);
+        for (auto& one : detail::g_failing)
+            if (one.Is(asked)) one.asked = one.now = true;
+        runtime::owners::OnReturned(&Returned);
+        return first;
     }
 }

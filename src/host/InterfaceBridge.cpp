@@ -79,7 +79,7 @@ namespace
     {
         auto* r        = static_cast<Raising*>(context);
         r->inner       = state;
-        r->returned    = owners::Call(r->owner, "WXL_PushArguments", &CallPush, r);
+        r->returned    = owners::Call(r->owner, "WXL_PushArguments", &CallPush, r, { reinterpret_cast<const void*>(r->push), r->user });
         const int pushed = lua::Top(state);
         if (!r->returned)
         {

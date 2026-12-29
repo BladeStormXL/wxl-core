@@ -49,6 +49,7 @@ namespace wxl::runtime::owners
         }
 
         thread_local Id               g_current = kCore; ///< it counts while a call of g_calls stands
+        thread_local Handler          g_handler;         ///< as g_current
         thread_local stack::Outermost g_calls;           ///< the calls of this thread into an owner, or into the core for one
         thread_local const char*      g_held = nullptr;
         thread_local stack::Outermost g_holding; ///< the calls of Hold of this thread: g_held is the text of the outermost
@@ -106,6 +107,7 @@ namespace wxl::runtime::owners
 
         std::atomic<bool (*)()> g_hostFault{ nullptr };
         std::atomic<void (*)(Id)> g_stop{ nullptr };
+        std::atomic<void (*)(Id, const Handler&)> g_returned{ nullptr };
         std::atomic<uintptr_t (*)()>      g_leaveClient{ nullptr };
         std::atomic<void (*)(uintptr_t)>  g_backToClient{ nullptr };
 
@@ -204,19 +206,23 @@ namespace wxl::runtime::owners
         g_leaveClient.store(back ? leave : nullptr, std::memory_order_release);
     }
 
+    Handler RunningHandler() { return g_calls.Stands() ? g_handler : Handler{}; }
+
+    void OnReturned(void (*fn)(Id owner, const Handler& handler)) { g_returned.store(fn, std::memory_order_release); }
+
     namespace
     {
-        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last);
+        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last, const Handler& handler);
     }
 
-    bool Call(Id owner, const char* what, void (*fn)(void*), void* context)
+    bool Call(Id owner, const char* what, void (*fn)(void*), void* context, const Handler& handler)
     {
-        return CallAs(owner, what, fn, context, false);
+        return CallAs(owner, what, fn, context, false, handler);
     }
 
     bool CallLast(Id owner, const char* what, void (*fn)(void*), void* context)
     {
-        return CallAs(owner, what, fn, context, true);
+        return CallAs(owner, what, fn, context, true, {});
     }
 
     namespace
@@ -241,11 +247,12 @@ namespace wxl::runtime::owners
             }
         }
 
-        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last)
+        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last, const Handler& handler)
         {
             // Disabled and not taken back yet: none of its code runs, whatever still names it.
             if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire)) return false;
             const Id      previous = Current();
+            const Handler outer = g_handler, own = handler == Handler{} ? Handler{ what } : handler;
             const auto    leave = owner == kCore ? nullptr : g_leaveClient.load(std::memory_order_acquire);
             uintptr_t     mark  = 0;
             seh::Fault    fault;
@@ -253,18 +260,24 @@ namespace wxl::runtime::owners
             bool          returned = true;
             g_calls.Around(
                 [&](bool) {
-                    g_current = owner;
+                    g_current = owner, g_handler = own;
                     if (leave) mark = leave();
                     if (owner == kCore) return fn(context);
                     if (g_note) g_note(place);
                     returned = Guarded(fn, context, &fault);
                 },
                 [&](bool) {
-                    g_current = previous;
+                    g_current = previous, g_handler = outer;
                     if (!leave) return;
                     if (const auto back = g_backToClient.load(std::memory_order_acquire)) back(mark);
                 });
-            if (returned) return true;
+            if (returned)
+            {
+                const auto   told = owner == kCore ? nullptr : g_returned.load(std::memory_order_acquire);
+                const DWORD  main = told ? g_mainThread.load(std::memory_order_acquire) : 0;
+                if (told && (!main || main == GetCurrentThreadId())) told(owner, own);
+                return true;
+            }
 
             if (fault.code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
             char described[256];

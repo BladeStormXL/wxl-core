@@ -197,7 +197,7 @@ namespace wxl::events
             const Handler fn   = entry.fn;
             void*         user = entry.user;
             const void*   args = raised.args;
-            if (!owners::Run(entry.owner, raised.name, [&] { fn(user, args); }) && target)
+            if (!owners::Run(entry.owner, raised.name, [&] { fn(user, args); }, { reinterpret_cast<const void*>(fn), user }) && target)
                 std::memcpy(target, saved, raised.answer.size);
         }
 

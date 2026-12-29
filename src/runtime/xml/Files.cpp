@@ -120,7 +120,7 @@ namespace wxl::runtime::xml::files
                                 const auto* one = static_cast<const This*>(inner);
                                 one->hearer->fn(one->head);
                             },
-                            context);
+                            context, { c->hearer });
                     },
                     &calling, error, sizeof error);
             });

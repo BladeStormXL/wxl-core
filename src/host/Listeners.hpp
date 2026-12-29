@@ -42,7 +42,7 @@ namespace wxl::host
             bool        returned;
         };
         Telling t{ owner, what, fn, context, handler, user, false };
-        if (!lua::State()) return owners::Call(owner, what, fn, context);
+        if (!lua::State()) return owners::Call(owner, what, fn, context, { handler, user });
         lua::AsOwn(
             [](void* p) {
                 auto* const       t      = static_cast<Telling*>(p);
@@ -51,7 +51,7 @@ namespace wxl::host
                 const owners::Id  before = owners::Current();
                 const auto        inside = [](void*, void* q) {
                     auto* const c = static_cast<Telling*>(q);
-                    c->returned   = owners::Call(c->owner, c->what, c->fn, c->context);
+                    c->returned   = owners::Call(c->owner, c->what, c->fn, c->context, { c->handler, c->user });
                     return 0;
                 };
                 if (lua::Protect(state, 0, inside, t) < 0)

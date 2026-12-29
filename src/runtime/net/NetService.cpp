@@ -100,7 +100,7 @@ namespace wxl::runtime::net
     void Deliver(const Handler& handler, const Message& message, uint32_t timeReceived)
     {
         Delivery d{ &handler, &message, timeReceived };
-        owners::Call(handler.owner, "a message handler", &CallHandler, &d);
+        owners::Call(handler.owner, "a message handler", &CallHandler, &d, { reinterpret_cast<const void*>(handler.fn), handler.user });
         WLOG_INFO_ONCE("net: first message past the client's table (0x%X) handled", message.opcode);
     }
 
@@ -109,7 +109,7 @@ namespace wxl::runtime::net
         for (const owners::Id owner : g_createHandlers.Owners())
         {
             CreateHandler held;
-            if (g_createHandlers.Find(owner, held)) owners::Call(owner, "a character creation handler", &CallCreateHandler, &held);
+            if (g_createHandlers.Find(owner, held)) owners::Call(owner, "a character creation handler", &CallCreateHandler, &held, { reinterpret_cast<const void*>(held.fn), held.user });
         }
     }
 

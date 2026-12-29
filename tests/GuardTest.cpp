@@ -2,6 +2,7 @@
 // wxl-guard-test.exe: a call of an extension that faults: what the host puts back, what the log says, the owner disabled.
 
 #include "common/Log.hpp"
+#include "host/SaidOnce.hpp"
 #include "runtime/Owners.hpp"
 
 #include <csetjmp>
@@ -45,6 +46,30 @@ int main(int argc, char** argv)
         CHECK(!owners::Run(one, "a call that faults", [] { *static_cast<volatile int*>(nullptr) = 1; }) && mark == 5 && !owners::Running(one));
         owners::SetHostMark(nullptr, nullptr);
         owners::SetHostFault(nullptr);
+    }
+
+    // What a handler asks for in vain is said once for it, whatever it asks and how often, until it has run without that.
+    {
+        namespace said = wxl::host::said;
+        static bool       fails = true;
+        static int        lines = 0;
+        static int        mine[3]; // the places of three handlers
+        const owners::Id  one   = owners::Add("asks in vain");
+        const auto        run   = [&](int which) {
+            lines = 0;
+            owners::Run(one, "a handler", [] {
+                for (int i = 0; fails && i < 3; ++i) lines += said::FirstAsked(i == 2 ? "values" : "words");
+            }, { &mine[which] });
+            return lines;
+        };
+        CHECK(run(0) == 2 && run(0) == 0 && run(1) == 2 && run(1) == 0 && run(0) == 0);
+        fails = false;
+        CHECK(run(0) == 0);
+        fails = true;
+        CHECK(run(0) == 2 && run(1) == 0 && run(2) == 2);
+        fails = false;
+        for (const int which : { 0, 1, 2 }) run(which);
+        CHECK(said::detail::g_failing.empty() && owners::RunningHandler() == owners::Handler{});
     }
 
     // What a host puts back after a fault: once the log has the fault, before the owner is disabled. A fault in it is told, the
