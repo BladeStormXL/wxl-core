@@ -2,9 +2,10 @@
 // Which of the DLLs that are about to go a thread runs, or will come back to.
 //
 // The calling thread is walked frame by frame, by the tables of the code. Another thread is stopped for the time its stack is copied, and the
-// copy is looked at once it runs again: nothing that takes a lock is done while it stands, for it may hold that very lock. A copy cannot be
-// walked, so every word of it that is a place behind a call in the DLL's code counts, and a word that is left over from a call long ended is
-// taken for one that is open: the answer errs on the side of keeping the DLL.
+// copy is looked at once it runs again: nothing that takes a lock is done while it stands, for it may hold that very lock. The copy is not
+// walked, though it could be: a walk that goes wrong ends early, and a DLL is freed under a thread. Every word of it that is a place behind a
+// call in the DLL's code counts instead, and a word that is left over from a call long ended is taken for one that is open: the answer errs
+// on the side of keeping the DLL.
 //
 // The threads a DLL started itself do not count: they are its own to end, which it does as it stops, once its DLL goes. One is told by the
 // outermost code on its stack that is no part of Windows: the DLL's.
