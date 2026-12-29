@@ -24,7 +24,7 @@ With clang for mingw-w64 (llvm-mingw) and Ninja, from Linux (tests under wine) o
 
 The DLL is in `build`. The log, the event bus, the guard, the loader, the services and the settings are a static library,
 `wxl-core-common`, which another host may link by itself. Over the tables of the client, the
-extensions load at three stages of its start and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
+extensions load at three stages of its start, know its language (`wxl::ClientLanguage()`), and get the services that stand on those tables, `OnUpdate`, `OnWorldEnter` and
 `OnWorldLeave`, through `wxl.ecs` a table each of the client's world of entities, and through `wxl.storage` redirects
 and providers of the files the client opens, without transforms, through `wxl.progress` the progress window of
 the client, through `wxl.xml` the words of the interface files, when the client tells each level it loads, and the files

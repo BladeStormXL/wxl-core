@@ -240,7 +240,7 @@ set(WXL_TEST_EXTENSION "" CACHE FILEPATH "An extension's DLL, its wxl.json besid
 set(WXL_TEST_LOOKS_EXTENSION "" CACHE FILEPATH
     "The DLL of wxl-protocol, its wxl.json beside it, for the extension-host-looks-given test")
 foreach(mode full lines lines-logless lines-tableless world world-closing world-stop world-left entities entities-stop entities-left
-             entities-client-fault refused missing older settings storage storage-end storage-older
+             entities-client-fault refused missing language language-older older settings storage storage-end storage-older
              storage-none storage-idle script script-older script-short script-globals script-throws progress
              progress-none looks looks-none looks-short looks-given unload-fault client-fault xml xml-files xml-short
              xml-moments dbc dbc-none dbc-given drawing drawing-longer drawing-first drawing-turnless drawing-maskless

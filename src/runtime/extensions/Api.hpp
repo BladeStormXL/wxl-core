@@ -10,4 +10,7 @@ namespace wxl::runtime::extensions
     /// The core's table, valid for the process lifetime. Its functions check every argument: they
     /// come from binaries this build never saw.
     const WXL_Api& Api();
+
+    /// What WXL_Api::Language answers from here on: copied, and once. Null or empty: nothing yet.
+    void SetLanguage(const char* language);
 }

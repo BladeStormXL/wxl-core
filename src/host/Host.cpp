@@ -30,6 +30,7 @@
 #include "common/Standing.hpp"
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
+#include "runtime/extensions/Api.hpp"
 #include "runtime/extensions/Extensions.hpp"
 #include "runtime/script/Interface.hpp"
 #include "wxl/abi/Common.h"
@@ -111,7 +112,10 @@ namespace
     {
         switch (stage)
         {
-            case client::kStageArchives: ext::LoadBeforeArchives(); break;
+            case client::kStageArchives:
+                ext::SetLanguage(client::Language()); // chosen by now, for the extensions of this stage too
+                ext::LoadBeforeArchives();
+                break;
             case client::kStageEngine:
                 wxl::host::ArchivesOpen();
                 ext::LoadEngine();

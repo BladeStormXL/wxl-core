@@ -7,6 +7,7 @@
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 
@@ -69,6 +70,12 @@ namespace wxl::runtime::extensions
 
         void* __cdecl ApiGetInterface(const char* name, uint32_t version) { return GetInterface(name, version); }
 
+        // Written once, before it is said to be there: any thread reads it.
+        char              g_language[16] = "";
+        std::atomic<bool> g_hasLanguage{ false };
+
+        const char* __cdecl ApiLanguage() { return g_hasLanguage.load(std::memory_order_acquire) ? g_language : ""; }
+
         const WXL_Api g_api = {
             sizeof(WXL_Api),
             WXL_API_VERSION,
@@ -81,8 +88,16 @@ namespace wxl::runtime::extensions
             &ApiRun,
             &ApiPublishInterface,
             &ApiGetInterface,
+            &ApiLanguage,
         };
     }
 
     const WXL_Api& Api() { return g_api; }
+
+    void SetLanguage(const char* language)
+    {
+        if (!language || !*language || g_hasLanguage.load(std::memory_order_relaxed)) return;
+        std::snprintf(g_language, sizeof g_language, "%s", language);
+        g_hasLanguage.store(true, std::memory_order_release);
+    }
 }

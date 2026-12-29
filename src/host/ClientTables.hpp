@@ -69,6 +69,7 @@ extern "C"
         int32_t (*in_host_code)(void);
         void (*set_stage)(void (*stage)(uint32_t stage));
         const void* (*get)(const char* name, uint32_t version);
+        const char* (*language)(void);
     };
 
     /// A function the client calls from its Lua, on a frame of its own: the arguments are 1 to top, the answer how
@@ -756,7 +757,7 @@ static_assert(sizeof(ext_characters_api) == 64 && offsetof(ext_characters_api, s
 static_assert(sizeof(ext_variables_api) == 48 && offsetof(ext_variables_api, declare) == 8 && offsetof(ext_variables_api, get) == 16 &&
               offsetof(ext_variables_api, set) == 24 && offsetof(ext_variables_api, set_changed) == 32 &&
               offsetof(ext_variables_api, set_any_changed) == 40);
-static_assert(sizeof(ext_host_api) == 80 && offsetof(ext_host_api, get) == 72);
+static_assert(sizeof(ext_host_api) == 88 && offsetof(ext_host_api, language) == 80);
 static_assert(sizeof(ext_life) == 40 && offsetof(ext_life, entities) == 16);
 static_assert(sizeof(ext_api) == 184 && offsetof(ext_api, on_life) == 48 && offsetof(ext_api, self) == 64 &&
               offsetof(ext_api, log) == 160);
@@ -959,9 +960,16 @@ namespace wxl::host::client
     };
 
     /// Whether `api` is a table this host can work with: its abi, and long enough to hold `get`.
+    /// Taken without its last function too: Language answers null then.
     inline bool Accepts(const ext_host_api* api)
     {
-        return api && api->abi == kAbi && api->struct_size >= sizeof(ext_host_api);
+        return api && api->abi == kAbi && api->struct_size >= offsetof(ext_host_api, language);
+    }
+
+    /// The language the client has chosen, four letters; null before kStageArchives and on a client that does not tell it. Main thread.
+    inline const char* Language()
+    {
+        return g_host && g_host->struct_size >= sizeof(ext_host_api) && g_host->language ? g_host->language() : nullptr;
     }
 
     /// One table of the client: null when it has none of that name and version, one that carries another version,

@@ -13,6 +13,7 @@ namespace
 {
     const WXL_Api* g_api      = nullptr;
     char           g_name[64] = "served";
+    char           g_language[8] = ""; ///< the client's, when this extension loaded
     uint32_t       g_self     = 0;
 
     void ReadName()
@@ -42,6 +43,8 @@ extern "C"
         WXL_Connection made{};
         return g_api->Connect(event, WXL_Handle{}, 0, fn, user, nullptr, &made);
     }
+    /// The language of the client as it was at the load, or as it is now.
+    WXL_EXPORT const char* Test_Language(int atLoad) { return atLoad ? g_language : g_api->Language(); }
     /// Logs a line as this extension.
     WXL_EXPORT void Test_Log(int level, const char* text) { g_api->Log(level, g_name, "%s", text); }
     /// A service as this extension finds it.
@@ -56,6 +59,7 @@ extern "C"
     {
         g_api  = api;
         g_self = api->Self();
+        std::snprintf(g_language, sizeof g_language, "%s", api->Language());
         return 1;
     }
 }

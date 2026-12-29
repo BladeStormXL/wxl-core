@@ -17,6 +17,8 @@
 //   entities-client-fault  the client faults inside a function of a table: a child process ends on it
 //   refused  a start with another abi, one with a short table
 //   missing  a client without its "net" table and whose `open` answers null; a stop the closing stage never came before
+//   language, language-older  the language of the client, to an extension of each stage, and once the client's text is gone; a
+//            client that does not tell it
 //   storage  wxl.storage: redirects and providers of several extensions in their order, a decline, an empty file,
 //            existence, a transform, registering from a thread and from inside a redirect, two threads at once, a
 //            fault in a redirect and in a provider on the main thread and on another, what is taken back and where
@@ -87,6 +89,10 @@
 //   items-short, items-none  a client whose "items" table ends before set_name_line, one without it: no service
 //   sounds   wxl.held-sounds: sounds of several extensions, the places and the music they share, their ends, a reload, the end of one
 //   sounds-short, sounds-none  a client whose "sound" table ends before set_ended, one without it: no service
+//   hooks    wxl.hooks: what is said of a function, several extensions in their order, each refusal, one disabled on the main thread
+//            and on another, a hook the client cannot take away, one put on while its extension is stopped; the end
+//   hooks-held, hooks-left  the client closes while a thread is inside a hook, which ends in time or does not
+//   hooks-short, hooks-none  a client whose "hooks" table is short, and one without it: no service
 //   addons   wxl.addons: names of several extensions, what is asked of each, files loaded for an addon and refused elsewhere, faults,
 //            a reload
 //   addons-older  the same with a client that does not ask for the state while a load runs
@@ -3034,7 +3040,10 @@ namespace
             table = other->second.table, has = static_cast<const uint32_t*>(table)[1];
         return g_older || version == has ? table : nullptr;
     }
-    ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get };
+    const char*  g_clientLanguage = nullptr; ///< null: not chosen yet
+    const char*  ClientLanguage() { return g_clientLanguage; }
+    ext_host_api g_api = { sizeof(ext_host_api), 1, &Open, &Close, &IsRunning, &SetCall, &SetLog, &SetFrame, &InHostCode, &SetStage, &Get,
+                           &ClientLanguage };
 
     /// After the closing stage the tables behind `get` are gone: every function of theirs becomes this one.
     void Trap() { ++g_trapped; }
@@ -7797,6 +7806,8 @@ namespace
 
 #include "tests/ClientHooks.hpp"
 
+#include "tests/ClientLanguage.hpp"
+
 #include "tests/ClientStages.hpp"
 
 #include "tests/ClientAmounts.hpp"
@@ -7812,7 +7823,7 @@ int main(int argc, char** argv)
         std::printf(
             "usage: wxl-client-stand-in "
             "<full|lines|lines-logless|lines-tableless|world|world-closing|world-stop|world-left|entities|entities-stop|entities-left|entities-"
-            "client-fault|refused|missing|older|settings|script|script-older|script-short|script-globals|script-throws|"
+            "client-fault|refused|missing|language|language-older|older|settings|script|script-older|script-short|script-globals|script-throws|"
             "storage|storage-end|storage-older|storage-none|storage-idle|progress|progress-none|looks|looks-none|"
             "looks-short|looks-given|unload-fault|client-fault|xml|xml-files|xml-short|xml-moments|dbc|dbc-none|dbc-given|"
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
@@ -7881,6 +7892,8 @@ int main(int argc, char** argv)
     else if (mode == "world-left") WorldLeftThenClosing();
     else if (mode == "refused") Refused();
     else if (mode == "missing") MissingTable();
+    else if (mode == "language") Language(false);
+    else if (mode == "language-older") Language(true);
     else if (mode == "older") Older();
     else if (mode == "settings") Settings();
     else if (mode == "script") Scripts(false);
