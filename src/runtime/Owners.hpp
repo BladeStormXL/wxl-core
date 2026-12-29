@@ -65,12 +65,13 @@ namespace wxl::runtime::owners
     /// Whether a Call of this handler of the owner stands on this thread, the innermost or one further out. Looked for among the 64 outermost.
     bool Runs(Id owner, const Handler& handler);
 
-    /// The DLL of the owner: its code is known from then on, for OnStack. Main thread.
+    /// The DLL of the owner: its code is known from then on, for OnStack; null: no longer. Main thread.
     void HasCode(Id owner, const void* module);
 
     /// The owner whose own code is innermost on this thread's stack, in a Call or not, as a function of an extension in the place of one of
-    /// the client is; and where that code was entered: the start of the outermost of its functions that follow each other there. kCore and
-    /// null when there is none. It walks the stack: for what is rare. Main thread.
+    /// the client is; and where that code was entered: the start of the outermost of its functions that follow each other there. With a Call
+    /// open, only what the innermost one runs is looked at. kCore and null when there is none. It walks the stack: for what is rare. Main
+    /// thread.
     struct Entered
     {
         Id          owner = kCore;

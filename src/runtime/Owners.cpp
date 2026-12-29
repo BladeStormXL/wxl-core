@@ -61,6 +61,8 @@ namespace wxl::runtime::owners
         thread_local Open     g_open[kMostOpen]; ///< the calls of g_calls, the outermost first
         thread_local uint32_t g_openCount = 0;   ///< as g_current; those there was no room for count too
 
+        thread_local const void* g_innermost = nullptr; ///< as g_current: where the innermost of them comes back to
+
         thread_local const char*      g_held = nullptr;
         thread_local stack::Outermost g_holding; ///< the calls of Hold of this thread: g_held is the text of the outermost
 
@@ -227,7 +229,9 @@ namespace wxl::runtime::owners
     void HasCode(Id owner, const void* module)
     {
         Owner* const o = Find(owner);
-        if (!o || !module) return;
+        if (!o) return;
+        o->code = o->codeEnd = 0;
+        if (!module) return;
         const auto* const dos = static_cast<const IMAGE_DOS_HEADER*>(module);
         const auto* const nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(static_cast<const uint8_t*>(module) + dos->e_lfanew);
         o->code               = reinterpret_cast<uintptr_t>(module);
@@ -236,19 +240,26 @@ namespace wxl::runtime::owners
 
     Entered OnStack()
     {
-        void*        frames[256];
-        const USHORT count = RtlCaptureStackBackTrace(0, 256, frames, nullptr);
-        const auto   whose = [](const void* at) {
+        const void* const end   = g_calls.Stands() ? g_innermost : nullptr;
+        const auto        whose = [](const void* at) {
             const uint64_t address = reinterpret_cast<uintptr_t>(at);
             for (Id id = g_count.load(std::memory_order_acquire); id >= 1; --id)
                 if (address >= g_owners[id - 1]->code && address < g_owners[id - 1]->codeEnd) return id;
             return kCore;
         };
-        for (USHORT i = 0; i < count; ++i)
+        // Who asks is most often a few frames away: the whole stack is only read when those do not tell.
+        constexpr USHORT kFew = 16, kMost = 256;
+        void*            frames[kMost];
+        for (const USHORT most : { kFew, kMost })
         {
-            const Id owner = whose(frames[i]);
-            if (owner == kCore) continue;
-            while (i + 1 < count && whose(frames[i + 1]) == owner) ++i;
+            const USHORT count = RtlCaptureStackBackTrace(0, most, frames, nullptr);
+            const auto   ends  = [&](USHORT i) { return i == count || frames[i] == end; };
+            USHORT       i     = 0;
+            while (!ends(i) && whose(frames[i]) == kCore) ++i;
+            const Id owner = ends(i) ? kCore : whose(frames[i]);
+            while (owner != kCore && !ends(i + 1) && whose(frames[i + 1]) == owner) ++i;
+            if (i + 1 >= count && count == most && most != kMost) continue; // it may go on further out
+            if (owner == kCore) return {};
             DWORD64           base     = 0;
             const auto* const function = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(frames[i]), &base, nullptr);
             return { owner, function ? reinterpret_cast<const void*>(base + function->BeginAddress) : frames[i] };
@@ -262,17 +273,18 @@ namespace wxl::runtime::owners
 
     namespace
     {
-        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last, const Handler& handler);
+        /// `from`: where the call comes back to, as the stack has it.
+        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last, const Handler& handler, const void* from);
     }
 
-    bool Call(Id owner, const char* what, void (*fn)(void*), void* context, const Handler& handler)
+    WXL_NOINLINE bool Call(Id owner, const char* what, void (*fn)(void*), void* context, const Handler& handler)
     {
-        return CallAs(owner, what, fn, context, false, handler);
+        return CallAs(owner, what, fn, context, false, handler, WXL_RETURN_ADDRESS());
     }
 
-    bool CallLast(Id owner, const char* what, void (*fn)(void*), void* context)
+    WXL_NOINLINE bool CallLast(Id owner, const char* what, void (*fn)(void*), void* context)
     {
-        return CallAs(owner, what, fn, context, true, {});
+        return CallAs(owner, what, fn, context, true, {}, WXL_RETURN_ADDRESS());
     }
 
     namespace
@@ -297,13 +309,14 @@ namespace wxl::runtime::owners
             }
         }
 
-        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last, const Handler& handler)
+        bool CallAs(Id owner, const char* what, void (*fn)(void*), void* context, bool last, const Handler& handler, const void* from)
         {
             // Disabled and not taken back yet: none of its code runs, whatever still names it.
             if (const Owner* o = Find(owner); !last && o && o->late.load(std::memory_order_acquire)) return false;
             const Id      previous = Current();
             const Handler outer = g_handler, own = Known(what, handler);
             const uint32_t open = g_calls.Stands() ? g_openCount : 0;
+            const void* const further = g_innermost;
             const auto    leave = owner == kCore ? nullptr : g_leaveClient.load(std::memory_order_acquire);
             uintptr_t     mark  = 0;
             seh::Fault    fault;
@@ -313,14 +326,14 @@ namespace wxl::runtime::owners
                 [&](bool) {
                     g_current = owner, g_handler = own;
                     if (open < kMostOpen) g_open[open] = { owner, own };
-                    g_openCount = open + 1;
+                    g_openCount = open + 1, g_innermost = from;
                     if (leave) mark = leave();
                     if (owner == kCore) return fn(context);
                     if (g_note) g_note(place);
                     returned = Guarded(fn, context, &fault);
                 },
                 [&](bool) {
-                    g_current = previous, g_handler = outer, g_openCount = open;
+                    g_current = previous, g_handler = outer, g_openCount = open, g_innermost = further;
                     if (!leave) return;
                     if (const auto back = g_backToClient.load(std::memory_order_acquire)) back(mark);
                 });

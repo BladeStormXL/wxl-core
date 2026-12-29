@@ -124,6 +124,25 @@ int main(int argc, char** argv)
         said::Frame();
         CHECK(said::detail::g_failing.empty());
         owners::HasCode(bare, nullptr);
+
+        // Looked for in what the innermost Call runs, and with none open on the whole stack, however deep: a thread begins in that DLL.
+        const owners::Id  below = owners::Add("below");
+        static owners::Id inside, further;
+        static const auto deep = [](auto& self, int left) -> owners::Id {
+            volatile int       here  = left;
+            const owners::Id found = left ? self(self, left - 1) : owners::OnStack().owner;
+            return here == left ? found : owners::kCore;
+        };
+        owners::HasCode(below, GetModuleHandleA("ntdll.dll"));
+        CHECK(owners::OnStack().owner == below && deep(deep, 40) == below);
+        owners::Run(one, "a call", [] {
+            inside = owners::OnStack().owner;
+            owners::Run(one, "another", [] {});
+            further = deep(deep, 40);
+        });
+        CHECK(inside == owners::kCore && further == owners::kCore && owners::OnStack().owner == below);
+        owners::HasCode(below, nullptr);
+        CHECK(owners::OnStack().owner == owners::kCore);
     }
 
     // What a host puts back after a fault: once the log has the fault, before the owner is disabled. A fault in it is told, the
