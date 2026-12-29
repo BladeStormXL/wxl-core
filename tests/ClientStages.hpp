@@ -6,6 +6,8 @@
 
 #include "wxl/abi/Stages.h"
 
+#include <limits>
+
 namespace
 {
     // ---- the client's side: 256 stages, 64 models of all of them, the notices told at the next frame ----
@@ -14,6 +16,7 @@ namespace
     {
         uint64_t         frame;
         ext_stage_camera camera{};
+        float            blur = 0;
     };
     struct ShownModel
     {
@@ -26,6 +29,7 @@ namespace
         uint32_t                        ofClient = 0; ///< 1: the background, 2: the character of the creation screen
         bool                            asked    = false;
         std::optional<ext_stage_clothes> clothes{};
+        bool                            behind   = false; ///< blurred, with the strength of the stage
     };
     std::map<uint64_t, ShownStage>                        g_shownStages;
     std::map<uint64_t, ShownModel>                        g_shownModels;
@@ -59,6 +63,16 @@ namespace
         for (; model; model = g_shownModels.at(model).place.parent)
             if (model == on) return true;
         return false;
+    }
+
+    /// The models that are drawn blurred now, in their order.
+    std::vector<uint64_t> Blurred(uint64_t stage)
+    {
+        std::vector<uint64_t> numbers;
+        if (g_shownStages.contains(stage) && g_shownStages[stage].blur > 0)
+            for (const auto& [number, shown] : g_shownModels)
+                if (shown.stage == stage && shown.behind) numbers.push_back(number);
+        return numbers;
     }
 
     ext_stages_api g_stagesApi = {
@@ -158,6 +172,14 @@ namespace
             if (!shown || (shown->ofClient != 2 && !shown->what.starts_with("display"))) return 0;
             if (clothes && (clothes->struct_size != sizeof *clothes || clothes->weapons[0].inventory_type == 14)) return 0;
             return shown->clothes = clothes ? std::optional(*clothes) : std::nullopt, 1;
+        },
+        [](uint64_t stage, const uint64_t* behind, uint32_t count, float strength) {
+            SweepShown();
+            const auto isOfStage = [stage](uint64_t model) { return g_shownModels.contains(model) && g_shownModels[model].stage == stage; };
+            if (!g_shownStages.contains(stage) || !(strength >= 0) || !std::all_of(behind, behind + count, isOfStage)) return 0;
+            for (auto& [number, shown] : g_shownModels)
+                if (shown.stage == stage) shown.behind = std::find(behind, behind + count, number) != behind + count;
+            return g_shownStages[stage].blur = std::min(strength, 1.0f), 1;
         },
     };
 
@@ -743,6 +765,146 @@ namespace
         PoisonTables();
         WXL_StageModel model = 77;
         CHECK(api.ClientModel(third, 1, &model) == WXL_E_DENIED && !model && api.Wear(last, nullptr) == WXL_E_DENIED);
+        g_stop();
+        CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
+    }
+
+    /// The models an extension has blurred behind the others. `has`: whether the client can.
+    void StagesBlur(bool has)
+    {
+        Serve("stages", g_stagesApi);
+        if (!has) g_stagesApi.struct_size = offsetof(ext_stages_api, set_blur);
+        for (const char* name : { "served-a", "served-b" }) StageServed(name);
+        CHECK(g_start(&g_api) == 1);
+        const auto* const found = Found<WXL_StagesApi>(WXL_STAGES_API_NAME);
+        CHECK(found && found->structSize == (has ? sizeof *found : offsetof(WXL_StagesApi, SetBlur)));
+        if (!found) return;
+        const WXL_StagesApi& api = *found;
+        g_stage(1);
+        g_stage(2);
+        BuildInterface(1, { "SHOW" }, kGlueToc);
+        const uint64_t screen = g_creation = MakeWidget("CharacterCreate", "ModelFFX");
+        const auto     ask    = [&](const char* who, auto&& call) {
+            int said = -1;
+            CHECK(As(who, [&] { said = call(); }));
+            return said;
+        };
+        const auto open = [&](const char* who, uint64_t frame) {
+            WXL_Stage stage = 0;
+            CHECK(ask(who, [&] { return api.Open(frame, &stage); }) == WXL_OK && stage);
+            return stage;
+        };
+        const auto put = [&](const char* who, uint64_t stage) {
+            const WXL_StageAdd what  = { sizeof what, 0, "a.m2", nullptr, 0, 0 };
+            WXL_StageModel     model = 0;
+            CHECK(ask(who, [&] { return api.Add(stage, &what, &model); }) == WXL_OK && model);
+            return model;
+        };
+        const auto blur = [&](const char* who, uint64_t stage, const std::vector<uint64_t>& behind, float strength)
+        { return ask(who, [&] { return api.SetBlur(stage, behind.data(), static_cast<uint32_t>(behind.size()), strength); }); };
+        const auto shows = [](uint64_t stage, const std::vector<uint64_t>& behind, float strength)
+        { return Blurred(stage) == behind && g_shownStages[stage].blur == strength; };
+        const auto remove = [&](uint64_t model, uint32_t flags) { return ask("served-a", [&] { return api.Remove(model, flags); }); };
+
+        const uint64_t shop = open("served-a", MakeWidget("", "Model")), theirs = open("served-b", MakeWidget("", "Model"));
+        const uint64_t one = put("served-a", shop), two = put("served-a", shop), three = put("served-a", shop),
+                       other = put("served-b", theirs);
+        if (!has)
+        {
+            // The rest of the service goes on.
+            WXL_Stage      creation = open("served-a", screen);
+            WXL_StageModel model    = 0;
+            const int      calls    = g_stageCalls;
+            CHECK(blur("served-a", shop, { one }, 0.01f) == WXL_E_UNSUPPORTED && blur("served-a", shop, {}, 0) == WXL_E_UNSUPPORTED &&
+                  blur("served-b", shop, { one }, 0.01f) == WXL_E_DENIED && g_stageCalls == calls);
+            CHECK(ask("served-a", [&] { return api.ClientModel(creation, WXL_STAGE_CHARACTER, &model); }) == WXL_OK && model &&
+                  ask("served-a", [&] { return api.Wear(model, nullptr); }) == WXL_OK);
+            g_stage(3);
+            PoisonTables();
+            g_stop();
+            CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
+            return;
+        }
+
+        // ---- a list takes the place of the last one; none, or a strength of 0, puts it off ----
+        CHECK(blur("served-a", shop, { one, two }, 0.01f) == WXL_OK && shows(shop, { one, two }, 0.01f) && Blurred(theirs).empty());
+        CHECK(blur("served-a", shop, { three }, 5) == WXL_OK && shows(shop, { three }, 1));
+        CHECK(blur("served-a", shop, { three, one, one }, 0) == WXL_OK && Blurred(shop).empty());
+        CHECK(blur("served-a", shop, { one }, 0.5f) == WXL_OK && shows(shop, { one }, 0.5f) &&
+              ask("served-a", [&] { return api.SetBlur(shop, nullptr, 0, 0.5f); }) == WXL_OK && Blurred(shop).empty());
+
+        // ---- what is refused changes nothing, and never reaches the client ----
+        CHECK(blur("served-a", shop, { one, two }, 0.02f) == WXL_OK);
+        {
+            const uint64_t second = open("served-a", MakeWidget("", "Model")), elsewhere = put("served-a", second);
+            const int      calls  = g_stageCalls;
+            const float    none   = std::numeric_limits<float>::quiet_NaN();
+            CHECK(blur("served-a", shop, { one, other }, 0.1f) == WXL_E_DENIED &&
+                  blur("served-a", shop, { elsewhere }, 0.1f) == WXL_E_DENIED && blur("served-a", shop, { 0 }, 0.1f) == WXL_E_DENIED &&
+                  blur("served-a", shop, { one, shop }, 0.1f) == WXL_E_DENIED &&
+                  blur("served-b", shop, { one }, 0.1f) == WXL_E_DENIED && blur("served-b", theirs, { one }, 0.1f) == WXL_E_DENIED &&
+                  blur("served-a", theirs, {}, 0) == WXL_E_DENIED && blur("served-a", 0, {}, 0) == WXL_E_DENIED);
+            CHECK(blur("served-a", shop, { three }, -0.01f) == WXL_E_DENIED && blur("served-a", shop, { three }, none) == WXL_E_DENIED &&
+                  blur("served-a", shop, {}, none) == WXL_E_DENIED &&
+                  blur("served-a", shop, { three }, -std::numeric_limits<float>::infinity()) == WXL_E_DENIED &&
+                  ask("served-a", [&] { return api.SetBlur(shop, nullptr, 1, 0.1f); }) == WXL_E_INVALID_ARGUMENT);
+            CHECK(OnThread([&] { CHECK(api.SetBlur(shop, &three, 1, 0.1f) == WXL_E_DENIED); }));
+            CHECK(g_stageCalls == calls && shows(shop, { one, two }, 0.02f) && ask("served-a", [&] { return api.Close(second); }) == WXL_OK);
+            CHECK(blur("served-a", second, {}, 0) == WXL_E_DENIED);
+        }
+
+        // ---- one that is removed leaves the list, and is refused in the next; the others stay ----
+        for (const uint32_t flags : { 0u, WXL_STAGE_LET_END })
+        {
+            const uint64_t gone = put("served-a", shop);
+            ReadShown();
+            CHECK(blur("served-a", shop, { one, gone }, 0.03f) == WXL_OK && remove(gone, flags) == WXL_OK && shows(shop, { one }, 0.03f));
+            const int calls = g_stageCalls;
+            CHECK(blur("served-a", shop, { two, gone }, 0.1f) == WXL_E_DENIED && g_stageCalls == calls && shows(shop, { one }, 0.03f));
+        }
+        CHECK(remove(one, 0) == WXL_OK && Blurred(shop).empty() && blur("served-a", shop, { two }, 0.04f) == WXL_OK);
+
+        // ---- the background of the client: named once asked for, also after the client made it again ----
+        const uint64_t creation = open("served-a", screen), added = put("served-a", creation);
+        const auto     own      = [&](uint32_t which) {
+            WXL_StageModel model = 0;
+            CHECK(ask("served-a", [&] { return api.ClientModel(creation, which, &model); }) == WXL_OK && model);
+            return model;
+        };
+        CHECK(blur("served-a", creation, { added - 2 }, 0.01f) == WXL_E_DENIED); // its number, which nobody was given
+        const uint64_t background = own(WXL_STAGE_BACKGROUND), character = own(WXL_STAGE_CHARACTER);
+        CHECK(background == added - 2 && character == added - 1 && blur("served-a", creation, { background }, 0.01f) == WXL_OK &&
+              shows(creation, { background }, 0.01f));
+        ReadShown();
+        StageFrame();
+        g_shownModels[background].ready = false;
+        ReadShown();
+        StageFrame();
+        CHECK(own(WXL_STAGE_BACKGROUND) == background && shows(creation, { background }, 0.01f) &&
+              blur("served-a", creation, { background, added }, 0.02f) == WXL_OK && shows(creation, { background, added }, 0.02f));
+        // The screen is left: another stage of it is sharp.
+        WidgetOf(screen)->shown = false;
+        StageFrame();
+        WidgetOf(screen)->shown = true;
+        CHECK(blur("served-a", creation, {}, 0) == WXL_E_DENIED);
+        const uint64_t again = open("served-a", screen);
+        CHECK(Blurred(again).empty() && blur("served-a", again, { background }, 0.01f) == WXL_E_DENIED);
+
+        // ---- the extension that asked for it ends: at the next frame there is no blur left, and another's stays ----
+        WXL_StageModel last = 0;
+        CHECK(ask("served-a", [&] { return api.ClientModel(again, WXL_STAGE_BACKGROUND, &last); }) == WXL_OK &&
+              blur("served-a", again, { last }, 0.01f) == WXL_OK && blur("served-b", theirs, { other }, 0.02f) == WXL_OK);
+        CHECK(As("served-a", [&] {
+            CHECK(!As("served-a", [] { *g_absent = 1; }) && api.SetBlur(again, &last, 1, 0.5f) == WXL_E_DENIED);
+        }));
+        StageFrame();
+        CHECK(!g_shownStages.contains(shop) && !g_shownStages.contains(again) && shows(theirs, { other }, 0.02f));
+        const uint64_t next = open("served-b", screen);
+        CHECK(Blurred(next).empty());
+
+        g_stage(3);
+        PoisonTables();
+        CHECK(api.SetBlur(theirs, &other, 1, 0.1f) == WXL_E_DENIED);
         g_stop();
         CHECK(g_trapped == 0 && g_wrongUses == 0 && FreeLibrary(g_dll));
     }

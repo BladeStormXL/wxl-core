@@ -14,6 +14,9 @@
 // The screen where a character is made has one stage for all, as any frame: the extension that opened it holds it until it closes it or
 // ends, or the screen is left, and another is refused. The client ends that stage by itself when the screen is hidden, while the frame
 // lives on: it is over here then too. Its two models are the client's: none of the places counts them, and Remove refuses them.
+//
+// The blur is the client's to keep: it leaves with its stage, so with the extension that asked for it, and a model that is removed leaves
+// the list. The host only looks at whose models they are.
 
 #include "host/Bridges.hpp"
 
@@ -310,6 +313,19 @@ namespace
         return ct::Wear(model, clothes ? &given : nullptr) ? WXL_OK : WXL_E_DENIED;
     }
 
+    int __cdecl SetBlur(WXL_Stage stage, const WXL_StageModel* behind, uint32_t count, float strength)
+    {
+        if (count && !behind) return WXL_E_INVALID_ARGUMENT;
+        if (!May("SetBlur") || !OwnStage(stage)) return WXL_E_DENIED;
+        if (!ct::HasBlur()) return WXL_E_UNSUPPORTED;
+        const auto isOfStage = [stage](WXL_StageModel number) {
+            const Model* const own = OwnModel(number);
+            return own && own->stage == stage;
+        };
+        if (!(strength >= 0) || !std::all_of(behind, behind + count, isOfStage)) return WXL_E_DENIED;
+        return ct::SetBlur(stage, behind, count, strength) ? WXL_OK : WXL_E_DENIED;
+    }
+
     int __cdecl OnTold(ToldFn fn, void* user)
     {
         if (!fn) return WXL_E_INVALID_ARGUMENT;
@@ -372,7 +388,7 @@ namespace
 
     const WXL_StagesApi g_api = {
         sizeof(WXL_StagesApi), WXL_STAGES_API_VERSION, &Open, &Close, &SetCamera, &Add, &Place, &Animate, &Remove, &OnTold, &Camera, &Point,
-        &Sequence, &HasBone, &ClientModel, &Wear,
+        &Sequence, &HasBone, &ClientModel, &Wear, &SetBlur,
     };
 }
 
@@ -384,7 +400,10 @@ namespace wxl::host
         g_serving = true;
         owners::OnDisable("stages", &DropStages);
         owners::OnDisable("stage listeners", [](owners::Id owner) { return g_listeners.Drop(owner); });
-        runtime::extensions::PublishInterface(WXL_STAGES_API_NAME, WXL_STAGES_API_VERSION, const_cast<WXL_StagesApi*>(&g_api));
+        // It ends before SetBlur for a client that has it not: what an extension asks at its start.
+        static WXL_StagesApi table = g_api;
+        if (!ct::HasBlur()) table.structSize = offsetof(WXL_StagesApi, SetBlur);
+        runtime::extensions::PublishInterface(WXL_STAGES_API_NAME, WXL_STAGES_API_VERSION, &table);
         return true;
     }
 

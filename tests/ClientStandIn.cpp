@@ -96,6 +96,8 @@
 //   stages   wxl.stages: stages and models of several extensions, what each is told, the places they share, those that leave slowly, a
 //            reload, the end of one
 //   stages-creation  the screen where a character is made: the two models of the client, clothes, who holds it, and the end of it
+//   stages-blur  the models blurred behind the others: whose they are, one removed, one the client made again, the end of the extension
+//   stages-blurless  a client that has the stages without the blur
 //   stages-older  a client that has the stages without that screen
 //   stages-short, stages-none  a client whose "stages" table ends before has_bone, one without it: no service
 //   amounts  wxl.amounts: the factors, the names of enchantments and the points of effects, one extension at a time on each, its end,
@@ -7816,7 +7818,7 @@ int main(int argc, char** argv)
             "variables-short|variables-none|spells|spells-short|spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
             "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|other-state|other-state-older|stages|stages-"
-            "creation|stages-"
+            "creation|stages-blur|stages-blurless|stages-"
             "older|stages-short|stages-none|"
             "amounts|amounts-itemless|"
             "amounts-pointless|amounts-short|"
@@ -7987,6 +7989,8 @@ int main(int argc, char** argv)
     else if (mode == "other-state-older") OtherState(true);
     else if (mode == "stages") StagesServed();
     else if (mode == "stages-creation") StagesCreation(false);
+    else if (mode == "stages-blur") StagesBlur(true);
+    else if (mode == "stages-blurless") StagesBlur(false);
     else if (mode == "stages-older") StagesCreation(true);
     else if (mode == "stages-short") StagesNone(true);
     else if (mode == "stages-none") StagesNone(false);

@@ -214,7 +214,7 @@ if(NOT WXL_ARCH STREQUAL "x86")
                      tooltips tooltips-older tooltips-endless models models-older types types-older types-pastless
                      items items-held items-short items-none
                      sounds sounds-short sounds-none addons addons-older addons-none other-state other-state-older
-                     stages stages-creation stages-older
+                     stages stages-creation stages-blur stages-blurless stages-older
                      stages-short stages-none
                      amounts amounts-itemless amounts-pointless amounts-short amounts-none given)
             set(given_extension "${WXL_TEST_EXTENSION}")

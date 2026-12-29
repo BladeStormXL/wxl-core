@@ -51,8 +51,8 @@ places shared by all.
 `wxl.addons` has the client leave out the addons that an extension loads by itself, and answer for them all the same to scripts and to
 the addons of the player.
 `wxl.stages` puts several models in one frame, seen by one camera: their places, on one another too, their animations and what a model
-knows of itself, with the places shared by all. The screen where a character is made is one too, with the background and the
-character the client has there.
+knows of itself, with the places shared by all, and those an extension names blurred behind the others. The screen where a character is
+made is one too, with the background and the character the client has there.
 `wxl.amounts` multiplies the numbers the client shows by a factor for each kind, and lets an extension write the names of enchantments
 and change the points in the texts of spells.
 The hooks, the patches and

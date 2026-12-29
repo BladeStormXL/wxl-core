@@ -675,6 +675,10 @@ extern "C"
         /// client made it again; not counted.
         int (*client_model)(uint64_t stage, uint32_t which, uint64_t* model);
         int (*wear)(uint64_t model, const ext_stage_clothes* clothes); ///< null: its own
+        // ---- a client of before ends here ----
+        /// Blurs these models of the stage behind the others, in place of the last ones: `strength` in parts of the height of the frame.
+        /// None, or 0: no blur.
+        int (*set_blur)(uint64_t stage, const uint64_t* behind, uint32_t count, float strength);
     };
     /// Amounts: the shown numbers, multiplied by a factor for each kind, and what a text of an enchantment or of a spell is made of. Each
     /// answers 1, or 0 with nothing changed. While one of the two functions runs every table of the main thread refuses.
@@ -767,8 +771,9 @@ static_assert(sizeof(ext_stage_point) == 44 && offsetof(ext_stage_point, forward
               offsetof(ext_stage_point, scale) == 40);
 static_assert(sizeof(ext_stage_weapon) == 8 && sizeof(ext_stage_clothes) == 72 && offsetof(ext_stage_clothes, items) == 4 &&
               offsetof(ext_stage_clothes, weapons) == 48);
-static_assert(offsetof(ext_stages_api, client_model) == 104 && offsetof(ext_stages_api, wear) == 112);
-static_assert(sizeof(ext_stages_api) == 120 && offsetof(ext_stages_api, open) == 8 && offsetof(ext_stages_api, close) == 16 &&
+static_assert(offsetof(ext_stages_api, client_model) == 104 && offsetof(ext_stages_api, wear) == 112 &&
+              offsetof(ext_stages_api, set_blur) == 120);
+static_assert(sizeof(ext_stages_api) == 128 && offsetof(ext_stages_api, open) == 8 && offsetof(ext_stages_api, close) == 16 &&
               offsetof(ext_stages_api, set_camera) == 24 && offsetof(ext_stages_api, add) == 32 && offsetof(ext_stages_api, place) == 40 &&
               offsetof(ext_stages_api, animate) == 48 && offsetof(ext_stages_api, remove) == 56 &&
               offsetof(ext_stages_api, set_told) == 64 && offsetof(ext_stages_api, camera) == 72 && offsetof(ext_stages_api, point) == 80 &&
@@ -955,7 +960,7 @@ namespace wxl::host::client
         g_items     = Get<ext_items_api>("items", kItemsVersion);
         g_sound     = Get<ext_sound_api>("sound", kSoundVersion);
         g_addons    = Get<ext_addons_api>("addons", kAddonsVersion);
-        // Taken without its last two functions too: stages::HasClientModels says so.
+        // Taken without its last three functions too: stages::HasClientModels and stages::HasBlur say which.
         g_stages    = Get<ext_stages_api>("stages", kStagesVersion, offsetof(ext_stages_api, client_model));
         // Taken without its last two functions too: amounts::HasItems and amounts::HasPoints say which.
         g_amounts   = Get<ext_amounts_api>("amounts", kAmountsVersion, offsetof(ext_amounts_api, set_enchantment_text));
@@ -2863,6 +2868,15 @@ namespace wxl::host::client
             if (!HasClientModels()) return 0;
             const Into into;
             return g_stages->wear(model, clothes);
+        }
+
+        inline bool HasBlur()
+        { return g_stages && g_stages->struct_size >= offsetof(ext_stages_api, set_blur) + sizeof g_stages->set_blur; }
+        inline int  SetBlur(uint64_t stage, const uint64_t* behind, uint32_t count, float strength)
+        {
+            if (!HasBlur()) return 0;
+            const Into into;
+            return g_stages->set_blur(stage, behind, count, strength);
         }
     }
 
