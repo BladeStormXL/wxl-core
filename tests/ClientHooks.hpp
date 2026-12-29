@@ -193,7 +193,8 @@ namespace
         CHECK(HookPlain("hooked-d", 0, 4) == WXL_HOOK_DENIED);
         CHECK(Count("hooks: no hook of 'hooked-d' on Client::Plain: wxl.json needs \"permissions\": { \"low_level\": true }") == 1);
         CHECK(Export<int (*)(int)>("hooked-e", "Test_Fields")(1) == WXL_HOOK_LAYOUT);
-        CHECK(Count("hooks: no hook of 'hooked-e' on Client::Plain: a structure it reads has other fields in this client") == 1);
+        CHECK(Count("hooks: no hook of 'hooked-e' on Client::Plain: a structure it reads has other fields in this client; take the headers of "
+                    "this version (layout 0x0000000000000021 here, 0x0000000000000099 in the extension)") == 1);
         for (const uint32_t state : { 4u, 5u, 6u, 7u, 8u, 9u })
         {
             PlacedOf("Client::Plain", 0x11)->state = state;

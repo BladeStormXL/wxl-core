@@ -160,13 +160,15 @@ namespace
         return false;
     }
 
-    uint32_t Put(const WXL_HookRequest& r, uint32_t* hook, WXL_HookCode** next)
+    /// `layout`: that of the client, once the function is found.
+    uint32_t Put(const WXL_HookRequest& r, uint32_t* hook, WXL_HookCode** next, uint64_t& layout)
     {
         if (!owners::LowLevel(r.self)) return WXL_HOOK_DENIED;
         if (const uint32_t why = ch::Find(r.name, r.signature); why != ch::kCan) return why;
         ext_hook_function function{};
         if (!Describe(r.name, r.signature, function) || !function.code) return WXL_HOOK_NO_NAME;
-        if (r.flags & WXL_HOOK_READS_FIELDS && r.layout != function.layout) return WXL_HOOK_LAYOUT;
+        layout = function.layout;
+        if (r.flags & WXL_HOOK_READS_FIELDS && r.layout != layout) return WXL_HOOK_LAYOUT;
 
         const uint32_t gate = GateFor(function.code);
         if (gate == gates::kNone) return WXL_HOOK_ARGUMENT;
@@ -235,8 +237,12 @@ namespace
         }
         const WXL_HookRequest& r    = *request;
         const bool             lives = r.self != owners::kCore && !g_ending && owners::Running(r.self);
-        const uint32_t         why  = May() && lives ? Put(r, hook, next) : WXL_HOOK_NOT_NOW;
-        if (why != WXL_HOOK_CAN) WLOG_ERROR("hooks: no hook of '%s' on %s: %s", owners::Name(r.self), r.name, wxl::HookReason(why));
+        uint64_t               here = 0;
+        const uint32_t         why  = May() && lives ? Put(r, hook, next, here) : WXL_HOOK_NOT_NOW;
+        if (why == WXL_HOOK_LAYOUT)
+            WLOG_ERROR("hooks: no hook of '%s' on %s: %s (layout 0x%016llX here, 0x%016llX in the extension)", owners::Name(r.self), r.name,
+                       wxl::HookReason(why), static_cast<unsigned long long>(here), static_cast<unsigned long long>(r.layout));
+        else if (why != WXL_HOOK_CAN) WLOG_ERROR("hooks: no hook of '%s' on %s: %s", owners::Name(r.self), r.name, wxl::HookReason(why));
         return why;
     }
 
