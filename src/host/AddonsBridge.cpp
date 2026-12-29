@@ -275,8 +275,8 @@ namespace wxl::host
         if (g_loads && !g_loading.Stands())
         {
             g_loads = 0;
-            WLOG_WARN("addons: the Load of an addon of '%s' let a script error out: the log of the client says which",
-                      owners::Name(g_lastLoad));
+            WLOG_ERROR("addons: the Load of an addon of '%s' let a script error out: the log of the client says which",
+                       owners::Name(g_lastLoad));
         }
         if (g_given && g_addons.empty()) g_given = ca::SetSource(nullptr) == 0;
     }

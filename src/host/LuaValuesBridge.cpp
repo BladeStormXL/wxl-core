@@ -10,6 +10,7 @@
 
 #include "common/Log.hpp"
 #include "host/ClientTables.hpp"
+#include "host/SaidOnce.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/LuaValues.hpp"
 
@@ -42,13 +43,16 @@ namespace
     {
         const int top = lua::Top(state);
         Protected call{ body, context, 0 };
-        const int results = lua::Protect(state, 0, &Trampoline, &call);
+        const wxl::host::said::Handler asked{ wxl::runtime::owners::Current(), "lua-values", reinterpret_cast<const void*>(body) };
+        const int                      results = lua::Protect(state, 0, &Trampoline, &call);
+        if (results >= 0) wxl::host::said::Well(asked);
         if (results == 1 && call.kept) return 1;
         if (results < 0)
         {
             const char* message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
-            WLOG_WARN("lua-values: a value is not pushed, a script error was raised while it was built: %s",
-                      message ? message : "?");
+            if (wxl::host::said::First(asked))
+                WLOG_ERROR("lua-values: a value of '%s' is not pushed, a script error was raised while it was built: %s",
+                           wxl::runtime::owners::Name(asked.owner), message ? message : "?");
         }
         lua::SetTop(state, top);
         return 0;

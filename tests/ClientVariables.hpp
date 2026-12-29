@@ -264,6 +264,16 @@ namespace
         CHECK(Told() == All("a tryNew=1 1", "c tryNew=1 1", "b tryNew=1 1", "l tryNew=1 1") && g_whoRuns() == 0 && !g_taint);
         CHECK(Logged("WXL_VariableFn: 'served-a' let a script error out: Test.lua:7: from the change"));
         CHECK(Logged("extensions: 'served-c' is disabled: an access violation") && Logged("1 setting listeners"));
+        // The error is said once while the same handler goes on failing, and again once it has gone well.
+        const char* const fails = "WXL_VariableFn: 'served-a' let a script error out";
+        Change("tryNew", "2", WXL_VARIABLE_SET);
+        Change("tryNew", "3", WXL_VARIABLE_SET);
+        CHECK(Count(fails) == 1);
+        const auto failing = std::exchange(a.does, nullptr);
+        Change("tryNew", "4", WXL_VARIABLE_SET);
+        a.does = failing;
+        Change("tryNew", "5", WXL_VARIABLE_SET);
+        CHECK(Count(fails) == 2 && Told().size() == 12 && !g_taint);
         a.does = nullptr;
 
         // ---- another thread ----

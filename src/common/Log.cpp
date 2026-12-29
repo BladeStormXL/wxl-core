@@ -3,6 +3,7 @@
 #include "common/Log.hpp"
 
 #include "common/Config.hpp"
+#include "wxl/Common.hpp"
 
 #include <windows.h>
 
@@ -201,8 +202,9 @@ namespace wxl::log
         char    body[kMaxLine];
         va_list args;
         va_start(args, fmt);
-        vsnprintf(body, sizeof body, fmt, args);
+        const int size = vsnprintf(body, sizeof body, fmt, args);
         va_end(args);
+        if (size >= int(sizeof body)) body[wxl::WholeCharacters(body, sizeof body - 1)] = '\0';
         // Without the lock: what takes it is the client's, which has its own.
         if (const auto taker = g_taker.load(std::memory_order_acquire); taker && taker(level, body)) return;
 

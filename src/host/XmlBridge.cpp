@@ -27,6 +27,7 @@
 #include "common/Log.hpp"
 #include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
+#include "host/SaidOnce.hpp"
 #include "host/XmlSteps.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/xml/Files.hpp"
@@ -176,15 +177,18 @@ namespace
     {
         void* const state = lua::State();
         if (!state) return failed;
-        const int top     = lua::Top(state);
-        const int results = lua::Protect(state, 0, body, &work);
+        const wxl::host::said::Handler asked{ wxl::runtime::owners::Current(), "xml", reinterpret_cast<const void*>(body) };
+        const int                      top     = lua::Top(state);
+        const int                      results = lua::Protect(state, 0, body, &work);
         if (lua::State() != state) return work.answer;
         if (results < 0)
         {
             const char* const message = lua::Type(state, -1) == kString ? lua::ToLString(state, -1, nullptr) : nullptr;
-            WLOG_WARN("xml: a word is not done, a script error was raised: %s", message ? message : "?");
+            if (wxl::host::said::First(asked))
+                WLOG_ERROR("xml: a word of '%s' is not done, a script error was raised: %s", wxl::runtime::owners::Name(asked.owner), message ? message : "?");
             work.answer = failed;
         }
+        else wxl::host::said::Well(asked);
         lua::SetTop(state, top);
         return work.answer;
     }

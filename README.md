@@ -70,7 +70,11 @@ defines `NDEBUG`. `-DWXL_LOG_VERBOSE=ON` or `OFF` says otherwise, for the core a
   start for the core and one for each extension that loads, its name and version. What an extension logs below an error is dropped,
   also when that extension was built with every line. An error the client cannot take (its table is not open yet or closed already, or
   has no log) opens `Logs\wxl-core64.log`, which is not made otherwise.
-- `WXL_LOG_LEVEL` chooses among the lines a build has. It does not bring back those that were not compiled.
+- `WXL_LOG_LEVEL` chooses among the lines a build has. It does not bring back those that were not compiled. At `warn` or above the lines
+  that name the core and each extension are not written either: a crash report, which shows the last lines of the client's log, then has no
+  list of the extensions.
+- A script error of an extension's handler is an error, said once until that handler goes well again. A long error is several lines of the
+  client's log, each with the name of the extension.
 
 Documentation: wxl_docs/core
 

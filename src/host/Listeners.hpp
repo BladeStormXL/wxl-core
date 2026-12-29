@@ -16,6 +16,7 @@
 #include "common/Log.hpp"
 #include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
+#include "host/SaidOnce.hpp"
 #include "runtime/Owners.hpp"
 
 #include <deque>
@@ -23,8 +24,10 @@
 namespace wxl::host
 {
     /// Runs fn(context) as `owner`'s code, called by the client. False: it did not return, for a script error or a fault, and
-    /// the log says so. On the main thread, where the client takes calls.
-    inline bool Tell(runtime::owners::Id owner, const char* what, void (*fn)(void* context), void* context)
+    /// the log says so: a script error once, until the same handler returns again. `handler` and `user` tell it from others of the extension.
+    /// On the main thread, where the client takes calls.
+    inline bool Tell(runtime::owners::Id owner, const char* what, void (*fn)(void* context), void* context, const void* handler = nullptr,
+                     const void* user = nullptr)
     {
         namespace lua    = client::lua;
         namespace owners = runtime::owners;
@@ -33,10 +36,12 @@ namespace wxl::host
             owners::Id  owner;
             const char* what;
             void (*fn)(void*);
-            void* context;
-            bool  returned;
+            void*       context;
+            const void* handler;
+            const void* user;
+            bool        returned;
         };
-        Telling t{ owner, what, fn, context, false };
+        Telling t{ owner, what, fn, context, handler, user, false };
         if (!lua::State()) return owners::Call(owner, what, fn, context);
         lua::AsOwn(
             [](void* p) {
@@ -53,11 +58,13 @@ namespace wxl::host
                 {
                     owners::Resume(before);
                     const char* const message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
-                    WLOG_WARN("%s: '%s' let a script error out: %s", t->what, owners::Name(t->owner), message ? message : "?");
+                    if (said::First({ t->owner, t->what, t->handler, t->user }))
+                        WLOG_ERROR("%s: '%s' let a script error out: %s", t->what, owners::Name(t->owner), message ? message : "?");
                 }
                 lua::SetTop(state, top);
             },
             &t);
+        if (t.returned) said::Well({ owner, what, handler, user });
         return t.returned;
     }
 
@@ -139,7 +146,7 @@ namespace wxl::host
                         const auto* c = static_cast<const Context*>(p);
                         (*c->call)(c->one->fn, c->one->user);
                     },
-                    &context);
+                    &context, reinterpret_cast<const void*>(one.fn), one.user);
             }
         }
 

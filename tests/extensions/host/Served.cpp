@@ -35,6 +35,8 @@ extern "C"
 {
     /// Runs `fn` as this extension's code; what Run answered.
     WXL_EXPORT int Test_As(void (*fn)(void*), void* context) { return g_api->Run(g_self, fn, context); }
+    /// The table of the core, which stays good once this extension is gone.
+    WXL_EXPORT const WXL_Api* Test_Api() { return g_api; }
     /// Whose code runs.
     WXL_EXPORT uint32_t Test_Self() { return g_api->Self(); }
     /// Hears `event` for this extension.

@@ -51,6 +51,8 @@ namespace
     bool     g_unloaded = false;
     int64_t  g_lastFrame = 0; ///< the performance counter at the last frame; 0 before the first
 
+    /// A client without the table is an older one, no fault of the core: a build with the errors alone says nothing, and an extension that
+    /// cannot do without the service says so itself.
     void Missing(bool published, const char* service, const char* tables)
     {
         if (!published) WLOG_WARN("host: %s is not published: the client lacks %s", service, tables);

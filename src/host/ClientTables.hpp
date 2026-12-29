@@ -1181,18 +1181,22 @@ namespace wxl::host::client
             const ext_api*   table = g_log.load(std::memory_order_acquire);
             if (!table) return false;
             const Into into;
-            size_t     left = std::strlen(text);
-            for (; left > kMost;)
+            // Its first word, "wxl-db2: ", says whose line it is: each part after the first has it again.
+            const char* const colon = std::strstr(text, ": ");
+            const size_t      whose = colon && colon - text < 64 && !std::memchr(text, ' ', size_t(colon - text)) ? size_t(colon - text) + 2 : 0;
+            char              part[kMost + 1];
+            std::memcpy(part, text, whose);
+            size_t from = 0; // where the text goes in a part: the first has its name already
+            for (size_t left = std::strlen(text); left;)
             {
-                size_t length = kMost;
-                while (length > kMost - 4 && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80) --length; // not inside a character
-                char part[kMost + 1];
-                std::memcpy(part, text, length);
-                part[length] = '\0';
+                size_t length = left;
+                if (length > kMost - from) length = wxl::WholeCharacters(text, kMost - from);
+                std::memcpy(part + from, text, length);
+                part[from + length] = '\0';
                 table->log(table, level, part);
                 text += length, left -= length;
+                from = whose;
             }
-            table->log(table, level, text);
             return true;
         }
 

@@ -27,6 +27,7 @@
 #include "common/Log.hpp"
 #include "common/Standing.hpp"
 #include "host/ClientTables.hpp"
+#include "host/SaidOnce.hpp"
 #include "host/Listeners.hpp"
 #include "runtime/extensions/Services.hpp"
 #include "runtime/script/Interface.hpp"
@@ -121,8 +122,9 @@ namespace
             else if (r->status < 0)
             {
                 const char* message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
-                WLOG_WARN("interface: event %s is not raised, '%s' raised a script error in its arguments: %s", r->name,
-                          owners::Name(r->owner), message ? message : "?");
+                if (wxl::host::said::First({ r->owner, r->name }))
+                    WLOG_ERROR("interface: event %s is not raised, '%s' raised a script error in its arguments: %s", r->name,
+                               owners::Name(r->owner), message ? message : "?");
                 r->answer = WXL_E_INVALID_ARGUMENT;
             }
             else if (!r->returned)
@@ -152,11 +154,13 @@ namespace
         if (lua::Protect(state, 0, &OwnTrampoline, &r) < 0)
         {
             const char* message = lua::Type(state, -1) == 4 ? lua::ToLString(state, -1, nullptr) : nullptr;
-            WLOG_WARN("interface: event %s is not raised, a script error was raised while it was pushed: %s", name,
-                      message ? message : "?");
+            if (wxl::host::said::First({ owner, name }))
+                WLOG_ERROR("interface: event %s is not raised, a script error was raised while it was pushed: %s", name,
+                           message ? message : "?");
             lua::SetTop(state, top);
             return WXL_E_INVALID_ARGUMENT;
         }
+        if (r.answer == WXL_OK) wxl::host::said::Well({ owner, name });
         return r.answer;
     }
 

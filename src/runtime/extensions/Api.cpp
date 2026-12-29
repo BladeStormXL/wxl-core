@@ -6,6 +6,7 @@
 #include "engine/events/Event.hpp"
 #include "runtime/Owners.hpp"
 #include "runtime/extensions/Services.hpp"
+#include "wxl/Common.hpp"
 
 #include <atomic>
 #include <cstdarg>
@@ -29,8 +30,9 @@ namespace wxl::runtime::extensions
             char    line[kMaxLogLine];
             va_list args;
             va_start(args, fmt);
-            std::vsnprintf(line, sizeof line, fmt, args);
+            const int size = std::vsnprintf(line, sizeof line, fmt, args);
             va_end(args);
+            if (size >= static_cast<int>(sizeof line)) line[wxl::WholeCharacters(line, sizeof line - 1)] = '\0';
             log::Write(severity, "%s: %s", tag ? tag : "extension", line);
         }
 

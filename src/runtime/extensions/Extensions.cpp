@@ -110,7 +110,7 @@ namespace wxl::runtime::extensions
                 const std::string dir = "Extensions\\" + folder;
                 if (GetFileAttributesA((dir + "\\" + folder + ".dll").c_str()) == INVALID_FILE_ATTRIBUTES)
                 {
-                    if (first) WLOG_WARN("extensions: '%s' holds no %s.dll", folder.c_str(), folder.c_str());
+                    if (first) WLOG_ERROR("extensions: '%s' holds no %s.dll", folder.c_str(), folder.c_str());
                     continue;
                 }
                 const manifest::Manifest m  = manifest::Read(dir + "\\wxl.json");

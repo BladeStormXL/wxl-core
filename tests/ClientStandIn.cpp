@@ -3220,7 +3220,7 @@ namespace
                     g_taint = nullptr;
                 }
             }
-            CHECK(Count("interface: event TEST_EVENT_A is not raised, a script error was raised while it was pushed: Test.lua:7: not enough memory") == 2);
+            CHECK(Count("interface: event TEST_EVENT_A is not raised, a script error was raised while it was pushed: Test.lua:7: not enough memory") == 1);
         }
         CHECK(g.stack.empty());
 
@@ -6898,8 +6898,9 @@ namespace
         g_stage(1);
         g_stage(2);
         g_frame();
-        const auto log = reinterpret_cast<void (*)(int, const char*)>(GetProcAddress(GetModuleHandleA("served-a.dll"), "Test_Log"));
-        CHECK(log);
+        const auto  log = reinterpret_cast<void (*)(int, const char*)>(GetProcAddress(GetModuleHandleA("served-a.dll"), "Test_Log"));
+        const auto* api = Export<const WXL_Api* (*)()>("served-a", "Test_Api")();
+        CHECK(log && api);
         if (!log) return;
         log(WXL_LOG_INFO, "an info line");
         log(WXL_LOG_WARN, "a warning");
@@ -6923,19 +6924,34 @@ namespace
         const std::string longer = "an error of many characters " + std::string(900, 'x') + " to its end";
         log(WXL_LOG_ERROR, "an error");
         CHECK(OnThread([&] { log(WXL_LOG_ERROR, longer.c_str()); }));
-        const std::string own = OwnLog(), said = ClientLog();
+        // One of characters of two bytes, which neither the end of a part nor that of a line cuts in its middle.
+        std::string accents = "a";
+        for (int i = 0; i < 700; ++i) accents += "\xC3\xA9";
+        log(WXL_LOG_ERROR, accents.c_str());
+        const std::string own = OwnLog(), said = ClientLog(), logged = own + said;
+        bool              whole = true;
+        for (size_t i = 0; i < logged.size(); ++i) whole = whole && (logged[i] != '\xC3' || logged[i + 1] == '\xA9') && (logged[i] != '\xA9' || logged[i - 1] == '\xC3');
+        CHECK(whole && std::count(logged.begin(), logged.end(), '\xC3') >= 505); // a line of 1023 bytes at most, its name in them
         if (kVerbose) CHECK(own.find("served-a: " + longer) != std::string::npos && said.empty());
         else if (taking == Taking::Log)
-            CHECK(rows(said) == 6 && said.find("wxl-core: error: served-a: an error\n") != std::string::npos && g_cutLines == 0 &&
+        {
+            CHECK(rows(said) == 9 && said.find("wxl-core: error: served-a: an error\n") != std::string::npos && g_cutLines == 0 &&
                   said.find(" to its end\n") != std::string::npos && !file());
+            // Every part of an error has the name of the extension.
+            size_t named = 0;
+            for (size_t at = said.find("error: served-a: "); at != std::string::npos; at = said.find("error: served-a: ", at + 1)) ++named;
+            CHECK(named == 6);
+        }
         else
-            CHECK(rows(own) == 2 && own.find("ERROR: served-a: an error") != std::string::npos && own.find("served-a: " + longer) != std::string::npos &&
+            CHECK(rows(own) == 3 && own.find("ERROR: served-a: an error") != std::string::npos && own.find("served-a: " + longer) != std::string::npos &&
                   said.empty());
 
         g_stage(3);
+        // The client's table is closed: an error goes to the file now, which this may be the first of.
+        api->Log(WXL_LOG_ERROR, "late", "%s", "an error after the end");
         g_stop();
-        if (kVerbose) CHECK(Count("wxl-core stopped") == 1 && ClientLog().empty());
-        else CHECK(OwnLog() == own && ClientLog() == said && file() == (taking != Taking::Log));
+        if (kVerbose) CHECK(Count("wxl-core stopped") == 1 && OwnLog().find("ERROR: late: an error after the end") != std::string::npos && ClientLog().empty());
+        else CHECK(OwnLog().find(own) == 0 && OwnLog().find("ERROR: late: an error after the end") != std::string::npos && ClientLog() == said && file());
         CHECK(g_trapped == 0 && FreeLibrary(g_dll));
     }
 
@@ -7418,7 +7434,7 @@ namespace
             g.raise = &RaiseMemory;
             const uint64_t poor = Create(El("Frame", {}, { keys() }));
             g.failAt = 0;
-            CHECK(Field(poor, "own") == "nil" && Logged("xml: a word is not done, a script error was raised: Test.lua:7: not enough memory"));
+            CHECK(Field(poor, "own") == "nil" && Logged("is not done, a script error was raised: Test.lua:7: not enough memory"));
             Notes();
         }
 
@@ -8022,6 +8038,7 @@ int main(int argc, char** argv)
     else if (mode == "given") skipped = Given(given);
     else return 2;
     if (skipped) return skipped;
+    g_failures += logtext::Unlisted();
     std::printf("%s: %d failure(s)\n", mode.c_str(), g_failures);
     // Without this process's static destructors, as a client that exits.
     ExitProcess(g_failures == 0 ? 0 : 1);
