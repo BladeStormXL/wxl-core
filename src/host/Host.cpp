@@ -75,6 +75,7 @@ namespace
         wxl::runtime::owners::TakeBackLate();
         ext::Unload();
         wxl::host::WithdrawProgress();
+        wxl::host::WithdrawGivenSpells();
         wxl::host::WithdrawLooks();
         wxl::host::WithdrawDrawing();
         wxl::host::WithdrawCharacters();
@@ -193,6 +194,9 @@ extern "C" WXL_EXPORT int32_t ext_host_start(const ext_host_api* api)
     Missing(wxl::host::PublishStorage(), "wxl.storage", "the \"files\" table");
     Missing(wxl::host::PublishProgress(), "wxl.progress", "the \"progress\" table");
     Missing(wxl::host::PublishDbc(), "wxl.dbc", "the \"rows\" table");
+    // No warning: an older client takes none, and those that give some do without.
+    if (!wxl::host::PublishGivenSpells())
+        WLOG_INFO("host: no wxl.given-spells: the client lacks the \"rows\" table, or takes no spells with it");
     // No warning: an extension may be the one that publishes it, and those that use it do without.
     if (!wxl::host::PublishLooks())
         WLOG_INFO("host: wxl.character-look is not published by the core: the client lacks the \"looks\" table");

@@ -76,6 +76,11 @@
 //   variables-short, variables-none  a client whose "variables" table ends before set_changed, one without it: no service
 //   spells   wxl.spells: a description, the tools, the replacements in and out of a fight, the attack, asked by several extensions
 //   spells-short, spells-none  a client whose "spells" table ends before set_attack_policy, one without it: no service
+//   given-spells  wxl.given-spells: several extensions called one after the other once the tables are read, a fault and an exception in
+//            two, one that ended before, the bytes handed on as they are, files and rows read inside the call, too early and too late
+//   given-spells-closing  a client that closes before it has read its tables
+//   given-spells-older, given-spells-short, given-spells-none  a client whose "rows" table ends before use_newer, one whose ends before
+//            give_spells, one without it: no service
 //   tooltips  a line of a tooltip, its size told before its layout, the widgets that ended told from the frame and before a load
 //   tooltips-older, tooltips-endless  a client whose "widgets" table ends before tooltip_line, one whose ends before set_ended
 //   models   wxl.script: the display and the outfit of a model frame, of several extensions, with a script that runs inside the call, their
@@ -3043,11 +3048,56 @@ namespace
         const uint32_t text = dbcfiles::Word(at);
         return text < held->file.textBytes ? held->file.texts + text : "";
     }
-    ext_rows_api g_rowsApi = { sizeof(ext_rows_api), 1, &RowsFind, &RowsPlace, &RowsId, &RowsNumber, &RowsText };
+    /// The spells given, as the client keeps them: copied, a number once, only while it calls the giver.
+    struct GivenSpell
+    {
+        ext_spell                     spell;
+        std::vector<ext_spell_effect> effects;
+    };
+    std::vector<GivenSpell> g_given;
+    const void*             g_givenArray = nullptr; ///< of the last call
+    void (*g_giver)()                    = nullptr;
+    bool                    g_tablesBegun = false, g_giverRuns = false;
+    int                     g_giverSets = 0, g_giveCalls = 0;
+
+    int SetGiver(void (*fn)())
+    {
+        ++g_giverSets;
+        if (g_tablesBegun) return 0;
+        g_giver = fn;
+        return 1;
+    }
+    uint32_t GiveSpells(const ext_spell* spells, uint32_t count)
+    {
+        ++g_giveCalls;
+        g_givenArray = spells;
+        if (!g_giverRuns || !spells) return 0;
+        uint32_t taken = 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const ext_spell& one = spells[i];
+            if (std::any_of(g_given.begin(), g_given.end(), [&](const GivenSpell& before) { return before.spell.id == one.id; })) continue;
+            g_given.push_back({ one, std::vector<ext_spell_effect>(one.effects, one.effects + one.effect_count) });
+            ++taken;
+        }
+        return taken;
+    }
+    /// The client has read its tables: its giver is called, once. Whether there was one.
+    bool TellGiver()
+    {
+        const auto giver = std::exchange(g_giver, nullptr);
+        if (!giver) return false;
+        g_giverRuns = true;
+        giver();
+        g_giverRuns = false;
+        return true;
+    }
+    ext_rows_api g_rowsApi = { sizeof(ext_rows_api), 1, &RowsFind, &RowsPlace, &RowsId, &RowsNumber, &RowsText, nullptr, &SetGiver, &GiveSpells };
 
     /// The client reads its tables: `files`, one for each table of the catalogue, stay with the caller.
     void ReadTables(const std::vector<std::string>& files)
     {
+        g_tablesBegun = true;
         for (uint32_t i = 0; i < dbcfiles::kTableCount; ++i)
         {
             if (files[i].empty()) continue;
@@ -7860,6 +7910,8 @@ namespace
 
 #include "tests/ClientSpells.hpp"
 
+#include "tests/ClientGivenSpells.hpp"
+
 #include "tests/ClientModels.hpp"
 
 #include "tests/ClientTypes.hpp"
@@ -7899,6 +7951,7 @@ int main(int argc, char** argv)
             "drawing|drawing-longer|drawing-short|drawing-none|login|login-older|login-mouseless|characters|"
             "characters-end|characters-endless|characters-short|characters-none|variables|variables-any|variables-anyless|"
             "variables-short|variables-none|spells|spells-short|spells-none|"
+            "given-spells|given-spells-closing|given-spells-older|given-spells-short|given-spells-none|"
             "tooltips|tooltips-older|tooltips-endless|models|models-older|types|types-older|types-pastless|items|items-held|items-short|"
             "items-none|sounds|sounds-short|sounds-none|addons|addons-older|addons-none|hooks|hooks-held|hooks-left|hooks-beside|hooks-before|hooks-old|hooks-below|hooks-guard|hooks-guard-in|hooks-ask|hooks-idle|hooks-short|hooks-none|other-state|other-state-older|stages|stages-"
             "creation|stages-blur|stages-blurless|stages-"
@@ -8053,6 +8106,11 @@ int main(int argc, char** argv)
     else if (mode == "spells") Spells();
     else if (mode == "spells-short") SpellsNone(true);
     else if (mode == "spells-none") SpellsNone(false);
+    else if (mode == "given-spells") GivenSpells();
+    else if (mode == "given-spells-closing") GivenSpellsClosing();
+    else if (mode == "given-spells-older") GivenSpellsNone(offsetof(ext_rows_api, use_newer));
+    else if (mode == "given-spells-short") GivenSpellsNone(offsetof(ext_rows_api, give_spells));
+    else if (mode == "given-spells-none") GivenSpellsNone(0);
     else if (mode == "tooltips") Tooltips();
     else if (mode == "tooltips-older") TooltipsOlder(true);
     else if (mode == "tooltips-endless") TooltipsOlder(false);

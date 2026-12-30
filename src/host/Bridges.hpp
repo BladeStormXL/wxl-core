@@ -53,6 +53,11 @@ namespace wxl::host
     /// wxl.dbc: over the "rows" table. Its functions answer on any thread.
     bool PublishDbc();
 
+    /// wxl.given-spells: over the last functions of the "rows" table. After PublishInterface.
+    bool PublishGivenSpells();
+    /// Nobody is called any more, and every call is refused from here on; the spells that were given stay.
+    void WithdrawGivenSpells();
+
     /// wxl.drawing: over the "drawing", "widgets" and "interface" tables. After PublishInterface.
     bool PublishDrawing();
     /// The files of an interface, the game's or that of the login screens, are about to be read: what was set on the

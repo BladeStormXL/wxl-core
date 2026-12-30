@@ -248,6 +248,7 @@ foreach(mode full lines lines-logless lines-tableless world world-closing world-
              drawing-lookless drawing-scaleless drawing-startless drawing-cornerless drawing-short drawing-none
              login login-older login-mouseless characters characters-end characters-endless characters-short characters-none
              variables variables-any variables-anyless variables-short variables-none spells spells-short spells-none
+             given-spells given-spells-closing given-spells-older given-spells-short given-spells-none
              tooltips tooltips-older tooltips-endless models models-older types types-older types-pastless
              items items-held items-short items-none
              sounds sounds-short sounds-none addons addons-older addons-none hooks hooks-held hooks-left hooks-beside hooks-before hooks-old hooks-below hooks-guard hooks-guard-in hooks-ask hooks-idle

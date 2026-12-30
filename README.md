@@ -45,6 +45,7 @@ ends a login or a connection that is being made.
 `wxl.variables` keeps settings among the client's own, for the machine, the account or the character, and tells the changes of any.
 `wxl.spells` gives the text of a spell, lets the player hold tools without an item and auras replace spells, and says what the
 client does by itself in a fight at range.
+`wxl.given-spells` gives the client whole spells, in the place of those of its own table or beside them, once at its start.
 `wxl.items` tells the answers of the server about items, keeps some of them off the disk, and adds a line under the name of one.
 `wxl.held-sounds` starts sounds that an extension holds: their volume, loop, fades and end, under the settings of the player, with the
 places shared by all.

@@ -6,8 +6,8 @@
 //
 // Every function of every table is called on the main thread, the one that called ext_host_start; from another one
 // the client does nothing and answers 0, null or -1. Some are for any thread: `read`, `exists`, `list` and `number` of "files", and so
-// is every function of "progress" and of "rows", two threads at once. The functions given to `set_resolver` and `set_provider` of
-// "files" are called by the client on any thread. What `get` answered works until the call of the closing stage has
+// is every function of "progress" and of "rows", but for the last three of "rows": two threads at once. The functions given to
+// `set_resolver` and `set_provider` of "files" are called by the client on any thread. What `get` answered works until the call of the closing stage has
 // returned (until ext_host_stop when that stage is never told): the tables are then let go (Release), and each
 // function below does nothing and answers 0, null, or what it says.
 
@@ -360,9 +360,65 @@ extern "C"
         int32_t  newer; ///< 1 when the client also took rows of a .db2 file of this name, which are not here
     };
 
+    /// A spell given whole to "rows", and one effect of it: the members of WXL_GivenSpell and WXL_GivenSpellEffect, which say what each
+    /// means. Declared as a whole for the SDK's to be held against them; no member is read here.
+    struct ext_spell_effect
+    {
+        uint32_t struct_size, index, has;
+        int32_t  effect, aura, base_points, die_sides;
+        float    points_per_level, points_per_combo, bonus_coefficient;
+        int32_t  target_a, target_b;
+        float    radius, radius_per_level, radius_most;
+        int32_t  chain_targets;
+        float    chain_amplitude;
+        int32_t  aura_period;
+        float    amplitude;
+        int32_t  mechanic, misc_value, misc_value_b, item, trigger_spell;
+        uint32_t class_mask[4];
+    };
+    struct ext_spell
+    {
+        uint32_t struct_size;
+        int32_t  id;
+        const char* name;
+        const char* subtext;
+        const char* description;
+        const char* aura_description;
+        const ext_spell_effect* effects;
+        uint32_t effect_count, has, school_mask;
+        int32_t  category, dispel_type, mechanic, defense_type, prevention_type;
+        uint32_t attributes[8];
+        int32_t  class_set;
+        uint32_t class_mask[4];
+        int32_t  difficulty, cast_time, cast_time_per_level, cast_time_least, duration;
+        int32_t  duration_per_level, duration_most, recovery_time, category_recovery_time, start_recovery_category;
+        int32_t  start_recovery_time;
+        float    range_least, range_most, range_least_friend, range_most_friend;
+        uint32_t range_flags;
+        float    speed;
+        int32_t  missile, power_type, power_cost, power_cost_per_level;
+        float    power_cost_percent;
+        int32_t  power_per_second, power_per_second_per_level, rune_cost, power_display, base_level;
+        int32_t  spell_level, max_level, max_target_level;
+        uint32_t interrupt_flags, aura_interrupt_flags, channel_interrupt_flags, proc_flags;
+        int32_t  proc_chance, proc_charges, stacks;
+        uint32_t shapeshift_mask[2], shapeshift_exclude[2];
+        int32_t  caster_aura_state, caster_aura_state_exclude, caster_aura_spell, caster_aura_spell_exclude;
+        uint32_t facing_flags;
+        int32_t  spell_focus, areas, min_faction, min_reputation, required_aura_vision;
+        uint32_t target_flags, target_creature_types;
+        int32_t  target_aura_state, target_aura_state_exclude, target_aura_spell, target_aura_spell_exclude, max_targets;
+        int32_t  totem[2], totem_category[2], reagent[8], reagent_count[8], equipped_item_class;
+        int32_t  equipped_item_subclasses, equipped_item_slots, visual[2], icon;
+        uint32_t icon_file;
+        int32_t  active_icon;
+        uint32_t active_icon_file;
+        int32_t  priority, stance_bar_order, modal_next_spell, description_variables;
+    };
+
     /// The 3.3.5 tables of the game as the client holds them, read only: a row by its place in the file, a column by its
-    /// number there. Every function is for any thread, without a lock. `find` answers null until the client has read its
-    /// tables, before its login screen; from then on a table, a place and a text hold until the client closes.
+    /// number there. Every function is for any thread, without a lock, but the last three. `find` answers null until the client has read
+    /// its tables, before its login screen; from then on a table, a place and a text hold until the client closes.
     struct ext_rows_api
     {
         uint32_t struct_size;
@@ -372,6 +428,12 @@ extern "C"
         int (*id)(const void* table, uint32_t place, int32_t* out);
         int (*number)(const void* table, uint32_t place, uint32_t column, uint32_t* out);
         const char* (*text)(const void* table, uint32_t place, uint32_t column);
+        // These came after the others: a table of 48 bytes ends before them. Main thread.
+        void* use_newer; ///< not called here
+        /// `fn` is called once, when the client has read its tables; null takes it back. 0 once it has begun to read them.
+        int (*set_giver)(void (*fn)(void));
+        /// From inside `fn` only: how many were taken. They are copied.
+        uint32_t (*give_spells)(const ext_spell* spells, uint32_t count);
     };
 
     /// What a texture shows of its file, for "drawing".
@@ -837,8 +899,11 @@ static_assert(sizeof(ext_look_state) == 40 && offsetof(ext_look_state, newer) ==
 static_assert(sizeof(ext_looks_api) == 56 && offsetof(ext_looks_api, set) == 8 && offsetof(ext_looks_api, state) == 24 &&
               offsetof(ext_looks_api, shown) == 40 && offsetof(ext_looks_api, set_shown) == 48);
 static_assert(sizeof(ext_rows_table) == 24 && offsetof(ext_rows_table, least_id) == 12 && offsetof(ext_rows_table, newer) == 20);
-static_assert(sizeof(ext_rows_api) == 48 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
-              offsetof(ext_rows_api, text) == 40);
+static_assert(sizeof(ext_rows_api) == 72 && offsetof(ext_rows_api, find) == 8 && offsetof(ext_rows_api, number) == 32 &&
+              offsetof(ext_rows_api, text) == 40 && offsetof(ext_rows_api, set_giver) == 56 && offsetof(ext_rows_api, give_spells) == 64);
+static_assert(sizeof(ext_spell_effect) == 112 && offsetof(ext_spell_effect, target_a) == 40 && offsetof(ext_spell_effect, class_mask) == 96);
+static_assert(sizeof(ext_spell) == 496 && offsetof(ext_spell, effects) == 40 && offsetof(ext_spell, power_cost_percent) == 216 &&
+              offsetof(ext_spell, description_variables) == 492);
 static_assert(sizeof(ext_drawing_api) == 136 && offsetof(ext_drawing_api, can) == 8 && offsetof(ext_drawing_api, set_clip) == 16 &&
               offsetof(ext_drawing_api, set_level) == 24 && offsetof(ext_drawing_api, set_sub_level) == 32 &&
               offsetof(ext_drawing_api, set_picture) == 40 && offsetof(ext_drawing_api, set_turn) == 48 &&
@@ -1020,7 +1085,8 @@ namespace wxl::host::client
         // Taken without its last three functions too: files::HasProvider, files::HasList and files::HasNumber say which.
         g_files.store(Get<ext_files_api>("files", kFilesVersion, offsetof(ext_files_api, set_provider)), std::memory_order_release);
         g_progress.store(Get<ext_progress_api>("progress", kProgressVersion), std::memory_order_release);
-        g_rows.store(Get<ext_rows_api>("rows", kRowsVersion), std::memory_order_release);
+        // Taken without its last three functions too: rows::TakesSpells says so.
+        g_rows.store(Get<ext_rows_api>("rows", kRowsVersion, offsetof(ext_rows_api, use_newer)), std::memory_order_release);
     }
 
     /// Lets go of the tables behind `get`: none is read from here on.
@@ -2414,6 +2480,44 @@ namespace wxl::host::client
             if (!table) return nullptr;
             const Into into;
             return table->text(held, place, column);
+        }
+
+        // The spells given to the client: main thread.
+
+        /// Flags of ext_spell_effect::has and of ext_spell::has, and the highest number of a spell, the same as the wxl.given-spells service's.
+        constexpr uint32_t kEffectRadius = 1, kSpellCastTime = 1, kSpellDuration = 2, kSpellRange = 4, kSpellIdMost = 0xFFFFFF;
+
+        namespace detail
+        {
+            inline void (*g_giver)() = nullptr;
+
+            inline void OnGive()
+            {
+                const Back back;
+                if (g_giver) g_giver();
+            }
+        }
+
+        /// Whether the client takes spells; an older one has a shorter table.
+        inline bool TakesSpells()
+        {
+            const auto* table = g_rows.load(std::memory_order_acquire);
+            return table && table->struct_size >= offsetof(ext_rows_api, give_spells) + sizeof table->give_spells;
+        }
+        /// `fn` is called once, when the client has read its tables. Null: nobody. 0 once it has begun to read them.
+        inline int SetGiver(void (*fn)())
+        {
+            if (!TakesSpells()) return 0;
+            if (fn) detail::g_giver = fn;
+            const Into into;
+            return g_rows.load(std::memory_order_acquire)->set_giver(fn ? &detail::OnGive : nullptr);
+        }
+        /// How many the client took; 0 outside of its call of the giver.
+        inline uint32_t GiveSpells(const ext_spell* spells, uint32_t count)
+        {
+            if (!TakesSpells()) return 0;
+            const Into into;
+            return g_rows.load(std::memory_order_acquire)->give_spells(spells, count);
         }
     }
 
