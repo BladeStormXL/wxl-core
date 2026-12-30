@@ -32,7 +32,8 @@ namespace
     namespace cs     = wxl::host::client::spells;
     namespace owners = wxl::runtime::owners;
 
-    static_assert(cs::kKeepAsked == WXL_ATTACK_KEEP_ASKED && cs::kShootMoving == WXL_ATTACK_SHOOT_MOVING);
+    static_assert(cs::kKeepAsked == WXL_ATTACK_KEEP_ASKED && cs::kShootMoving == WXL_ATTACK_SHOOT_MOVING &&
+                  cs::kShotsFirst == WXL_ATTACK_SHOTS_FIRST);
     static_assert(cs::kToolsMost == WXL_SPELL_MAX_TOOLS && cs::kTextRoom == WXL_SPELL_TEXT);
 
     using ReplacementsFn = void(__cdecl*)(void* user);
@@ -181,9 +182,10 @@ namespace
 
     int __cdecl SetAttackPolicy(uint32_t flags)
     {
-        if (flags & ~(cs::kKeepAsked | cs::kShootMoving)) return WXL_E_INVALID_ARGUMENT;
+        if (flags & ~(cs::kKeepAsked | cs::kShootMoving | cs::kShotsFirst)) return WXL_E_INVALID_ARGUMENT;
         if (!May("SetAttackPolicy")) return WXL_E_DENIED;
-        return Ask(owners::Current(), &Asked::attack, flags, &SyncAttack) ? WXL_OK : WXL_E_DENIED;
+        // On the main thread the client refuses only a flag it does not know: one the caller just added, for the others were taken.
+        return Ask(owners::Current(), &Asked::attack, flags, &SyncAttack) ? WXL_OK : WXL_E_UNSUPPORTED;
     }
 
     const WXL_SpellsApi g_api = { sizeof(WXL_SpellsApi), WXL_SPELLS_API_VERSION, &Description, &SetHeldTools, &SetReplacements, &Replacement,

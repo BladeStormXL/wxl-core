@@ -13,7 +13,7 @@ namespace
 
     std::vector<uint32_t> g_heldTools;
     bool                  g_replacing = false, g_fighting = false, g_categoriesRead = false;
-    uint32_t              g_attackFlags = 0;
+    uint32_t              g_attackFlags = 0, g_attackKnown = 7; ///< the flags of an attack, and those the client knows
     void (*g_replacedFn)() = nullptr;
     int                   g_toolSets = 0, g_replaceSets = 0, g_replacedSets = 0, g_attackSets = 0, g_spellsAsked = 0;
     std::function<void()> g_barScripts; ///< run inside the calls that tell the bars
@@ -51,7 +51,12 @@ namespace
         },
         [](uint32_t spell) { return ++g_spellsAsked, g_replacing && spell == 133 ? 134u : spell; },
         [](void (*fn)()) { return ++g_replacedSets, g_replacedFn = fn, 1; },
-        [](uint32_t flags) { return ++g_attackSets, g_attackFlags = flags, 1; },
+        [](uint32_t flags) {
+            ++g_attackSets;
+            if (flags & ~g_attackKnown) return 0;
+            g_attackFlags = flags;
+            return 1;
+        },
     };
 
     void __cdecl OnReplaced(void* user)
@@ -171,8 +176,18 @@ namespace
 
         // ---- the attack: each flag while one asks for it ----
         CHECK(attack("served-c", 3) == WXL_OK && g_attackFlags == 3 && attack("served-c", 2) == WXL_OK && g_attackFlags == 3);
-        CHECK(attack("served-a", 0) == WXL_OK && g_attackFlags == 2 && attack("served-a", 4) == WXL_E_INVALID_ARGUMENT && g_attackFlags == 2);
-        CHECK(attack("served-a", 1) == WXL_OK && g_attackFlags == 3);
+        CHECK(attack("served-a", 0) == WXL_OK && g_attackFlags == 2 && attack("served-a", 8) == WXL_E_INVALID_ARGUMENT && g_attackFlags == 2);
+        CHECK(attack("served-a", 5) == WXL_OK && g_attackFlags == 7 && attack("served-c", 6) == WXL_OK && attack("served-a", 1) == WXL_OK && g_attackFlags == 7);
+        CHECK(attack("served-c", 2) == WXL_OK && g_attackFlags == 3);
+        // A client from before the last flag refuses the call that has it: what the caller asked before stands, and the others go on.
+        g_attackKnown      = 3;
+        const int attempts = g_attackSets;
+        CHECK(attack("served-a", 5) == WXL_E_UNSUPPORTED && g_attackSets == attempts + 1 && g_attackFlags == 3);
+        Frames(2);
+        CHECK(g_attackSets == attempts + 1 && attack("served-c", 0) == WXL_OK && g_attackFlags == 1);
+        CHECK(attack("served-c", 4) == WXL_E_UNSUPPORTED && attack("served-c", 6) == WXL_E_UNSUPPORTED && g_attackFlags == 1);
+        CHECK(attack("served-a", 0) == WXL_OK && g_attackFlags == 0 && attack("served-c", 2) == WXL_OK && attack("served-a", 1) == WXL_OK && g_attackFlags == 3);
+        g_attackKnown = 7;
 
         // ---- another thread ----
         const int before = g_spellsAsked + g_toolSets + g_replaceSets + g_attackSets;

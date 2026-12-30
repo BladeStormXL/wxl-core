@@ -2731,7 +2731,7 @@ namespace wxl::host::client
     namespace spells
     {
         /// The flags of an attack, and the most of each, the same as the wxl.spells service's.
-        constexpr uint32_t kKeepAsked = 1, kShootMoving = 2;
+        constexpr uint32_t kKeepAsked = 1, kShootMoving = 2, kShotsFirst = 4;
         constexpr uint32_t kToolsMost = 16, kTextRoom = 1024;
 
         namespace detail
@@ -2782,6 +2782,7 @@ namespace wxl::host::client
             const Into into;
             return g_spells->set_replacements_changed(fn ? &detail::OnChanged : nullptr);
         }
+        /// 0, with nothing changed: a flag the client does not know, as kShotsFirst for one from before it.
         inline int SetAttackPolicy(uint32_t flags)
         {
             if (!g_spells) return 0;
