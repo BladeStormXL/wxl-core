@@ -1516,9 +1516,10 @@ namespace
             return w.change = c, true;
         });
     }
+    uint32_t g_groupFlags = 3; ///< the flags of a group's end the client knows
     int DrawGroupEnd(uint64_t group, uint32_t flags)
     {
-        return DrawJudge(DrawCall{ 'g', group, 0, flags, "", 0 }, kGroups, false, [&](WidgetObject& w) { return flags > 1 ? false : (w.end = flags, true); });
+        return DrawJudge(DrawCall{ 'g', group, 0, flags, "", 0 }, kGroups, false, [&](WidgetObject& w) { return flags & ~g_groupFlags ? false : (w.end = flags, true); });
     }
     /// Told as number 1 with the lines, or 0 for none.
     int DrawWords(uint64_t string, const ext_drawing_text* text)
@@ -5852,6 +5853,7 @@ namespace
     {
         g_draws = true;
         g_drawProgram = true;
+        g_groupFlags  = 1;
         g_drawingApi.now.struct_size = uint32_t(size);
         void (*const trap)() = &Trap;
         for (size_t at = size; at < sizeof(ext_drawing_api); at += sizeof trap)
@@ -5892,6 +5894,9 @@ namespace
             DrawnSince();
             CHECK(api.Animation(moves, nullptr) == done(animations) && api.Animation(moves, &fade) == done(animations) &&
                   api.GroupEnd(group, 0) == done(animations) && api.GroupEnd(group, 1) == done(animations) && DrawnSince().empty() == !animations);
+            // The last cell came later: refused, alone or with the alpha, which stays.
+            CHECK(api.GroupEnd(group, WXL_GROUP_KEEP_FRAMES) == WXL_DRAWING_REFUSED && api.GroupEnd(group, WXL_GROUP_KEEP_ALPHA | WXL_GROUP_KEEP_FRAMES) == WXL_DRAWING_REFUSED &&
+                  At(group).end == uint32_t(animations) && DrawnSince().empty() == !animations);
             const WXL_DrawingText two = { sizeof two, 2, 1, -1, 0, 0 };
             CHECK(api.Text(words, nullptr) == done(texts) && api.Text(words, &two) == done(texts) && api.Look(art, 0) == done(looks) && api.Look(art, 1) == done(looks));
             CHECK(DrawnSince().size() == size_t(2 * texts + 2 * looks) && api.Scale(art, 1) == done(scales) &&
@@ -6281,11 +6286,14 @@ namespace
                 CHECK(api.Animation(stock, &turn) == WXL_DRAWING_DONE && api.Animation(stock, nullptr) == WXL_DRAWING_DONE && !At(stock).change);
                 CHECK(api.GroupEnd(group, WXL_GROUP_KEEP_ALPHA) == WXL_DRAWING_DONE && At(group).end == 1);
                 CHECK(api.GroupEnd(last, 1) == WXL_DRAWING_DONE && api.GroupEnd(last, 0) == WXL_DRAWING_DONE && At(last).end == 0);
+                CHECK(api.GroupEnd(last, WXL_GROUP_KEEP_FRAMES) == WXL_DRAWING_DONE && At(last).end == 2);
+                CHECK(api.GroupEnd(last, WXL_GROUP_KEEP_ALPHA | WXL_GROUP_KEEP_FRAMES) == WXL_DRAWING_DONE && At(last).end == 3);
+                CHECK(api.GroupEnd(last, 0) == WXL_DRAWING_DONE && At(last).end == 0);
                 DrawnSince();
 
                 // Refused before the client is asked: a size, a property, a flag.
                 for (int i = 0; i < 5; ++i) CHECK(api.Animation(kept[i], &turn) == WXL_DRAWING_DONE);
-                CHECK(api.GroupEnd(keptGroup, 1) == WXL_DRAWING_DONE);
+                CHECK(api.GroupEnd(keptGroup, 3) == WXL_DRAWING_DONE);
                 DrawnSince();
                 change = turn, change.structSize = sizeof change - 4;
                 CHECK(api.Animation(kept[0], &change) == WXL_DRAWING_REFUSED);
@@ -6294,7 +6302,7 @@ namespace
                 change.property = WXL_ANIMATE_COLOUR + 1;
                 CHECK(api.Animation(kept[1], &change) == WXL_DRAWING_REFUSED);
                 change = turn, change.flags = 4;
-                CHECK(api.Animation(kept[2], &change) == WXL_DRAWING_REFUSED && api.GroupEnd(keptGroup, 2) == WXL_DRAWING_REFUSED && DrawnSince() == none);
+                CHECK(api.Animation(kept[2], &change) == WXL_DRAWING_REFUSED && api.GroupEnd(keptGroup, 4) == WXL_DRAWING_REFUSED && DrawnSince() == none);
                 // Refused by the client: a number, a target that is gone, is no target, or has no such thing. None of these forgets what is
                 // held: nothing is set on `kept` again, and the end puts all of it back.
                 change = turn, change.to[0] = NAN;
@@ -6312,7 +6320,7 @@ namespace
                 for (const uint64_t wrong : { uint64_t(0), dead, uint64_t(1) << 40, group, art, held })
                     CHECK(api.Animation(wrong, &turn) == WXL_DRAWING_REFUSED && api.Animation(wrong, nullptr) == WXL_DRAWING_REFUSED);
                 for (const uint64_t wrong : { uint64_t(0), dead, uint64_t(1) << 40, one, art, held }) CHECK(api.GroupEnd(wrong, 1) == WXL_DRAWING_REFUSED);
-                CHECK(At(keptGroup).end == 1);
+                CHECK(At(keptGroup).end == 3);
 
                 CHECK(api.Animation(two, &turn) == WXL_DRAWING_DONE && api.GroupEnd(shared, 1) == WXL_DRAWING_DONE && api.Animation(aimless, &turn) == WXL_DRAWING_DONE);
             }));
@@ -6323,7 +6331,7 @@ namespace
             CHECK(As("drawn-a", [&] {
                 WXL_DrawingAnimation fade = turn;
                 fade.property = WXL_ANIMATE_ALPHA;
-                CHECK(api.Animation(two, &fade) == WXL_DRAWING_DONE && api.GroupEnd(shared, 1) == WXL_DRAWING_DONE);
+                CHECK(api.Animation(two, &fade) == WXL_DRAWING_DONE && api.GroupEnd(shared, WXL_GROUP_KEEP_FRAMES) == WXL_DRAWING_DONE && At(shared).end == 2);
             }));
             // An addon in a combat, on animations of a protected frame and with one as the target: never blocked.
             Fight(true);
@@ -6347,7 +6355,7 @@ namespace
             back.push_back(Line('g', keptGroup, 0, 0, 1));
             CHECK(DrawnSince() == back);
             for (const uint64_t given : { one, own, aimless, kept[1], kept[2], kept[3], kept[4] }) CHECK(!At(given).change);
-            CHECK(At(group).end == 0 && At(keptGroup).end == 0 && At(two).change && At(two).change->property == WXL_ANIMATE_ALPHA && At(shared).end == 1);
+            CHECK(At(group).end == 0 && At(keptGroup).end == 0 && At(two).change && At(two).change->property == WXL_ANIMATE_ALPHA && At(shared).end == 2);
             CHECK(g_combatAsked == asked + 1);
             Frames(3);
             CHECK(DrawnSince() == none && g_combatAsked == asked + 1);

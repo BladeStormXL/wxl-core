@@ -63,7 +63,7 @@ namespace
                   client::kAnimateCoordinates == WXL_ANIMATE_COORDINATES && client::kAnimateFrames == WXL_ANIMATE_FRAMES &&
                   client::kAnimateAngles == WXL_ANIMATE_ANGLES && client::kAnimateColour == WXL_ANIMATE_COLOUR);
     static_assert(client::kAnimationAdd == WXL_ANIMATION_ADD && client::kAnimationHoldStart == WXL_ANIMATION_HOLD_START &&
-                  client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA);
+                  client::kGroupKeepAlpha == WXL_GROUP_KEEP_ALPHA && client::kGroupKeepFrames == WXL_GROUP_KEEP_FRAMES);
     static_assert(client::kLookOwnAlpha == WXL_LOOK_OWN_ALPHA && client::kLookFlat == WXL_LOOK_FLAT &&
                   client::kLookWholePixels == WXL_LOOK_WHOLE_PIXELS);
 
@@ -263,7 +263,7 @@ namespace
 
     int __cdecl ApiGroupEnd(WXL_Widget group, uint32_t flags)
     {
-        if (!Allowed("GroupEnd") || flags & ~WXL_GROUP_KEEP_ALPHA) return WXL_DRAWING_REFUSED;
+        if (!Allowed("GroupEnd") || flags & ~(WXL_GROUP_KEEP_ALPHA | WXL_GROUP_KEEP_FRAMES)) return WXL_DRAWING_REFUSED;
         return Settle(cd::SetGroupEnd(group, flags), group, Kind::GroupEnd, flags == 0);
     }
 

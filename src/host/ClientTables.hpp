@@ -956,7 +956,7 @@ namespace wxl::host::client
     constexpr uint32_t kMasksMost = 3, kMaskOutsideLast = 3;
     constexpr uint32_t kAnimateAlpha = 1, kAnimateScale = 2, kAnimateMove = 3, kAnimateTurn = 4, kAnimateCoordinates = 5,
                        kAnimateFrames = 6, kAnimateAngles = 7, kAnimateColour = 8;
-    constexpr uint32_t kAnimationAdd = 1, kAnimationHoldStart = 2, kGroupKeepAlpha = 1;
+    constexpr uint32_t kAnimationAdd = 1, kAnimationHoldStart = 2, kGroupKeepAlpha = 1, kGroupKeepFrames = 2;
     constexpr uint32_t kLookOwnAlpha = 1, kLookFlat = 2, kLookWholePixels = 4;
     /// The bits of ext_drawing_api::can: the programs of masks and effects, from the files of the player, are there now and stay; a
     /// combat runs.
@@ -3283,7 +3283,7 @@ namespace wxl::host::client
             const Into into;
             return g_drawing->set_animation(animation, change);
         }
-        /// kGroup* flags, 0 for the stock end.
+        /// kGroup* flags, 0 for the stock end. A client from before kGroupKeepFrames refuses it and leaves the group as it was.
         inline int SetGroupEnd(uint64_t group, uint32_t flags)
         {
             if (!HasAnimations()) return kDrawRefused;
